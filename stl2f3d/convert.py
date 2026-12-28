@@ -672,6 +672,15 @@ def convert(path, unit_name="mm", align=True, max_angle=31.0, limit=0.1, log=lam
     return rec, m, [f for _, feats, _ in out for f in feats]
 
 
+def solids(m):
+    """How many bodies there are; a hollow shut in on all sides is not one"""
+    comp = m.components()
+    if not comp.max():
+        return 1
+    T = m.V[m.F] - m.V.mean(0)
+    return int((np.bincount(comp, np.einsum("ij,ij->i", T[:, 0], np.cross(T[:, 1], T[:, 2]))) > 0).sum())
+
+
 def separate(m):
     """The bodies of a file, each with the voids inside it."""
     comp = m.components()
@@ -885,8 +894,8 @@ def _history(m, path, unit_name, max_angle, limit, R, warnings, log, budget, hin
     try:
         if len(m.F) > 400:                        # many small faces: mostly roundings, or a skin that no sketch explains
             # those that see at once whether they are any use come early
-            ways = [("first", 0), ("blades", 0), ("rods", 0), ("hand", 4), ("hull", 0), ("wing", 0), ("wing", 2), ("hand", 0), ("=first", 0), ("hand", 1), ("=hand", 0), ("hand", 2), ("=hand", 1), ("hand", 3),
-                    ("hull", 1), ("=story", 0), ("shell", 0)] + [("!first", 0)] * (len(m.F) > THIN)
+            ways = [("first", 0), ("blades", 0), ("rods", 0), ("hand", 3), ("hand", 4), ("hull", 0), ("wing", 0), ("wing", 2), ("hand", 0), ("=first", 0), ("hand", 1), ("=hand", 0), ("hand", 2),
+                    ("=hand", 1), ("hull", 1), ("=story", 0), ("shell", 0)] + [("!first", 0)] * (len(m.F) > THIN)
             ways = [w for w in ways if w not in tried]
             tried |= set(ways)
             both = [(rate(r[0], limit), k, r) for k, r in enumerate(search(args, ways, left((0.75 if len(m.F) > THIN else 0.6) * budget))) if r is not None]
@@ -897,6 +906,8 @@ def _history(m, path, unit_name, max_angle, limit, R, warnings, log, budget, hin
             start = ways[k]
         else:
             first, start = attempt(*args, "first", 0, None, log), ("first", 0)
+            if first is None:
+                raise RuntimeError("nothing but cuts")
     except Exception as e:                        # try the others before giving up
         ways = [("divide", 0), ("repair", 0), ("first", 1), ("fair", 0), ("first~", 0)]
         found = [(rate(r[0], limit), k, r) for k, r in enumerate(search(args, ways, left(120))) if r is not None]
@@ -995,7 +1006,7 @@ def rate(rec, limit):
 
 BUDGET = int(os.environ.get("STL2F3D_THINK") or 400)          # seconds for one part, all attempts together
 SKINS = dict(wing=lambda r, m, tol, pick: wings.wing(r, m, tol, pick, min(300, 0.5 * BUDGET)), shell=lambda r, m, tol, pick: shells.shell(r, m, tol, pick, min(200, 0.33 * BUDGET)), blades=lambda r, m, tol, pick: blades.impeller(r, m, tol),
-             rods=lambda r, m, tol, pick: rods.rods(r, m, tol), hand=lambda r, m, tol, pick: hand.model(r, m, tol, pick, min(300, 0.35 * BUDGET)),
+             rods=lambda r, m, tol, pick: rods.rods(r, m, tol), hand=lambda r, m, tol, pick: hand.model(r, m, tol, pick, min(300, 0.5 * BUDGET)),
              hull=lambda r, m, tol, pick: tube_hull.tube_hull(r, m, tol, pick, min(400, 0.55 * BUDGET)), story=retell.outright)
 
 
@@ -1230,7 +1241,9 @@ def search(args, variants, patience=1e9):
                 for _, i, _ in busy.values()
             )
 
-            if (not last and not plain and
+            # the slowest are left behind, but only if there is something good already: skins of wings and floats take long
+            good = max([(r[0]["deviation"] or {}).get("within", 0) for r in out if r is not None] or [0])
+            if (not last and not plain and good > 0.9 and
                     len(busy) + len(todo) <= started // 2):
                 now = time.time()
                 deadline = min(
@@ -1306,7 +1319,7 @@ def attempt(m, path, unit_name, max_angle, limit, R, warnings, mode, pick, tell,
     r = Recognizer(m, max_angle, log, mode, pick)
     r.bare = upto is not None
     if mode in SKINS:                             # skins lofted through outlines or led round an axis
-        if m.components().max() > 0:              # these look at one body as a whole
+        if solids(m) > 1:                         # these look at one body as a whole
             return None
         r.tol, r.solid_volume = max(1e-3, 2e-5 * m.diag), m.volume
         feats = SKINS[mode](r, m, r.tol, pick)

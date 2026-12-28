@@ -134,6 +134,87 @@ def test_a_loft_sits_on_its_neighbour():
     assert F[1]["plane"]["offset"] == 5.3 and F[1]["plane"]["o"][2] == 5.3 and abs(F[1]["distance"] - 1.50009) < 1e-9
 
 
+def stepwise(m):
+    from stl2f3d import hand, recognize
+    r = recognize.Recognizer(m, 31.0, lambda s: None)
+    r.tol, r.solid_volume = 1e-3, m.volume
+    return hand.model(r, m, 1e-3, 0, 60)
+
+
+def test_a_turned_bore_is_a_step():
+    # a square block with a stepped and tapered bore: nothing about the block itself is turned
+    from stl2f3d import hand, recognize
+    b = md.Manifold.cube((40, 50, 30)) - (md.Manifold.cylinder(20, 14, 9, 128).translate((20, 25, 12)) + md.Manifold.cylinder(14, 6, 6, 128).translate((20, 25, -1)))
+    b = b - md.Manifold.cylinder(40, 2, 2, 48).translate((4, 4, -5))
+    m = of(b)
+    feats = stepwise(m)
+    cut = [f for f in feats if f["type"] == "revolve" and f["op"] == "cut"]
+    assert cut and np.allclose(cut[0]["point"][:2], (20, 25), atol=0.02), [f["type"] for f in feats]
+    left = verify.compare(m, hand.mesh(verify.simulate(feats, 1)[0]))
+    assert left["within"] > 0.99, left
+
+
+def test_a_slot_that_becomes_round():
+    from stl2f3d import hand, recognize
+    slot = lambda l, x: md.CrossSection.circle(4, 96).translate((x - l / 2, 0)) + md.CrossSection.circle(4, 96).translate((x + l / 2, 0))
+    P, Q = (np.asarray(s.hull().to_polygons()[0]) for s in (slot(8, 0), slot(0, 3)))
+    hole = md.Manifold.hull_points(np.vstack([np.c_[P, np.full(len(P), -0.0)], np.c_[Q, np.full(len(Q), 10.0)]]))
+    m = of(md.Manifold.cube((40, 30, 10)).translate((-20, -15, 0)) - hole)
+    feats = stepwise(m)
+    lofts = [f for f in feats if f["type"] == "loft"]
+    assert len(feats) == 2 and len(lofts) == 1 and "mids" not in lofts[0], [f["type"] for f in feats]
+    assert len(lofts[0]["loops"][0].ents) == len(lofts[0]["loops2"][0].ents) == 4
+    assert verify.compare(m, hand.mesh(verify.simulate(feats, 1)[0]))["within"] > 0.99
+
+
+def test_two_stretches_meet():
+    # a foot: straight at the bottom, then narrower and narrower, the edge between the two rounded off
+    from stl2f3d import mesh as M, shells
+    d = lambda a, b, z: np.c_[a * np.cos(np.arange(96) * np.pi / 48), b * np.sin(np.arange(96) * np.pi / 48), np.full(96, z)]
+    foot = md.Manifold.hull_points(np.vstack([d(10, 8, 0), d(10, 8, 1.7), d(9.9, 7.9, 1.95), d(9.75, 7.75, 2.2), d(3, 3, 9)]))
+    S = shells.Stack(foot, np.array([0, 0, 1.0]), 41, 0.0)
+    runs = shells.even(S, max(S.tracks, key=len), 0.0, 9.0)
+    assert len(runs) == 2 and runs[0][2] == runs[1][1] and 1.7 < runs[0][2] < 2.2, [(a, b) for _, a, b in runs]
+    plane = lambda z: dict(n=[0, 0, 1.0], u=[1.0, 0, 0], v=[0, 1.0, 0], o=[0, 0, z], offset=z)
+    fs = [shells.ruled(*q, plane, "join") for q in runs]
+    assert [f["type"] for f in fs] == ["extrude", "loft"] and fs[1]["loops2"][0].ents[0]["t"] == "circle"
+    assert abs(fs[0]["loops"][0].ents[0]["ra"] - 10) < 0.02
+
+
+def test_a_bent_pipe_in_space():
+    from stl2f3d import rods
+    C = np.array([[0, 0, 0], [30, 0, 0], [30, 25, 0], [30, 25, 30.0]])      # no plane holds all of it
+    path = rods.drawn([(C[0], None), (C[1], 8.0), (C[2], 8.0), (C[3], None)], 3.0)
+    Q = np.vstack([np.linspace(e["a"], e["b"], 12)[:-1] if e["t"] == "line" else rods._arc(e)[:-1:3] for e in path] + [C[3:]])
+    got = rods.cornered(Q, 3.0)
+    assert [e["t"] for e in got] == ["line", "arc", "line", "arc", "line"], got
+    assert all(abs(e["r"] - 8) < 0.25 for e in got if e["t"] == "arc"), [e.get("r") for e in got]
+
+
+def test_within_a_profile():
+    from stl2f3d import turned
+    P = np.array([[0, 0], [5, 0], [5, 4], [2, 10], [0, 10.0]])
+    X = np.array([[1, 5], [4.99, 2], [6, 2], [0, 5], [4, 9], [1, -1.0]])
+    assert turned.within(X, P, 0.05).tolist() == [True, False, False, True, False, False]
+
+
+def test_flat_shells_and_pieces():
+    a, b = md.Manifold.cube((10, 10, 10)), md.Manifold.cube((4, 4, 6)).translate((3, 3, 6))
+    A, B = of(a), of(b)
+    # a sheet of no thickness beside a solid is left out; two solids that only overlap stay two
+    sheet = np.array([[[20, 0, 0], [21, 0, 0], [20, 1, 0]], [[20, 0, 0], [20, 1, 0], [21, 0, 0]]], float)
+    warnings = []
+    V = np.vstack([A.V, B.V])
+    F = np.vstack([A.F, B.F + len(A.V)])
+    assert mesh._in_one_piece(V, F, warnings)[1].shape == F.shape and not warnings
+    V2, F2 = mesh._in_one_piece(np.vstack([A.V, sheet[0]]), np.vstack([A.F, np.array([[0, 1, 2], [0, 2, 1]]) + len(A.V)]), warnings)
+    assert len(F2) == len(A.F) and "flat" in warnings[0], warnings
+    # drawn in pieces that share edges: one part
+    V, F = mesh._in_one_piece(V, F, ["the part touches itself along 4 edges"])
+    one = mesh.Mesh(V, F)
+    assert one.components().max() == 0 and abs(one.volume - (1000 + 4 * 4 * 2)) < 1e-6
+
+
 def test_label_only_when_certain():
     from stl2f3d import hardware
     assert hardware.nut(18.05) is None and hardware.nut(5.55) == "M3"

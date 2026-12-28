@@ -231,6 +231,8 @@ def simulate(features, bodies, raw=False, start=None):
             return solid(Q.reshape(-1, 3), F)
         z = np.array([p["offset"] for p, _ in S])
         M = in_step([q for _, q in S])
+        if M is None:
+            raise ValueError("the sections of a loft do not go together")
         t = np.linspace(z[0], z[-1], 40 if len(S) > 2 else 2)
         Q = blend(z, M, t) if len(S) > 2 else M
         pl, k = f["plane"], M.shape[1]

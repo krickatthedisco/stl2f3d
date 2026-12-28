@@ -50,6 +50,14 @@ def within(b, t, opens=()):
         c = b0.transform(np.c_[np.array([u, v, n]), np.zeros(3)]).slice(o - 1e-3)
         b = b + air.prism(c, n, o - 2e-3, o + t + FAR)
     m = facets(b)
+    for rough in (0.03, 0.05, 0.08):              # a slab for every facet: many thousands of them take all the memory there is
+        if len(m.F) <= 5000:
+            break
+        c = b.simplify(rough)
+        if not c.is_empty() and abs(c.volume() - b.volume()) < 2e-3 * abs(b.volume()):
+            m = facets(c)
+    if len(m.F) > 12000:
+        raise RuntimeError("too many facets to hollow it out")
     tops = [(np.asarray(n, float), float(np.asarray(p, float) @ np.asarray(n, float)) + t + FAR) for p, n in opens]
     skip = np.zeros(len(m.F), bool)
     for n, o in tops:

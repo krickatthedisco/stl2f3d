@@ -225,6 +225,174 @@ def loft(*a, **k):
     return got and got[:2]
 
 
+def ray(s):
+    return np.array([np.cos(s), np.sin(s)])
+
+
+def hundredth(x):
+    return round(float(x), 2) if abs(round(float(x), 2) - x) < 0.01 else float(x)
+
+
+def whole_round(h, D, g, close):
+    """The circle or ellipse that reaches as far as h in every direction, or None"""
+    n = len(h)
+    c = np.linalg.lstsq(D, (h - np.roll(h, n // 2)) / 2, rcond=None)[0]
+    M = np.c_[np.ones(n), np.cos(2 * g), np.sin(2 * g)]
+    x = np.linalg.lstsq(M, (h - D @ c) ** 2, rcond=None)[0]
+    e = float(np.hypot(*x[1:]))
+    if x[0] - e < 0.0025 or np.abs(np.sqrt(np.maximum(M @ x, 0)) - (h - D @ c)).max() > close:
+        return None
+    a, b = hundredth(np.sqrt(x[0] + e)), hundredth(np.sqrt(x[0] - e))
+    return Loop([dict(t="circle", c=c, r=(a + b) / 2, ccw=True) if a - b < 0.02 else
+                 dict(t="ellipse", c=c, ra=a, rb=b, d=ray(np.arctan2(x[2], x[1]) / 2), ccw=True)], None)
+
+
+def sided(ends, turn, D, g, close):
+    """Outlines of straight sides (that face the directions `turn`) with arcs between them: the same number at both ends"""
+    told = []
+    for h in ends:
+        arcs = []
+        for a, b in zip(turn, turn[1:] + [turn[0] + 2 * np.pi]):
+            w = (g - a) % (2 * np.pi)
+            on = (w > 0.02) & (w < b - a - 0.02)
+            if on.sum() < 4:
+                return None
+            M = np.c_[D[on], np.ones(on.sum())]
+            x = np.linalg.lstsq(M, h[on], rcond=None)[0]
+            if np.abs(M @ x - h[on]).max() > close or x[2] < -close:
+                return None
+            arcs.append((x[:2], max(hundredth(x[2]), 0.0), a, b))
+        told.append(arcs)
+    sharp = [max(arcs[j][1] for arcs in told) < 0.03 for j in range(len(turn))]      # a corner from end to end
+    loops = []
+    for arcs in told:
+        ents = [[c.copy(), c.copy(), c, 0.0] if s else [c + max(r, 0.01) * ray(a), c + max(r, 0.01) * ray(b), c, max(r, 0.01)]
+                for (c, r, a, b), s in zip(arcs, sharp)]
+        for j, (_, q, _, _) in enumerate(ents):
+            t, out = ents[(j + 1) % len(ents)][0], ray(arcs[j][3])
+            along = np.array([-out[1], out[0]])
+            if (t - q) @ along < -close or abs((t - q) @ out) > 2 * close:
+                return None
+            if (t - q) @ along < 0.01:            # a hair, so that it is there at both ends
+                m = (t + q) / 2
+                q[:], t[:] = m - 0.005 * along, m + 0.005 * along
+        E = []
+        for j, (p, q, c, r) in enumerate(ents):
+            if not sharp[j]:                      # its centre once more, now that its ends have moved
+                r, m, d = max(r, np.hypot(*(q - p)) / 2), (p + q) / 2, q - p
+                up = np.array([-d[1], d[0]]) / max(np.hypot(*d), 1e-12) * np.sqrt(max(r * r - (d @ d) / 4, 0.0))
+                E.append(dict(t="arc", a=p.copy(), b=q.copy(), c=min((m + up, m - up), key=lambda x: np.hypot(*(x - c))), r=float(r), ccw=True))
+            E.append(dict(t="line", a=(p if sharp[j] else q).copy(), b=ents[(j + 1) % len(ents)][0].copy()))
+        loops.append(Loop(E, None))
+    return loops
+
+
+def even(S, t, z0, z1, close=0.04):
+    """An outline that bulges everywhere, followed through the slices: the stretches in which it changes evenly, or not at
+    all. Where the edge between two of them is rounded they are carried on until they meet; the rounding is made at the
+    end. S: the Stack, t: its track. -> [(rings, where it begins, where it ends)] from the bottom up"""
+    import manifold3d as md
+    g = 2 * np.pi * np.arange(180) / 180
+    D = np.c_[np.cos(g), np.sin(g)]
+    bulges = lambda p: area2(p) > 0.985 * md.CrossSection([p]).hull().area()
+    P = [np.asarray(p, float) for _, p in t]
+    zs, H, ok = np.array([S.zs[i] for i, _ in t]), np.array([(p @ D.T).max(0) for p in P]), [bulges(p) for p in P]
+    at = lambda i, j, z: H[i] + (H[j] - H[i]) * (z - zs[i]) / (zs[j] - zs[i])
+
+    def longest(lo, hi):
+        best = None
+        for i in range(lo, hi - 3):
+            for j in range(hi, max(i + 3, best[1] - best[0] + i if best else 0), -1):
+                if all(ok[i:j + 1]) and np.abs(at(i, j, zs[i:j + 1, None]) - H[i:j + 1]).max() < close:
+                    best = i, j
+                    break
+        return (longest(lo, best[0]) + [best] + longest(best[1], hi)) if best else []
+
+    def end(i, j, k, step, z):                    # between the last slice that fits and the first that does not
+        if not 0 <= k + step < len(P):
+            return z
+        a, b = zs[k], zs[k + step]
+        for _ in range(9):
+            c = (a + b) / 2
+            R = [np.asarray(p, float) for p in S.cut(c)]
+            a, b = (c, b) if any(np.abs((p @ D.T).max(0) - at(i, j, c)).max() < close for p in R if area2(p) > 0) else (a, c)
+        return float(a)
+    runs = longest(0, len(P) - 1)
+    ends = [[end(i, j, i, -1, z0), end(i, j, j, 1, z1)] for i, j in runs]
+    for k in range(len(runs) - 1):
+        a, b = ends[k][1], ends[k + 1][0]
+        if b - a > max(0.25 * min(q[1] - q[0] for q in ends[k:k + 2]), 0.1) + 1.0:
+            continue
+        z = np.linspace(min(a, b) - 0.02, max(a, b) + 0.02, 61)
+        miss = [np.abs(at(*runs[k], c) - at(*runs[k + 1], c)).mean() for c in z]
+        c = float(z[int(np.argmin(miss))]) if min(miss) < 0.1 else (a + b) / 2 if b - a < 0.1 else None
+        if c is not None:
+            ends[k][1] = ends[k + 1][0] = c
+    return [([(float(zs[k]), P[k]) for k in range(i, j + 1)], a, b) for (i, j), (a, b) in zip(runs, ends) if b - a > 0.05]
+
+
+def ruled(rings, z0, z1, plane, op, close=0.05):
+    """A loft between two rounded outlines, straight all the way: a slot that becomes a circle, a square that becomes
+    round. rings: [(height, outline)]. No corner can be followed there. But an outline that bulges everywhere is told by
+    how far it reaches in every direction, and on such a loft that changes evenly with the height. Both ends are drawn
+    with the same number of lines and arcs, so that Fusion joins like to like: a side that vanishes is left 0.01 mm long.
+    -> feature or None"""
+    if len(rings) < 5:
+        return None
+    n = 720
+    g = 2 * np.pi * np.arange(n) / n
+    D = np.c_[np.cos(g), np.sin(g)]
+    import manifold3d as md
+    H, zs = [], np.array([z for z, _ in rings])
+    for _, p in rings:
+        p = np.asarray(p, float)
+        if area2(p) < 0.985 * md.CrossSection([p]).hull().area():
+            return None
+        H.append((p @ D.T).max(0))
+    H = np.array(H)
+    A = np.c_[np.ones(len(zs)), (zs - z0) / (z1 - z0)]
+    k = np.linalg.lstsq(A, H, rcond=None)[0]
+    if np.abs(A @ k - H).max() > close or np.abs(A @ k - H).mean() > 0.4 * close:
+        return None
+    still = np.abs(k[1]).max() < 0.03             # it does not change at all
+    ends = (np.median(H, axis=0),) * 2 if still else (k[0], k[0] + k[1])
+    # the straight sides of either end: where the outline jumps on by a stretch while it hardly turns
+    sides = []
+    for h in ends:
+        x = h[:, None] * D + (np.roll(h, -1) - np.roll(h, 1))[:, None] / (2 * (g[1] - g[0])) * np.c_[-D[:, 1], D[:, 0]]
+        d = np.hypot(*(np.roll(x, -1, 0) - x).T)
+        size = np.ptp(x, axis=0).max()
+        if size < 0.2:
+            return None
+        i = np.nonzero(d > 0.02 * size + 4 * np.median(d))[0]
+        for q in np.split(i, np.nonzero(np.diff(i) > 3)[0] + 1) if len(i) else []:
+            sides.append(float(g[q] @ d[q] / d[q].sum() + (g[1] - g[0]) / 2))
+        if len(i) and i[0] < 3 and i[-1] > n - 4 and len(sides) > 1:       # one side found at both ends of the list
+            a = sides.pop()
+            sides = [(s if abs(s) > 0.05 else (s + a - 2 * np.pi) / 2) for s in sides]
+    sides.sort()
+    turn = []
+    for s in sides:                               # the same side of both ends
+        if turn and s - turn[-1] < 0.05:
+            turn[-1] = (turn[-1] + s) / 2
+        else:
+            turn.append(s)
+    if len(turn) > 1 and turn[0] + 2 * np.pi - turn[-1] < 0.05:
+        turn.pop()
+    if len(turn) == 1 or len(turn) > 12:
+        return None
+    loops = sided(ends, turn, D, g, close) if turn else [whole_round(h, D, g, close) for h in ends]
+    if not loops or None in loops:
+        return None
+    for q in loops:
+        q.raw = q.polygon(0.05)
+        if area2(q.raw) <= 0:
+            return None
+    if still:
+        return dict(type="extrude", op=op, plane=plane(z0), loops=[loops[0]], dir=1, distance=float(z1 - z0), on_face=False)
+    return dict(type="loft", op=op, plane=plane(z0), loops=[loops[0]], plane2=plane(z1), loops2=[loops[1]], dir=1, distance=float(z1 - z0))
+
+
 def fit(sections, plane, op, z0, z1, close, step=None):
     """As few of the sections as describe all of them -> (feature, largest difference, where that is) or None."""
     zs = np.array([z for z, _ in sections])
@@ -279,14 +447,16 @@ class Stack:
         self.levels = [self.cut(z) for z in self.zs]
         self.tracks = []
         live = []                                 # [[(level, ring)]]
+        about = lambda p: (np.sign(area2(p)), p.min(0), p.max(0))
+        known = []                                # the same of the last ring of each
         for i, R in enumerate(self.levels):
-            pairs = []
+            pairs, new = [], [about(q) for q in R]
             for x, t in enumerate(live):
-                P = t[-1][1]
+                P, (s, lo, hi), most = t[-1][1], known[x], 0.75 + 2.5 * (self.zs[i] - self.zs[t[-1][0]])
                 for y, Q in enumerate(R):
-                    if np.sign(area2(P)) == np.sign(area2(Q)):
+                    if s == new[y][0] and max((new[y][1] - hi).max(), (lo - new[y][2]).max()) < most:
                         g = self.far(P, Q)
-                        if g < 0.75 + 2.5 * (self.zs[i] - self.zs[t[-1][0]]):
+                        if g < most:
                             pairs.append((g, x, y))
             used, taken = set(), set()
             for g, x, y in sorted(pairs):
@@ -294,8 +464,11 @@ class Stack:
                     used.add(x)
                     taken.add(y)
                     live[x].append((i, R[y]))
+                    known[x] = new[y]
             self.tracks += [t for x, t in enumerate(live) if x not in used]
-            live = [t for x, t in enumerate(live) if x in used] + [[(i, Q)] for y, Q in enumerate(R) if y not in taken]
+            fresh = [y for y in range(len(R)) if y not in taken]
+            live = [t for x, t in enumerate(live) if x in used] + [[(i, R[y])] for y in fresh]
+            known = [k for x, k in enumerate(known) if x in used] + [new[y] for y in fresh]
         self.tracks += live
 
     def cut(self, z):

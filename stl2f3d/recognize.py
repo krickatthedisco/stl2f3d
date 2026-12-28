@@ -85,6 +85,8 @@ def unify(m, regs):
     lab, other = np.repeat(m.label, 3), m.label[m.twin // 3]
     pairs = {(int(a), int(b)) for a, b in zip(lab[lab < other], other[lab < other])}
     for a, b in sorted(pairs):
+        if a < 0 or b >= len(regs):
+            continue
         s, t = regs[a].surf, regs[b].surf
         if s.kind == t.kind == "cyl" and abs(s.r - t.r) < 0.01 and abs(s.a @ t.a) > PAR and \
                 np.linalg.norm(np.cross(s.c - t.c, s.a)) < 0.01 and getattr(regs[a], "sign", 1) == getattr(regs[b], "sign", 1):

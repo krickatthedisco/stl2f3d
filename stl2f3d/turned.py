@@ -68,9 +68,9 @@ def axis(m, least=0.45):
     return a, q[0] * u + q[1] * v, share
 
 
-def profile(m, a, c, n=16):
+def profile(m, a, c, n=16, thin=0.0):
     """The half section most sections agree with, its corners where the mesh has them -> [outline as (radius, height)],
-    the largest first: more than one where rings are held together by spokes"""
+    the largest first: more than one where rings are held together by spokes. thin: crusts up to twice this are left out"""
     import manifold3d as md
     b, (u, v) = air.solid_of(m), frame(a)
     r, z = np.linalg.norm(np.cross(m.V - c, a), axis=1), m.V @ a
@@ -80,7 +80,9 @@ def profile(m, a, c, n=16):
         e = np.cos(t) * u + np.sin(t) * v
         k = np.cross(e, a)
         A = np.array([e, a, k])
-        S.append(b.transform(np.c_[A, [-(c @ e), 0, -(c @ k)]].astype(float)).slice(0.0) ^ half)
+        s = b.transform(np.c_[A, [-(c @ e), 0, -(c @ k)]].astype(float)).slice(0.0) ^ half
+        J = md.JoinType.Miter
+        S.append(s.offset(-thin, J, 4.0).offset(thin, J, 4.0) if thin else s)
     far = [sum((p - q).area() + (q - p).area() for q in S) for p in S]
     s = S[int(np.argmin(far))]
     polys = sorted((p for p in (np.asarray(p, float) for p in s.to_polygons()) if area2(p) > 0.05), key=area2, reverse=True)
@@ -105,6 +107,20 @@ def profile(m, a, c, n=16):
         if len(out) > 2 and area2(out) > 0.5 * area2(P):
             found.append(out)
     return found
+
+
+def within(X, P, by):
+    """Which of these points (radius, height) lie in the outline P, further than `by` from its edge?"""
+    A, d = P, np.roll(P, -1, 0) - P
+    inside, near = np.zeros(len(X), bool), np.full(len(X), 9e9)
+    for a, e in zip(A, d):
+        w = X - a
+        t = np.clip((w @ e) / max(e @ e, 1e-18), 0, 1)
+        if a[0] > 1e-6 or (a + e)[0] > 1e-6:      # the axis is no edge
+            near = np.minimum(near, np.hypot(*(w - t[:, None] * e).T))
+        up = (a[1] > X[:, 1]) != (a[1] + e[1] > X[:, 1])
+        inside ^= up & (X[:, 0] < a[0] + (X[:, 1] - a[1]) * e[0] / (e[1] if e[1] else 1.0))
+    return inside & (near > by)
 
 
 def body(m):

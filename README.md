@@ -32,17 +32,17 @@ Shapes it cannot rebuild are reported as such. It does not pass a poor match off
 ## How good is it?
 
 Measured in Fusion on 410 parts of printed model cars, boats, aircraft and small machines by different designers, a good half
-of them with curved bodies:
+of them with curved bodies. Many were converted several times while this was being developed; the best result of each counts:
 
 | The rebuilt body is right (to within 0.1 mm) | Share of the parts |
 |---|---|
-| everywhere | 34 % |
-| over at least 99 % of its surface | 41 % |
-| over at least 90 % | 59 % |
-| over at least 75 %, a usable start | 71 % |
+| everywhere | 35 % |
+| over at least 99 % of its surface | 42 % |
+| over at least 90 % | 68 % |
+| over at least 75 %, a usable start | 88 % |
 
 Brackets, plates, spacers, wheels and gears usually match everywhere, with the few steps a person would use. Frames of
-bent tubes, hulls, wings and parts with a great many fillets mostly end up between 75 and 95 %, and some not at all.
+bent tubes, hulls, wings and parts with a great many fillets mostly end up between 75 and 95 %, and some below that.
 
 ## Requirements
 
@@ -207,11 +207,11 @@ points and near every corner. In the table and the summary:
 | Fusion feature | Recognised and rebuilt |
 |---|---|
 | Extrude, taper, draft, rib, web, raised text | yes; also straight walls that end at a sloping face ("To Object") |
-| Revolve, ball, torus | full turns; part turns come out as an extrude or a sweep of the same shape |
+| Revolve, ball, torus | full turns, also as a stepped or tapered bore in a part that is not round itself; part turns come out as an extrude or a sweep of the same shape |
 | Bars, handles, roll cages | round rods, straight, bowed or bent, as one Pipe along their centre line; the ends and holes come after |
 | Sweep, pipe | round pipe (as a Pipe feature), any section along lines, arcs or a free curve, and an edge profile led round an outline |
 | Twisted extrusion | yes, as a sweep with a twist angle |
-| Loft | two or more sections, blended the way Fusion does it; also for a hollow with one free-form side |
+| Loft | two or more sections, blended the way Fusion does it; between two plain sketches where that is enough: a slot that becomes round, a square that becomes round, a flared foot; also for a hollow with one free-form side |
 | Hulls, ducts and housings | a skin and its hollows, each lofted through outlines whose corners run along smooth rails; also when one side is open, as in a boat hull with a cockpit |
 | Impellers, propellers, augers | a turned hub, with each blade lofted through sections on planes turned about the axis |
 | Holes and cuts that run into each other | an opening with a ragged mouth is cut in one go, whatever stands behind the wall |

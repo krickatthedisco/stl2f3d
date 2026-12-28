@@ -206,8 +206,12 @@ def longer(m, p, d, r):
     """How far beyond p, in the direction d, the round wall goes on"""
     X = m.V - p
     t = X @ d
-    off = np.linalg.norm(X - t[:, None] * d, axis=1)
-    ok = np.sort(t[(np.abs(off - r) < 0.05 * r) & (t > -0.5 * r) & (t < 8 * r)])
+    out = X - t[:, None] * d
+    off = np.linalg.norm(out, axis=1)
+    on = (np.abs(off - r) < 0.05 * r) & (t > -0.5 * r) & (t < 8 * r)
+    f = np.nonzero((on[m.F].sum(1) > 1) & (np.abs(m.N @ d) < 0.3))[0]  # only facets that face away from the line: not the rim of a foot
+    k = np.unique(m.F[f][on[m.F[f]] & ((m.N[f][:, None] * out[m.F[f]]).sum(2) > 0.8 * r)])
+    ok = np.sort(t[k])
     far = 0.0
     for x in ok:
         if x > far + 2.0 * r:
@@ -315,6 +319,94 @@ def drawn(path, r):
     return out
 
 
+def steady(Q, r):
+    """The first points of a line wander where the bar runs into something. If it is straight right after, they go onto that."""
+    s = np.r_[0, np.cumsum(np.linalg.norm(np.diff(Q, axis=0), axis=1))]
+    if s[-1] < 4 * r:
+        return Q
+    i = (s > 0.7 * r) & (s < 2.7 * r)
+    if i.sum() < 4:
+        return Q
+    c = Q[i].mean(0)
+    d = np.linalg.svd(Q[i] - c, full_matrices=False)[2][0]
+    on = lambda X: c + ((X - c) @ d)[:, None] * d
+    if np.linalg.norm(on(Q[i]) - Q[i], axis=1).max() > 0.01 + 0.012 * r:
+        return Q
+    Q, first = Q.copy(), s <= 0.7 * r
+    Q[first] = on(Q[first])
+    way = np.sign((Q[-1] - Q[0]) @ d) if abs((Q[i][-1] - Q[i][0]) @ d) < 1e-9 else np.sign((Q[i][-1] - Q[i][0]) @ d)
+    t = (Q @ d) * way
+    keep = np.ones(len(Q), bool)
+    keep[first] = t[first] < t[np.nonzero(i)[0][0]]
+    return Q[keep]
+
+
+def cornered(Q, r):
+    """A line in space as straight stretches with an arc between them, the way a person draws a bent pipe that does not
+    lie in one plane; or None if it is no such thing"""
+    s = np.r_[0, np.cumsum(np.linalg.norm(np.diff(Q, axis=0), axis=1))]
+    X = np.c_[[np.interp(np.linspace(0, s[-1], max(40, int(s[-1] / (0.15 * r)))), s, Q[:, k]) for k in range(3)]].T
+    near = 0.015 + 0.012 * r
+
+    def straight(i, j):
+        d = unit(X[j] - X[i])
+        w = X[i:j + 1] - X[i]
+        return np.linalg.norm(w - (w @ d)[:, None] * d, axis=1).max() < near
+    runs, i, least = [], 0, max(4, int(1.0 * r / np.linalg.norm(X[1] - X[0])))
+    while i + least < len(X):
+        if not straight(i, i + least):
+            i += 1
+            continue
+        j = i + least
+        while j + 1 < len(X) and straight(i, j + 1):
+            j += 1
+        c = X[i:j + 1].mean(0)
+        d = np.linalg.svd(X[i:j + 1] - c, full_matrices=False)[2][0]
+        runs.append((c, d * np.sign(d @ (X[j] - X[i])), i, j))
+        i = j
+        if len(runs) > 1:                         # the same stretch, with a small jog where another bar joins it
+            (c, d, a, b), (e, w, p, q) = runs[-2:]
+            if d @ w > 0.9985 and np.linalg.norm(np.cross(X[p] - c, d)) < 0.15 * r and np.linalg.norm(np.cross(X[b] - e, w)) < 0.15 * r:
+                runs[-2:] = [(c, d, a, q) if b - a >= q - p else (e, w, a, q)]
+    # on a wide bend a short piece looks straight as well
+    runs = [q for k, q in enumerate(runs) if k in (0, len(runs) - 1) or np.linalg.norm(X[q[3]] - X[q[2]]) > 2 * r]
+    if not 2 <= len(runs) <= 12:
+        return None
+    c, d, *_ = runs[0]
+    path = [(c + ((X[0] - c) @ d) * d, None)]
+    for (c, d, _, j), (e, w, i, _) in zip(runs, runs[1:]):
+        t = np.linalg.lstsq(np.c_[d, -w], e - c, rcond=None)[0]
+        p, q = c + t[0] * d, e + t[1] * w
+        turn = float(np.arccos(np.clip(d @ w, -1, 1)))
+        if np.linalg.norm(p - q) > 0.15 * r + 0.05 or turn < 0.02:
+            return None
+        o, half = (p + q) / 2, (np.pi - turn) / 2
+        room = np.linalg.norm(X[max(j - 2, 0):i + 3] - o, axis=1).min()
+        R = room / (1 / np.sin(half) - 1)         # how closely the line passes the corner tells the radius
+        R = round(R, 1) if abs(round(R, 1) - R) < 0.05 * R else R
+        path.append((o, float(R / np.tan(half)) if R > 1.02 * r else 0.0))       # tighter than the bar is thick: a sharp corner
+    c, d, *_ = runs[-1]
+    path.append((c + ((X[-1] - c) @ d) * d, None))
+    for k in range(len(path) - 1):                # an arc after the other: they may not run into each other
+        g = sum(q[1] or 0 for q in path[k:k + 2])
+        long = np.linalg.norm(path[k + 1][0] - path[k][0])
+        if g > long:
+            path[k:k + 2] = [(o, a and a * long / g * 0.999) for o, a in path[k:k + 2]]
+    out = drawn(path, r)
+    many = lambda e: int(np.linalg.norm(np.subtract(e["b"], e["a"])) * 1.6 / (0.05 * r)) + 2
+    P = np.vstack([np.linspace(e["a"], e["b"], many(e)) if e["t"] == "line" else _arc(e, many(e)) for e in out])
+    far = np.array([np.linalg.norm(P - x, axis=1).min() for x in X[::3]])
+    return out if np.percentile(far, 80) < 0.04 + 0.01 * r and far.max() < 0.25 * r else None      # neat, but not at the cost of being right
+
+
+def _arc(e, count=30):
+    c = np.array(e["c"])
+    a, m = np.array(e["a"]) - c, np.array(e["mid"]) - c
+    n = unit(np.cross(a, m))
+    t = np.linspace(0, 2 * np.arccos(np.clip(unit(a) @ unit(m), -1, 1)), count)[:, None]
+    return c + np.cos(t) * a + np.sin(t) * np.cross(n, a)
+
+
 def round_the_corner(path, r):
     """Tight bends as one arc. In a bend hardly wider than the bar itself the middle of the wall is hard to tell, and comes
     out as a few wobbly pieces of curve, which no bar can be led along."""
@@ -399,6 +491,7 @@ def rods(rec, m, tol, patience=120, bare=False):
         straight, feats = [], []
         sweep = lambda path: feats.append(dict(type="sweep", op="join", diameter=round(2 * r, 4), path=path, body=0))
         for Q in lines:
+            Q = steady(steady(Q, r)[::-1], r)[::-1]
             Q = np.vstack([longer(m, Q[0], unit(Q[0] - Q[min(3, len(Q) - 1)]), r), Q, longer(m, Q[-1], unit(Q[-1] - Q[-min(4, len(Q))]), r)])
             o = Q.mean(0)
             _, _, Vt = np.linalg.svd(Q - o, full_matrices=False)
@@ -411,7 +504,7 @@ def rods(rec, m, tol, patience=120, bare=False):
             if up < 0.04 + 0.04 * r:              # nobody bends a bar out of its plane by a hair
                 sweep(round_the_corner(skins.flat_path(Q, Vt[2], 0.02, r), r))
             else:
-                sweep([dict(t="spline", pts=skins.few_points(Q, 0.03 + 0.005 * r).tolist())])
+                sweep(cornered(Q, r) or [dict(t="spline", pts=skins.few_points(Q, 0.03 + 0.005 * r).tolist())])
         for p in chains(straight, r):
             sweep(drawn(p, r))
         for f in feats:

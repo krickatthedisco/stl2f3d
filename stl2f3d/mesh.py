@@ -311,10 +311,45 @@ def load(path, unit="mm", strict=True):
     Vs, Fs, n, warnings = [], [], 0, []
     for T in parts:                                  # clean bodies separately so touching ones stay apart
         V, F = _clean_soup(T, warnings, strict)
+        V, F = _in_one_piece(V, F, warnings)
         Vs.append(V)
         Fs.append(F + n)
         n += len(V)
     return Mesh(np.vstack(Vs), np.vstack(Fs)), sorted(set(warnings))
+
+
+def _in_one_piece(V, F, warnings):
+    """Leaves out shells that are flat, and joins those that share edges and run into each other: one part, drawn in pieces."""
+    m = Mesh(V, F)
+    comp = m.components()
+    if comp.max() < 1:
+        return V, F
+    def some(c):
+        used, inv = np.unique(F[c], return_inverse=True)
+        return Mesh(V[used], inv.reshape(-1, 3))
+    parts = [some(comp == i) for i in range(comp.max() + 1)]
+    thick = [abs(p.volume) / max(float(p.area.sum()), 1e-12) for p in parts]
+    kept = [p for p, t in zip(parts, thick) if t > 1e-6 * m.diag]
+    if not kept:
+        return V, F
+    if len(kept) < len(parts):
+        warnings.append("left out %d flat shell%s" % (len(parts) - len(kept), "s" * (len(parts) - len(kept) > 1)))
+    if len(kept) > 1 and any("touches itself" in w for w in warnings) and all(p.volume > 0 for p in kept):
+        from . import air
+        try:
+            whole = air.solid_of(kept[0])
+            for p in kept[1:]:
+                whole = whole + air.solid_of(p)
+            g = whole.to_mesh64()
+            one = Mesh(np.asarray(g.vert_properties)[:, :3], np.asarray(g.tri_verts).astype(int))
+            total = sum(p.volume for p in kept)
+            if (one.twin >= 0).all() and one.components().max() + 1 < len(kept) and one.volume < (1 - 1e-4) * total:
+                warnings.append("joined shells that run into each other")
+                return one.V, one.F
+        except (ValueError, RuntimeError, IndexError):
+            pass
+    n = np.cumsum([0] + [len(p.V) for p in kept])
+    return np.vstack([p.V for p in kept]), np.vstack([p.F + k for p, k in zip(kept, n)])
 
 
 def _clean_soup(T, warnings, strict=True):

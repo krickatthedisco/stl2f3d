@@ -4,6 +4,8 @@ Each step is the one that puts most of the surface right for the least to draw: 
 face, a hole, or a Shell. When the best one left is not worth its trouble, that is the end. Few plain steps that are
 nearly right are worth more than many that chase the last tenth."""
 import time
+from types import SimpleNamespace
+
 import numpy as np
 from . import air, hollow, rods, shells, turned, unrounded
 from .mesh import Mesh, area2, frame
@@ -32,6 +34,8 @@ class Hand:
     def __init__(self, rec, m, tol, until):
         self.m, self.tol, self.until, self.nets, self.rims, self.keep = m, tol, until, {}, None, None
         self.turn = None                          # the axis a turned part was made about
+        self.axis = None                          # the axis most of its round faces share; () if there is none
+        self.others = []                          # what else the last look at it has found
         self.solid = False                        # no Shell, whatever it looks like
         self.edges = {}                           # what the part has along the edges of the bodies made so far
         self.most = 0.6 * float(np.ptp(m.V, axis=0).min()) + 0.1               # no fillet or chamfer is larger than this
@@ -41,7 +45,7 @@ class Hand:
         f = np.sort(rng.choice(len(m.F), 5000, p=m.area / m.area.sum()))
         r = np.sort(rng.random((len(f), 2)), axis=1)
         w = np.c_[r[:, 0], r[:, 1] - r[:, 0], 1 - r[:, 1]]
-        self.P = (m.V[m.F[f]] * w[:, :, None]).sum(1)
+        self.P, self.Pf = (m.V[m.F[f]] * w[:, :, None]).sum(1), f
         self.ds = [d for d in np.eye(3)]
         self.ds += [d for d in ways(m, 9) if not any(abs(d @ q) > 0.9999 for q in self.ds)]
 
@@ -56,7 +60,9 @@ class Hand:
             return np.full(len(X), 9e9)
         k = id(b)
         if k not in self.nets or self.nets[k][0] is not b:
-            if len(self.nets) > 400:
+            # what is kept to look distances up quickly takes about 350 bytes a triangle, and a process may have 3 GB
+            held = sum(len(q.F) + (len(q._fine[1]) if getattr(q, "_fine", None) else 0) for _, q in self.nets.values())
+            if len(self.nets) > 400 or held > 1500000:
                 self.nets.clear()
             self.nets[k] = b, mesh(b)
         return closest(X, self.nets[k][1], cap)[0]
@@ -66,7 +72,7 @@ class Hand:
         """The best body of this kind to start from: (features, solid, points that are right) or None"""
         out = []
         if kind == "outline":                     # its outline from one side, pulled straight
-            out = [(s, d, l0, l1) for d in self.ds[:7] for s, l0, l1 in [shadow(self.b, d)]]
+            out = [(self.without_lofts(s, d, l0, l1), d, l0, l1) for d in self.ds[:7] for s, l0, l1 in [shadow(self.b, d)]]
         elif kind == "stretch":                   # only the part of the length over which its section stays the same
             out = [q for q in map(self.stretch, self.ds[:7]) if q]
         drawn = {}
@@ -106,6 +112,21 @@ class Hand:
         if id(fs) in drawn:                       # its rounded corners as fillets
             fs = self.teller.draw(*drawn[id(fs)], "join", "all") or fs
         return fs, H, hit
+
+    def without_lofts(self, s, d, l0, l1):
+        """This outline without the openings that widen or lean on their way through: those are lofts, cut by themselves"""
+        import manifold3d as md
+        rings = [np.asarray(p, float) for p in s.to_polygons()]
+        holes = [p[::-1] for p in rings if area2(p) < -1]
+        if not holes or len(holes) > 16:
+            return s
+        for q in (air.prism([p for p in rings if area2(p) > 0], d, l0, l1) - self.b).decompose():
+            mine = [p for p in holes if (air.prism([p], d, l0, l1) ^ q).volume() > 0.5 * area2(p) * (l1 - l0)]
+            if len(mine) != 1 or q.volume() < 1.1 * area2(mine[0]) * (l1 - l0) or time.time() > self.until:
+                continue
+            if any((b ^ q).volume() > 0.9 * q.volume() and (b ^ self.b).volume() < 0.03 * b.volume() for _, b in self.lofts(d, q, True)):
+                s = s + md.CrossSection([mine[0]]).offset(1e-3, md.JoinType.Miter, 2.0)
+        return s
 
     def stretch(self, d):
         """The longest run along d with one and the same section, if it is not all of it -> (section, d, from, to)"""
@@ -178,20 +199,76 @@ class Hand:
         t = max(t, key=lambda t: len(t) * area2(t[len(t) // 2][1]))
         if len(t) < 0.5 * len(S.zs):
             return None
+        return self.along(S, t)
+
+    def lofts(self, a, q, plain):
+        """Everything in a leftover that widens, narrows or leans on its way along a: a loft for each. They may well hang
+        together, as the holes of a nozzle do where they come out: [([loft], solid)]"""
+        S = whole = shells.Stack(q, a, 25, 0.0)
+        out = []
+        size = lambda t: sum(area2(p) for _, p in t)
+
+        def pieces(t):                            # a crust that goes on from a rim has nothing to do with it
+            out = [[]]
+            for i, p in t:
+                w = area2(p)
+                if out[-1] and not 1 / 3 < w / max(area2(out[-1][-1][1]), 1e-9) < 3:
+                    out.append([])
+                if w > 0.5:
+                    out[-1].append((i, p))
+            return [q for q in out if len(q) > 1]
+        good = lambda S: sorted((q for t in S.tracks for q in pieces(t)), key=size, reverse=True)
+        step = (S.hi - S.lo) / len(S.zs)
+        for t in good(whole)[:8]:
+            if time.time() > self.until or size(t) * step < 0.004 * self.volume:
+                break
+            S = whole
+            if len(t) < 10:                       # a short piece of something long: sliced more finely by itself
+                if size(t) * step < 0.008 * self.volume:
+                    continue
+                z0, z1 = S.zs[t[0][0]] - step, S.zs[t[-1][0]] + step
+                S = shells.Stack(q.trim_by_plane(np.asarray(a, float).tolist(), z0).trim_by_plane((-np.asarray(a, float)).tolist(), -z1), a, 25, 0.0)
+                near = [w for w in good(S)[:6] if len(w) > 4]
+                if not near:
+                    continue
+                m = np.asarray(t[len(t) // 2][1]).mean(0)
+                t = min(near, key=lambda w: np.hypot(*(np.asarray(w[len(w) // 2][1]).mean(0) - m)) - 0.3 * np.sqrt(size(w) / len(w)))
+            c = [np.append(np.asarray(p).mean(0), np.sqrt(area2(p))) for _, p in (t[0], t[-1])]
+            if np.abs(c[0] - c[1]).max() < 0.05:  # straight: no need for a loft
+                continue
+            got = self.along(S, t, plain)
+            if got:
+                out.append(got)
+        return out
+
+    def along(self, S, t, plain=False):
+        """A loft through one outline and what becomes of it from slice to slice: ([loft], solid) or None. Better still
+        some that run straight from one sketch to the next; plain: only those"""
         i0, i1 = t[0][0], t[-1][0]
         z0 = S.lo if i0 == 0 else S.end(S.zs[i0], S.zs[i0 - 1], t[0][1])
         z1 = S.hi if i1 == len(S.zs) - 1 else S.end(S.zs[i1], S.zs[i1 + 1], t[-1][1])
-        got = S.stretches(z0, z1, dict(t), 0.08, self.until, False, 0)
-        if not got:
-            return None
-        f = max(got, key=lambda g: g[0]["distance"])[0]
-        for key, z in (("plane", z0), ("plane2", z1)):       # right to the ends, if it nearly gets there
-            if abs(f[key]["offset"] - z) < 0.06 * (z1 - z0):
-                S.move(f, key, z)
-        f.update(body=0, op="join")
+        plane = lambda z: dict(n=S.a.tolist(), u=S.u.tolist(), v=S.v.tolist(), o=(S.a * z).tolist(), offset=float(z))
+        fs = [shells.ruled(*run, plane, "join") for run in shells.even(S, t, z0, z1)]
+        fs = [f for f in fs if f]
+        rings = [q[0].ents[0] for f in fs for q in (f["loops"], f.get("loops2", f["loops"]))]
+        if fs and all(e["t"] == "circle" and np.hypot(*(e["c"] - rings[0]["c"])) < 0.03 for e in rings):
+            return None                           # that is turned, not lofted: see lathe
+        if sum(f["distance"] for f in fs) < (0.4 if plain else 0.8) * (z1 - z0):
+            if plain:
+                return None
+            got = S.stretches(z0, z1, dict(t), 0.08, self.until, False, 0)
+            if not got:
+                return None
+            f = max(got, key=lambda g: g[0]["distance"])[0]
+            for key, z in (("plane", z0), ("plane2", z1)):   # right to the ends, if it nearly gets there
+                if abs(f[key]["offset"] - z) < 0.06 * (z1 - z0):
+                    S.move(f, key, z)
+            fs = [f]
+        for f in fs:
+            f.update(body=0, op="join")
         from .verify import simulate
         try:
-            return [f], simulate([dict(f, op="new")], 1)[0]
+            return fs, simulate([dict(f, op="join" if k else "new") for k, f in enumerate(fs)], 1)[0]
         except (ValueError, RuntimeError, IndexError):
             return None
 
@@ -346,6 +423,35 @@ class Hand:
                 ok[j] = np.linalg.norm(w - t[..., None] * d[None], axis=2).min(1) < reach
         return ok.mean() > 0.97
 
+    def lathe(self, q, key, hit):
+        """This leftover as something turned: [([revolve], solid, which points are deep in it)]"""
+        if (key, "turned") not in self.seen:
+            self.seen[key, "turned"] = out = []
+            if self.axis is None:
+                self.axis = turned.axis(self.m, 0.2) or ()
+            from .verify import simulate
+            try:
+                m = mesh(q.simplify(0.004))
+                # what is wrong here on the part itself: a leftover may have thin crusts hanging on it that hide its axis
+                lo, hi = m.V.min(0) - NEAR, m.V.max(0) + NEAR
+                off, n = np.unique(self.Pf[~hit & ((self.P > lo) & (self.P < hi)).all(1)], return_counts=True)
+                there = SimpleNamespace(V=self.m.V, F=self.m.F[off], N=self.m.N[off], area=n.astype(float))
+                done = []
+                for find in (lambda: turned.axis(m, 0.3), lambda: turned.axis(there, 0.25) if len(off) > 60 else None, lambda: self.axis):
+                    got = find()
+                    if not got or any(np.abs(np.cross(got[0], a)).max() < 1e-3 and np.linalg.norm(np.cross(c - got[1], a)) < 0.05 for a, c in done):
+                        continue
+                    done.append(got[:2])
+                    for P in turned.profile(m, got[0], got[1], thin=NEAR)[:3]:
+                        f = turned.ring(P, got[0], got[1]) if time.time() < self.until else None
+                        if f:
+                            w = self.P - got[1]
+                            at = np.c_[np.linalg.norm(np.cross(w, got[0]), axis=1), self.P @ got[0]]
+                            out.append(([f], simulate([dict(f, op="new")], 1)[0], turned.within(at, P, NEAR)))
+            except (ValueError, RuntimeError, IndexError, np.linalg.LinAlgError):
+                pass
+        return self.seen[key, "turned"]
+
     def steps(self, H, hit, only=None):
         """The best next step: (points, features, how, bar) or None"""
         H = light(H)
@@ -367,21 +473,28 @@ class Hand:
                 corners = sum(len(shells.straight(np.asarray(p, float), 0.06)) for p in c.to_polygons())
                 gain = 100 * self.won(X, bar) / n
                 rows.append((gain - POINT * (1 + 0.08 * min(corners, 30)), gain, op, c, d, l0, l1, bar))
-            if q.volume() > 0.004 * self.volume and op == "cut":     # one that widens or leans on its way: a loft
+            # a straight bar may be nearly all of it: then there is no need to look for anything fancier
+            if any(b[4].volume() < 1.03 * q.volume() and (b[4] ^ q).volume() > 0.97 * q.volume() for b in self.seen[key]):
+                continue
+            if q.volume() > 0.004 * self.volume:  # one that widens or leans on its way: a loft
                 if (key, "loft") not in self.seen:
-                    self.seen[key, "loft"] = []
-                    for a in sorted(self.ds[:7], key=lambda a: shells.change(q, a))[:1]:
-                        got = self.lofted(a, 0.0, q)
-                        if got:
-                            self.seen[key, "loft"].append(got)
+                    way = min(self.ds[:7], key=lambda a: shells.change(q, a)) if op == "cut" else None
+                    self.seen[key, "loft"] = self.lofts(way, q, False) if way is not None else []
+                    for a in self.ds[:3]:         # those between two sketches are cheap to look for, and to draw
+                        if a is not way:
+                            self.seen[key, "loft"] += self.lofts(a, q, True)
                 for fs, bar in self.seen[key, "loft"]:
-                    if (bar ^ self.b).volume() < 0.03 * bar.volume():
+                    # one between two sketches may be simplified a little: a socket in a flared foot is cut afterwards
+                    if ((bar ^ self.b) if op == "cut" else (bar - self.b)).volume() < (0.03 if fs[0].get("mids") else 0.1) * bar.volume():
                         fs = [dict(f, op=op) for f in fs]
                         gain = 100 * self.won(X, bar) / n
                         rows.append((gain - POINT * cost(fs, self.volume), gain, op, fs, "ready", 0, 0, bar))
-            # perhaps the leftover is a shape of its own, a drilled hole say; not if a straight bar is nearly all of it
-            if any(b[4].volume() < 1.03 * q.volume() and (b[4] ^ q).volume() > 0.97 * q.volume() for b in self.seen[key]):
-                continue
+            if q.volume() > 0.004 * self.volume:  # a bore with steps and cones in it, or a turned boss
+                for fs, bar, deep in self.lathe(q, key, hit):
+                    fs = [dict(f, op=op) for f in fs]
+                    gain = 100 * (self.won(X, bar) - int((hit & deep).sum())) / n        # less what it spoils
+                    rows.append((gain - POINT * cost(fs, self.volume), gain, op, fs, "ready", 0, 0, bar))
+            # perhaps the leftover is a shape of its own, a drilled hole say
             if (key, "own") not in self.seen:
                 whole = air.mesh_of(q, self.tol) if q.num_tri() < 2500 else None
                 self.seen[key, "own"] = whole if whole is not None and len(whole.F) < 400 else None
@@ -404,7 +517,22 @@ class Hand:
                 v = (v + POINT if d is None else gain) - POINT * cost(fs, self.volume)
                 if v > 0.05 and (best is None or v > best[0]):
                     best = v, fs, op, bar
+        self.others = self.apart(best, rows) if best else []
         return best
+
+    def apart(self, best, rows):
+        """More steps out of the same look at the part: nearly as good as the best one, and nowhere near it or each other"""
+        out, taken = [], [best[3]]
+        for v, gain, op, c, d, l0, l1, bar in rows[:14]:
+            if v < max(0.5, 0.4 * best[0]) or len(out) > 5 or time.time() > self.until:
+                break
+            if d is None or any((bar ^ t).volume() > 1e-3 * min(bar.volume(), t.volume()) for t in taken):
+                continue
+            fs = c if isinstance(d, str) else self.teller.draw(c, d, l0, l1, op)
+            if fs and gain - POINT * cost(fs, self.volume) > max(0.5, 0.4 * best[0]):
+                out.append((gain - POINT * cost(fs, self.volume), fs, op, bar))
+                taken.append(bar)
+        return out
 
     def shell(self, H, hit, base):
         """A Shell, if what is not right yet lies at one depth under the surface -> (points, feature, solid, hits)"""
@@ -518,6 +646,13 @@ class Hand:
                     continue
             line.append(new)
             H, hit = G, now
+            for v, fs, op, bar in self.others if not shelled and self.turn is None else ():
+                G = H - bar if op == "cut" else H + bar
+                now = self.far(self.P, G, NEAR) < NEAR
+                if 100 * (now.mean() - hit.mean()) > 0.6 * v:
+                    trace("     and", op, [f["type"] for f in fs], "worth", round(v, 2))
+                    line.append((op, fs, bar))
+                    H, hit = G, now
             if self.keep:                         # should the time run out, this much is safe
                 self.keep([f for x in line for f in x[1]])
         self.until = end
