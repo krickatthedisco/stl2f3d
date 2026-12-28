@@ -6,7 +6,7 @@ import sys
 import tempfile
 import time
 import numpy as np
-from . import __version__, air, blades, constrain, hand, hardware, numbers, retell, rings, rods, semantics, sharpen, shells, toothed, tube_hull, twins, unrounded, verify, wings
+from . import __version__, air, blades, constrain, hand, hardware, numbers, puzzle, retell, rings, rods, semantics, sharpen, shells, toothed, tube_hull, twins, unrounded, verify, wings
 from .mesh import Mesh, load
 from .flush import flush
 from .recognize import SLACK, Recognizer
@@ -80,8 +80,8 @@ def dress_up_last(feats):
     return out
 
 
-def same_solid(a, b, bodies):
-    """Do two histories give the same solid (before edge blends)?"""
+def same_solid(a, b, bodies, strict=False):
+    """Do two histories give the same solid (before edge blends)? strict: but for films thinner than the simulation's own play"""
     try:
         A, B = verify.simulate(a, bodies), verify.simulate(b, bodies)
     except (ValueError, RuntimeError, KeyError):
@@ -91,7 +91,9 @@ def same_solid(a, b, bodies):
     # not even the smallest of the replaced features may have gone missing
     size = [abs(q["loops"][0].area) * q["distance"] for f in b if f["type"] == "mirror" or f.get("ringed") for q in f["of"] if q["type"] == "extrude"]
     lim = lambda v: min([4e-3 * v] + [0.3 * s for s in size])
-    return all((x - y).volume() + (y - x).volume() < lim(abs(x.volume())) for x, y in zip(A, B))
+    off = [(x - y, y - x) for x, y in zip(A, B)]
+    return all(p.volume() + q.volume() < lim(abs(x.volume())) for x, (p, q) in zip(A, off)) and \
+        not (strict and any(retell.thick(d) for pair in off for d in pair))
 
 
 def tight(feats):
@@ -596,7 +598,9 @@ def serialise(feats):
             g["plane"] = dict(n=a, u=u, v=v, o=o, offset=float(P[0] @ a))
             g["sketch"] = constrain.plan([], np.c_[(P - o) @ u, (P - o) @ v])
         if "of" in f:
-            g["of"] = [index[id(q)] for q in f["of"] if id(q) in index]
+            if any(id(q) not in index for q in f["of"]):         # Fusion would repeat something else than was measured
+                raise ValueError("%s repeats a step that is not in the history" % f.get("name", f["type"]))
+            g["of"] = [index[id(q)] for q in f["of"]]
         out.append(plain(g))
     return out
 
@@ -732,6 +736,24 @@ def together(recs, m, bodies, weight):
                 warnings=list(dict.fromkeys(x for r in recs for x in r["warnings"])) + ["one body could not be explained"] * (len(recs) < bodies), alternatives=[])
 
 
+def pooled(args, results, picks, patience, log):
+    """The puzzle once more, with the steps of every history found so far to choose from, from several starts at once"""
+    import copy
+    feats = [r[2] for r in sorted((r for r in results if r is not None and r[0]["deviation"]), key=lambda r: rate(r[0], args[4]))[:14]]
+    if not feats or solids(args[0]) > 1 or patience < 25:
+        return []
+    m = copy.copy(args[0])
+    m.pool, m.end = feats, time.time() + 0.72 * patience     # the rest is for its roundings
+    out = [(w, r) for w, r in zip(picks, search((m, *args[1:]), picks, patience)) if r is not None]
+    if out:
+        w, r = min(out, key=lambda x: rate(x[1][0], args[4]))
+        log("pieced together from %d histories: %d features, %.1f%% right" % (len(feats), len(r[0]["features"]), 100 * (r[0]["deviation"] or dict(within=0))["within"]))
+    return out
+
+
+PIECED = [("puzzle", 1), ("=puzzle", 1), ("puzzle", 2), ("puzzle", 3), ("=puzzle", 2), ("puzzle", 4)]
+
+
 def round_bar(r):
     """Does this history start with a circle led along a line, and is the part mostly that? (r: result of attempt())"""
     f = next((f for f in r[2] if f["type"] not in ("fillet", "chamfer")), None)
@@ -861,7 +883,7 @@ def _history(m, path, unit_name, max_angle, limit, R, warnings, log, budget, hin
             return r[0], r[1], r[2], hint
     # the best history found when the time is up is the one that counts
     left = lambda want: max(15, min(want, t0 + budget - time.time()))
-    tried = set()
+    tried, done = set(), []                       # done: other histories that were worked out on the way
     if rods.likely(m):                            # round bars: swept, most likely, and that is quick to see
         ways = [("hand", 3), ("=hand", 3)]
         both = [(rate(r[0], limit), k, r) for k, r in enumerate(search(args, ways, left(0.4 * budget))) if r is not None and round_bar(r)]
@@ -894,16 +916,21 @@ def _history(m, path, unit_name, max_angle, limit, R, warnings, log, budget, hin
     try:
         if len(m.F) > 400:                        # many small faces: mostly roundings, or a skin that no sketch explains
             # those that see at once whether they are any use come early
-            ways = [("first", 0), ("blades", 0), ("rods", 0), ("hand", 3), ("hand", 4), ("hull", 0), ("wing", 0), ("wing", 2), ("hand", 0), ("=first", 0), ("hand", 1), ("=hand", 0), ("hand", 2),
+            ways = [("first", 0), ("blades", 0), ("rods", 0), ("puzzle", 0), ("=puzzle", 0), ("hand", 3), ("hand", 4), ("hull", 0), ("wing", 0), ("wing", 2), ("hand", 0), ("=first", 0), ("hand", 1), ("=hand", 0), ("hand", 2),
                     ("=hand", 1), ("hull", 1), ("=story", 0), ("shell", 0)] + [("!first", 0)] * (len(m.F) > THIN)
             ways = [w for w in ways if w not in tried]
             tried |= set(ways)
-            both = [(rate(r[0], limit), k, r) for k, r in enumerate(search(args, ways, left((0.75 if len(m.F) > THIN else 0.6) * budget))) if r is not None]
+            both = [(rate(r[0], limit), k, r) for k, r in enumerate(search(args, ways, left((0.55 if len(m.F) > THIN else 0.5) * budget))) if r is not None]
             if not both:
                 raise RuntimeError("no history found in time; this looks like a sculpted shape")
+            if min(x[0] for x in both)[1]:        # not there yet: put the best steps of all of them together
+                for w, r in pooled(args, [x[2] for x in both], PIECED, left(0.25 * budget), log):
+                    both.append((rate(r[0], limit), len(ways), r))
+                    ways.append(w)
             both = bars_first(both)
             _, k, first = min(both, key=lambda r: r[:2])
             start = ways[k]
+            done = [x for x in both if x[2] is not first]
         else:
             first, start = attempt(*args, "first", 0, None, log), ("first", 0)
             if first is None:
@@ -929,31 +956,37 @@ def _history(m, path, unit_name, max_angle, limit, R, warnings, log, budget, hin
     soft = start[0][len(start[0].rstrip("~")):]
     found, more = [(rate(first[0], limit), 0, first)], []
     patched = sum(bool(f.get("residual")) for f in first[2]) >= 3      # it fits, but only with a lot of patching
-    if found[0][0][1] or patched:
+    clumsy = found[0][0][0] > 1.5 and any(f["type"] == "loft" for f in first[2])       # right, but two plain steps may do instead
+    if found[0][0][1] or patched or clumsy:
         # Not there yet: work out other complete histories (another build direction, or leftovers
         # treated differently), check each one like the first, and keep the best.
         more = [("divide", 0), ("divide", 1), ("first", 1), ("first", 2), ("repair", 0), ("repair", 1), ("both", 0),
                 ("both", 1), ("divide", 2), ("fair", 0), ("fair", 1), ("even", 0), ("air", 0), ("air", 1)]
         far = (first[0]["deviation"] or {}).get("within", 0) < 0.97
         if (first[0]["deviation"] or {}).get("within", 0) < 0.5:     # sculpted, most likely: a quick second look only
-            more = [("divide", 0), ("fair", 0), ("first", 1)] if start[0] not in SKINS else []
+            more = [("divide", 0), ("fair", 0), ("first", 1)] if start[0] not in SKINS or start[0] == "puzzle" else []
         elif not found[0][0][2] and not patched:  # right, only not pretty
             more = [("divide", 0), ("first", 1), ("fair", 0), ("even", 0)]
         more = [(q, k) for q, k in more if (k < first[4] or start[0] == "=story") and (k or start[0] == "=story" or first[3] or q in ("divide", "fair", "even", "air"))]
         more = [(q + soft, k) for q, k in more]
-        if start[0] not in SKINS:
+        if start[0] not in SKINS or start[0] == "puzzle":
             more += [("story", 0), ("story", 1), ("story", 2)]
-        more = [("hand", 4), ("hand", 0), ("=first", 0), ("=hand", 0), ("hand", 1), ("hand", 2), ("hand", 3), ("=hand", 1), ("=hand", 2)] + more      # step by step, as a person would
+        steps = [("puzzle", 0), ("=puzzle", 0), ("hand", 4), ("hand", 0), ("=first", 0), ("=hand", 0), ("hand", 1), ("hand", 2), ("hand", 3), ("=hand", 1), ("=hand", 2)]
+        rest, more = more, steps + more           # step by step, as a person would
         if far:                                   # also without its roundings; what helps most often goes first
             skins = [("wing", 0), ("wing", 2), ("rods", 0), ("blades", 0), ("shell", 0)]
             more = [("=story", 0), ("divide" + soft, 0), ("=first", 0)] + skins + [("=divide", 0), ("story", 0), ("first" + soft, 1), ("=story", 1), ("==story", 0),
-                    ("story", 1), ("==first", 0), ("repair" + soft, 0), ("==divide", 0), ("=story", 2)] + more[9:]
-            more = [("hand", 4), ("hand", 0), ("=first", 0), ("=hand", 0), ("hand", 1), ("hand", 2), ("=hand", 1), ("hand", 3), ("=hand", 2), ("=divide", 0)] + more
+                    ("story", 1), ("==first", 0), ("repair" + soft, 0), ("==divide", 0), ("=story", 2)] + rest
+            more = steps + [("=divide", 0)] + more
         more = [w for w in dict.fromkeys(more) if w not in tried and w != start]
         for k, r in enumerate(search(args, more, left(max(0.6 * budget, 90) if far else min(240, 90 + 8 * took)))):
             if r is not None:
                 found.append((rate(r[0], limit), k + 1, r))
                 log("alternative %s/%d: %d features, off by %s mm" % (*more[k], len(r[0]["features"]), (r[0]["deviation"] or {}).get("max")))
+        if min(x[0] for x in found)[1] and len(found) > 1:
+            for w, r in pooled(args, [x[2] for x in found + done], [(q, k + 4) for q, k in PIECED], left(0.2 * budget), log):
+                more.append(w)
+                found.append((rate(r[0], limit), len(more), r))
     found = sorted(bars_first(found), key=lambda x: x[:2])
     best = found[0][2][0]
     k = found[0][1]
@@ -969,6 +1002,7 @@ def _history(m, path, unit_name, max_angle, limit, R, warnings, log, budget, hin
     k = found[0][1]
     won = (start if not k else more[k - 1]) if k < 100 else (*way, k - 100)
     spare = found[1:3] + [x for x in found[3:] if x[1] == 0]        # the plain first one stays in reach
+    spare += sorted((x for x in done if x[2][0]["deviation"] and not any(x[2] is q[2] for q in spare)), key=lambda x: x[0])[:3]
     rec["alternatives"] = rec.get("alternatives", []) + [x[2][0] for x in spare]
     for o in rec["alternatives"]:
         o.pop("alternatives", None)
@@ -990,7 +1024,7 @@ def loss(within, steps, right):
     that is right everywhere may take more steps and still comes first: a missing groove or shoulder covers next to
     nothing of the surface, but the part is useless without it."""
     if right:
-        return 0.3 * min(steps, 60) + 0.02 * max(0, steps - 60)
+        return min(17.9, 0.3 * min(steps, 55) + 0.02 * max(0, steps - 55))
     return 100 * (1 - within) + 0.3 * steps + 18
 
 
@@ -1001,13 +1035,15 @@ def rate(rec, limit):
     dev = rec["deviation"] or dict(max=1e9, within=0)
     wrong = dev["max"] > limit or bool(rec["unexplained"])
     steps = rec.get("cost", len(rec["features"])) + 3 * odd
+    # the puzzle knows outlines, not what they are for: of two that are right, the one with its holes and tapers by name
+    steps += 6 * (rec.get("way") == "puzzle" and not wrong)
     return round(loss(dev["within"], steps, not wrong), 2), bool(wrong or odd or rec.get("slivers")), wrong, dev["max"]
 
 
 BUDGET = int(os.environ.get("STL2F3D_THINK") or 400)          # seconds for one part, all attempts together
 SKINS = dict(wing=lambda r, m, tol, pick: wings.wing(r, m, tol, pick, min(300, 0.5 * BUDGET)), shell=lambda r, m, tol, pick: shells.shell(r, m, tol, pick, min(200, 0.33 * BUDGET)), blades=lambda r, m, tol, pick: blades.impeller(r, m, tol),
-             rods=lambda r, m, tol, pick: rods.rods(r, m, tol), hand=lambda r, m, tol, pick: hand.model(r, m, tol, pick, min(300, 0.5 * BUDGET)),
-             hull=lambda r, m, tol, pick: tube_hull.tube_hull(r, m, tol, pick, min(400, 0.55 * BUDGET)), story=retell.outright)
+             rods=lambda r, m, tol, pick: rods.rods(r, m, tol), hand=lambda r, m, tol, pick: hand.model(r, m, tol, pick, min(300, 0.4 * BUDGET)),
+             hull=lambda r, m, tol, pick: tube_hull.tube_hull(r, m, tol, pick, min(400, 0.55 * BUDGET)), puzzle=lambda r, m, tol, pick: puzzle.model(r, m, tol, pick, min(300, 0.35 * BUDGET, r.end - time.time()), r.pool), story=retell.outright)
 
 
 def quiet(*a):
@@ -1221,14 +1257,17 @@ def search(args, variants, patience=1e9):
                     points, dirty, *_ = rate(out[i][0], args[4])
 
                     now = time.time()
-                    if dirty and (out[i][0]["deviation"] or {}).get("within", 0) > 0.985:
+                    # (the puzzle has its answer long before the others: that says nothing about how long they need)
+                    if dirty and (out[i][0]["deviation"] or {}).get("within", 0) > 0.985 and out[i][0].get("way") != "puzzle":
                         # all but right: the others may still do better, but not for ever
                         deadline = min(deadline, now + max(90., 2.5 * (now - begun)))
 
                     if not dirty:
 
+                        # the plainest way of reading it knows most about what things are for: let it finish
+                        first = any(variants[q][:2] in (("first", 0), ("@first", 0)) for _, q, _ in busy.values())
                         if points < 1.5:
-                            deadline = min(deadline, now)
+                            deadline = min(deadline, now + first * max(10., now - begun))
                         else:
                             factor = 0.5 if points < 3 else 1.
                             deadline = min(
@@ -1242,7 +1281,7 @@ def search(args, variants, patience=1e9):
             )
 
             # the slowest are left behind, but only if there is something good already: skins of wings and floats take long
-            good = max([(r[0]["deviation"] or {}).get("within", 0) for r in out if r is not None] or [0])
+            good = max([(r[0]["deviation"] or {}).get("within", 0) for r in out if r is not None and r[0].get("way") != "puzzle"] or [0])
             if (not last and not plain and good > 0.9 and
                     len(busy) + len(todo) <= started // 2):
                 now = time.time()
@@ -1296,7 +1335,7 @@ def thinned(m):
 
 def attempt(m, path, unit_name, max_angle, limit, R, warnings, mode, pick, tell, log):
     """One complete history. tell: how to look for a better way of telling it (see retell.py)."""
-    warnings, whole, upto = list(warnings), m, None
+    warnings, whole, upto, pool, end = list(warnings), m, None, getattr(m, "pool", ()), getattr(m, "end", 9e99)
     m, k = rings.true(m)                          # measured against the file as it is, explained without its rounding
     exact = m
     if k:
@@ -1317,7 +1356,7 @@ def attempt(m, path, unit_name, max_angle, limit, R, warnings, mode, pick, tell,
             return None
         m, upto, mode = got[0], got[1], mode.lstrip("=")
     r = Recognizer(m, max_angle, log, mode, pick)
-    r.bare = upto is not None
+    r.bare, r.pool, r.end = upto is not None, pool, end
     if mode in SKINS:                             # skins lofted through outlines or led round an axis
         if solids(m) > 1:                         # these look at one body as a whole
             return None
@@ -1335,7 +1374,7 @@ def attempt(m, path, unit_name, max_angle, limit, R, warnings, mode, pick, tell,
         full, bodies = r.full, r.bodies
         better = retell.retell(r, m, feats, r.tol, tell)
         r.full = full
-        if not better or not same_solid(feats, better, bodies) or not retell.identical(feats, better, bodies):
+        if not better or not same_solid(feats, better, bodies, True):
             return None
         r.features = feats = better
         r.name()
@@ -1347,7 +1386,7 @@ def attempt(m, path, unit_name, max_angle, limit, R, warnings, mode, pick, tell,
     flush(feats)
     feats = semantics.around(feats, lambda a, b: same_solid(a, b, r.bodies)) or feats
     merged = retell.one_sketch(feats)             # equal cuts (or bosses) in one plane are one sketch
-    if len(merged) < len(feats) and same_solid(feats, merged, r.bodies) and retell.identical(feats, merged, r.bodies):
+    if len(merged) < len(feats) and same_solid(feats, merged, r.bodies, True):
         feats = merged
     if not any(f.get("op") in ("new", "join") for f in feats):
         return None                               # nothing but cuts: no body to begin with
@@ -1398,6 +1437,7 @@ def attempt(m, path, unit_name, max_angle, limit, R, warnings, mode, pick, tell,
                    rotation=None if R is None else R.tolist(), bodies=r.bodies, features=serialise(feats),
                    unexplained=r.unexplained, deviation=dev, complete=ok, warnings=warnings)
         out["cost"], out["slivers"] = round(float(retell.cost(feats, m.volume)), 1), sum(retell.sliver(f, m.volume) for f in feats)
+        out["way"] = mode
         out["longest"] = max([len(q.ents) for f in feats for q in retell.loops_of(f)] or [0])
         return plain(out)
 
@@ -1439,12 +1479,12 @@ def attempt(m, path, unit_name, max_angle, limit, R, warnings, mode, pick, tell,
             # a region nobody claimed is still fine if the rebuilt part (or a blend) covers it
             left = lambda V, cut: (~turns(V) & (cut(V, verify.closest(V, N)[0], False) > limit)).any()
             r.unexplained = [q for q in r.unexplained if "V" not in q or left(q["V"], cut)]
-            if dev["within"] > (0.5 if bare or mode in ("hand", "hull", "wing") else 0.85 if mode == "story" else 0.97) and r.bodies == 1 and not threads:
+            if dev["within"] > (0.5 if bare or mode in ("hand", "hull", "wing", "puzzle") else 0.85 if mode == "story" else 0.97) and r.bodies == 1 and not threads:
                 sharp = feats
-                if EARLY and mode in ("hand", "hull", "wing"):      # finding the roundings can take long: this much is safe
+                if EARLY and mode in ("hand", "hull", "wing", "puzzle"):      # finding the roundings can take long: this much is safe
                     EARLY((told(feats, dev, bool(dev["max"] <= limit and not r.unexplained)), m, feats, r.doubt, r.choices))
                 feats, more = unrounded.add(sharp, exact, N, r.tol, blends, upto)
-                if more and mode in ("hand", "hull", "wing"):       # on a shape that is only roughly right some are no roundings but errors: all, or the main ones?
+                if more and mode in ("hand", "hull", "wing", "puzzle"):       # on a shape that is only roughly right some are no roundings but errors: all, or the main ones?
                     def worth(fs):
                         got = verify.compare(m, N, turns, blended(fs), limit=limit)
                         return loss(got["within"], retell.cost(fs, m.volume), got["max"] <= limit)
@@ -1475,7 +1515,7 @@ def attempt(m, path, unit_name, max_angle, limit, R, warnings, mode, pick, tell,
     close = ok or bool(dev and dev["within"] > 0.99)
     other = [q for q in (bites(feats) if ok else None, bumps(feats) if close else None, ledges(feats, m) if close else None) if q]
     if other:
-        recipe["alternatives"] = [dict(recipe, features=serialise(q), cost=round(float(retell.cost(q, m.volume)), 1)) for q in other]
+        recipe["alternatives"] = [dict(recipe, features=serialise(q), cost=round(float(retell.cost(q, m.volume)), 1), remedy=True) for q in other]
     if half and ok:                               # the same part without the mirror, should Fusion object
         flat = [dict(f) for f in plain_feats]
         index = {id(a): b for a, b in zip(plain_feats, flat)}

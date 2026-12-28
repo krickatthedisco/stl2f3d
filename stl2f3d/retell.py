@@ -154,7 +154,12 @@ class Teller:
             P = np.asarray(P, float)
             d = np.hypot(*(np.roll(P, -1, 0) - P).T)
             # a flat on a round bar has its two ends on the circle as well, but it is longer than the other facets
-            f = L2.fit_ellipse(P, max(6 * tol, 0.012)) if len(P) >= 10 and d.max() < 1.7 * np.median(d) else None
+            f = L2.fit_ellipse(P, max(6 * tol, 0.012)) if len(P) >= 10 else None
+            if f and d.max() > 1.7 * np.median(d):              # unless its points are just spaced unevenly
+                long = d > 1.7 * np.median(d)
+                C = L2.Loop([f], None).polygon(0.02)
+                mid = ((P + np.roll(P, -1, 0)) / 2)[long]
+                f = f if np.min(np.hypot(*np.moveaxis(mid[:, None] - C[None], 2, 0)), axis=1).max() < 0.05 else None
             if f:
                 ents = [f]
             else:
@@ -649,6 +654,11 @@ def plainer(cs, loop):
     return res
 
 
+def thick(d):
+    """Is there anything in this difference between two solids that is more than a film?"""
+    return not d.is_empty() and any(q.volume() > 0.01 and 2 * q.volume() > 0.06 * q.surface_area() for q in d.decompose())
+
+
 def identical(a, b, bodies):
     """The same solid but for films thinner than the simulation's own play."""
     from .verify import simulate
@@ -657,7 +667,7 @@ def identical(a, b, bodies):
         return False
     for x, y in zip(A, B):
         for d in (x - y, y - x):
-            if not d.is_empty() and any(q.volume() > 0.01 and 2 * q.volume() > 0.06 * q.surface_area() for q in d.decompose()):
+            if thick(d):
                 return False
     return True
 

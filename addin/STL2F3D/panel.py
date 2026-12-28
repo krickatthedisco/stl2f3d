@@ -27,8 +27,12 @@ class Run:
         self.home, self.post, self.save, self.ended, files = home, post, job["save"], None, job["files"]
         self.id, self.t0, self.over = uuid.uuid4().hex, time.time(), False
         self.results, self.said, self.where = [], [], "Starting..."
-        self.out = os.path.join(home, "open")
-        shutil.rmtree(self.out, ignore_errors=True)
+        old = os.path.join(home, "open")            # a folder for every run: another Fusion may have one going
+        for q in os.listdir(old) if os.path.isdir(old) else ():
+            p = os.path.join(old, q)
+            if time.time() - os.path.getmtime(p) > 86400:
+                shutil.rmtree(p, ignore_errors=True) if os.path.isdir(p) else os.remove(p)
+        self.out = os.path.join(old, self.id)
         os.makedirs(self.out, exist_ok=True)
         with open(os.path.join(home, "config.json"), encoding="utf8") as fh:
             cfg = json.load(fh)
@@ -37,7 +41,7 @@ class Run:
         os.makedirs(os.path.join(home, "reports"), exist_ok=True)
         self.report = os.path.join(home, "reports", time.strftime("%Y-%m-%d %H.%M.%S") + ".csv")
         if self.save:
-            self.list = os.path.join(home, "chosen.txt")
+            self.list = os.path.join(self.out, "chosen.txt")
             with open(self.list, "w", encoding="utf8") as fh:
                 fh.write("\n".join(files))
             how = ["--files-from", self.list, "--always", "--report", self.report] + ["--recursive"] * job["deep"] + ["--overwrite"] * job["replace"]

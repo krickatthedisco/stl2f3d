@@ -156,6 +156,7 @@ class Builder(construct.Construct):
         self.d, self.r = design, recipe
         self.root = design.rootComponent
         self.bodies, self.made, self.log, self.free, self.partial = {}, {}, [], [], []
+        self.groups = {}                            # steps that took more than one feature: a pattern repeats all of them
         self.order, self.deep, self.off, self.axes = [], set(), {}, {}
         self.pins = None                          # feature id -> three sketched points for the plane of a slit
         self.tools, self.seen, self.lines = {}, (-1, None), {}
@@ -514,10 +515,16 @@ class Builder(construct.Construct):
             ps.append(self.profile(w))
         ps.append(self.profile(b))
         n, ways = len(ps), []
-        for few in (list(range(n)), sorted({0, *range(0, n, 2), n - 1}), sorted({0, n // 2, n - 1}), [0, n - 1]):
-            if few not in ways:
+        # with a few left out, or piece by piece through all of them; only then as a mere sketch of itself
+        for few in (list(range(n)), sorted({0, *range(0, n, 2), n - 1}) if n > 6 else "pieces", "pieces", sorted({0, n // 2, n - 1}), [0, n - 1]):
+            if few not in ways and (few != "pieces" or n > 2):
                 ways.append(few)
         for k, few in enumerate(ways):              # Fusion refuses some: with fewer sections it may do, and lie a little off
+            if few == "pieces":
+                try:
+                    return self.stretch_by_stretch(f, ps)
+                except (RuntimeError, Failed):
+                    continue
             lf = self.root.features.loftFeatures
             inp = lf.createInput(self.op(f))
             for i in few:
@@ -531,9 +538,7 @@ class Builder(construct.Construct):
                 for t in range(self.d.timeline.count - 1, before - 1, -1):
                     self.d.timeline.item(t).entity.deleteMe()
                 if k == len(ways) - 1:
-                    if n < 3:
-                        raise
-                    return self.stretch_by_stretch(f, ps)
+                    raise
         if k:
             self.log.append("%s: Fusion made it only with %d of its %d sections" % (f["name"], len(few), n))
         self.finish(f, made)
@@ -621,7 +626,7 @@ class Builder(construct.Construct):
             axis = sk.sketchCurves.sketchLines.addByTwoPoints(*w)
             axis.isConstruction = axis.isFixed = True
         rv = self.root.features.revolveFeatures
-        inp = rv.createInput(self.profile(sk), axis, self.op(f))
+        inp = rv.createInput(self.regions(sk, f), axis, self.op(f))
         inp.setAngleExtent(False, deg(360))
         self.limit(inp, f)
         self.finish(f, rv.add(inp))
@@ -832,7 +837,9 @@ class Builder(construct.Construct):
             steps.append((f["cb_diameter"], f["cb_depth"]))
         elif f["kind"] == "countersink":
             raise Failed("the countersink could not be placed")
-        pl = f["plane"]
+        if f.get("tip_angle", 180) < 179.9:
+            self.log.append("%s: made without the point of the drill" % f["name"])
+        pl, group = f["plane"], []
         ex = self.root.features.extrudeFeatures
         for dia, depth in steps:
             sk = self.root.sketches.addWithoutEdges(self.plane(pl, f["name"]))
@@ -850,7 +857,12 @@ class Builder(construct.Construct):
             deep, lip = (af.DistanceExtentDefinition.create(real(v)) for v in (depth, 0.1))   # start just outside
             inp.setTwoSidesExtent(*((deep, lip) if up else (lip, deep)))
             inp.participantBodies = self.parts(f)
-            self.finish(f, ex.add(inp))
+            group.append(self.finish(f, ex.add(inp)))
+        self.groups[f["id"]] = group
+
+    def sources(self, f):
+        """What a pattern or a mirror repeats"""
+        return coll([q for i in f["of"] for q in self.groups.get(i) or [self.made[i]]])
 
     def rounded(self, p, size=None):
         """No sharp edge here because an earlier fillet's tangent chain already took it."""
@@ -1186,7 +1198,7 @@ class Builder(construct.Construct):
         self.finish(f, tf.add(inp))
 
     def pattern_rect(self, f):
-        src = coll([self.made[i] for i in f["of"]])
+        src = self.sources(f)
         D, axes = f["directions"], []
         for i, d in enumerate(D):
             w = [self.root.xConstructionAxis, self.root.yConstructionAxis, self.root.zConstructionAxis]
@@ -1210,7 +1222,7 @@ class Builder(construct.Construct):
         mf = self.root.features.mirrorFeatures
         pl = self.plane(f["plane"], f["name"], True)
         try:
-            return self.repeat(f, mf, lambda: mf.createInput(coll([self.made[i] for i in f["of"]]), pl))
+            return self.repeat(f, mf, lambda: mf.createInput(self.sources(f), pl))
         except (RuntimeError, Failed) as e:
             why = str(e).split("\n")[0]
         n, off = f["plane"]["n"], f["plane"]["offset"]
@@ -1289,7 +1301,7 @@ class Builder(construct.Construct):
         pf = self.root.features.circularPatternFeatures
 
         def make():
-            inp = pf.createInput(coll([self.made[i] for i in f["of"]]), axis)
+            inp = pf.createInput(self.sources(f), axis)
             inp.quantity, inp.totalAngle, inp.isSymmetric = VI.createByReal(f["count"]), deg(turn), False
             return inp
         self.repeat(f, pf, make)
@@ -1699,26 +1711,31 @@ def only_mesh(recipe, f3d, close):
     doc = app.documents.add(ac.DocumentTypes.FusionDesignDocumentType)
     design = af.Design.cast(doc.products.itemByProductType("DesignProductType"))
     design.designType = af.DesignTypes.ParametricDesignType
-    root = design.rootComponent
-    base = root.features.baseFeatures.add()
-    base.startEdit()
-    got = root.meshBodies.add(recipe["mesh"], af.MeshUnits.MillimeterMeshUnit, base)
-    for i in range(got.count):
-        got.item(i).name = recipe["name"] if got.count == 1 else "%s (%d)" % (recipe["name"], i + 1)
-    base.finishEdit()
-    base.name = "Imported mesh, not converted"
-    res = dict(ok=got.count > 0, meshes=got.count)
-    if f3d:
-        x = design.exportManager
-        res["exported"] = bool(x.execute(x.createFusionArchiveExportOptions(f3d))) and os.path.exists(f3d)
-    if close:
-        doc.close(False)
-    return res
+    done = False
+    try:
+        root = design.rootComponent
+        base = root.features.baseFeatures.add()
+        base.startEdit()
+        try:
+            got = root.meshBodies.add(recipe["mesh"], af.MeshUnits.MillimeterMeshUnit, base)
+            for i in range(got.count):
+                got.item(i).name = recipe["name"] if got.count == 1 else "%s (%d)" % (recipe["name"], i + 1)
+        finally:
+            base.finishEdit()
+        base.name = "Imported mesh, not converted"
+        res = dict(ok=got.count > 0, meshes=got.count)
+        if f3d:
+            x = design.exportManager
+            res["exported"] = bool(x.execute(x.createFusionArchiveExportOptions(f3d))) and os.path.exists(f3d)
+        done = True
+        return res
+    finally:
+        if close or not done:                       # it holds nothing but the copy of a mesh
+            doc.close(False)
 
 
-def documents(shut=()):
-    """What is open: name, saved to the cloud or not, and the first steps of its history. shut: numbers in this
-    list to close without saving; only designs that were never saved are closed."""
+def documents():
+    """What is open: name, saved to the cloud or not, and the first steps of its history"""
     app, out = ac.Application.get(), []
     docs = [app.documents.item(i) for i in range(app.documents.count)]
     for i, d in enumerate(docs):
@@ -1728,15 +1745,13 @@ def documents(shut=()):
             row["steps"], row["first"] = t.count, [t.item(k).name for k in range(min(6, t.count))]
         except (RuntimeError, AttributeError):
             pass
-        if i in shut and not d.isSaved:
-            row["closed"] = bool(d.close(False))
         out.append(row)
     return dict(ok=True, documents=out)
 
 
 def build(recipe, f3d=None, mesh=None, close=False):
     if "documents" in recipe:
-        return documents(recipe["documents"])
+        return documents()
     if "mesh" in recipe:
         return only_mesh(recipe, f3d, close)
     if "open" in recipe:

@@ -388,6 +388,97 @@ def test_no_wheel():
         assert not toothed.wheels(of(b))
 
 
+def circle(r, x=0.0, y=0.0):
+    from stl2f3d.loops import Loop
+    return Loop([dict(t="circle", c=np.array([x, y]), r=r)], None)
+
+
+FLOOR = dict(n=[0, 0, 1.0], u=[1.0, 0, 0], v=[0, 1.0, 0], o=[0, 0, 0], offset=0.0)
+
+
+def test_nested_outlines():
+    """An opening in a sketch stays open, and what lies in it is solid again: that is how Fusion reads it"""
+    f = dict(type="extrude", op="new", body=0, plane=FLOOR, dir=1, distance=10, loops=[circle(10), circle(20), circle(4), circle(5, 40)])
+    want = np.pi * 10 * (400 - 100 + 16 + 25)
+    assert abs(verify.simulate([f], 1)[0].volume() / want - 1) < 0.002
+
+
+def test_an_outline_that_bends_inwards():
+    from stl2f3d.loops import Loop
+    P = np.array([[0, 0], [30, 0], [30, 30], [26, 30], [26, 4], [4, 4], [4, 30], [0, 30]], float)
+    q = Loop([dict(t="line", a=P[i], b=P[(i + 1) % 8]) for i in range(8)], P)
+    b = verify.simulate([dict(type="extrude", op="new", body=0, plane=FLOOR, dir=1, distance=10, loops=[q], taper=1.0)], 1)[0]
+    assert b.winding_number(np.array([[15.0, 20.0, 0.01], [15.0, 20.0, 9.99], [2.0, 20.0, 5.0]])) == [0, 0, 1]
+
+
+def test_big_circles_are_round():
+    for r in (0.005, 5, 60, 400):
+        assert r * (1 - np.cos(np.pi / verify.segments(r))) < 0.0101
+    f = dict(type="hole", kind="simple", diameter=240.0, depth=5.0, through=True, dir=[0, 0, 1.0], points=[[0, 0, 0.0]], tip_angle=180.0, body=0)
+    block = md.Manifold.cube((400, 400, 5), True).translate((0, 0, 2.5)) + md.Manifold.cube((400, 400, 5), True).translate((0, 0, 900))
+    left = verify.simulate([f], 1, start=[block])[0]          # through all there is, however far away
+    assert left.winding_number(np.array([[119.98, 0.0, 2.5], [120.02, 0.0, 2.5], [0.0, 0.0, 900.0]])) == [0, 1, 0]
+
+
+def test_inside_out():
+    g = CUBE.to_mesh64()
+    p = os.path.join(tempfile.mkdtemp(), "x.stl")
+    mesh.write_stl(p, np.asarray(g.vert_properties)[:, :3], np.asarray(g.tri_verts).astype(int)[:, ::-1])
+    m, said = mesh.load(p)
+    assert abs(m.volume - 1000) < 1e-6 and said
+
+
+def test_an_existing_design_stays():
+    d = tempfile.mkdtemp()
+    p, q = os.path.join(d, "x.stl"), os.path.join(d, "x.f3d")
+    m = of(CUBE)
+    mesh.write_stl(p, m.V, m.F)
+    for more in ([], ["--always"]):
+        open(q, "w").write("somebody's work")
+        assert cli.main([p, *more]) == 2 and open(q).read() == "somebody's work"
+    assert cli.main([p, "-o", p]) == 2 and os.path.getsize(p) > 600
+    cli.publish(p, q)
+    assert open(q, "rb").read() == open(p, "rb").read() and len(os.listdir(d)) == 2
+
+
+def test_another_history_gets_a_try():
+    rec = lambda n, w: dict(features=[dict(type="extrude", name="x%d" % k, id=k) for k in range(n)], deviation=dict(within=w, max=1.0), cost=n, complete=False)
+    w = cli.Ways(rec(5, 0.9), [rec(7, 0.89)])
+    w.queues[0] = w.queues[0] * 3
+    for _ in range(2):
+        w.next()
+        w.result(dict(within=0.4, max=9.0), False)
+    assert w.next()[1]["features"][-1]["id"] == 6
+
+
+def puzzled(b, pick=0, pool=()):
+    """What the puzzle makes of a solid: (features, share that is right)"""
+    from stl2f3d import convert
+    m = of(b)
+    m.pool = pool
+    got = convert.attempt(m, "x.stl", "mm", 31.0, 0.1, None, [], "puzzle", pick, None, lambda s: None)
+    return [f for f in got[2] if f["type"] not in ("fillet", "chamfer")], got[0]["deviation"]["within"], got
+
+
+def test_puzzle():
+    """A plate, a leaning wall on it, a boss that runs into the wall, a bore through boss and plate, a pocket from below"""
+    bar = lambda *q: md.Manifold.cube(q)
+    plate = bar(60, 40, 5) - md.Manifold.cylinder(2, 6, 6, 96).translate((45, 20, 0))
+    wall = bar(60, 4, 25).rotate((-12, 0, 0)).translate((0, 2, 2)) ^ bar(60, 60, 60)
+    part = plate + wall + md.Manifold.cylinder(18, 8, 8, 128).translate((18, 14, 0)) - md.Manifold.cylinder(40, 4, 4, 96).translate((18, 14, -5))
+    feats, right, _ = puzzled(part)
+    assert right > 0.995 and len(feats) <= 7, (right, [f["type"] + ":" + f.get("op", "") for f in feats])
+
+
+def test_puzzle_uses_what_others_found():
+    """A bent bar is no straight step: it has to come from somebody else"""
+    path = [dict(t="line", a=np.array([10.0, 10, 3]), b=np.array([10.0, 10, 20])), dict(t="line", a=np.array([10.0, 10, 20]), b=np.array([40.0, 10, 38]))]
+    sweep = dict(type="sweep", op="new", body=0, diameter=8.0, path=path, name="Bar")
+    part = md.Manifold.cube((60, 20, 5)) + verify.simulate([sweep], 1)[0] - md.Manifold.cylinder(9, 2, 2, 64).translate((50, 10, -1))
+    feats, right, _ = puzzled(part, 1, [[dict(sweep)]])
+    assert right > 0.985 and any(f["type"] == "sweep" for f in feats), (right, [f["type"] for f in feats])
+
+
 if __name__ == "__main__":
     bad = 0
     for n, f in list(globals().items()):

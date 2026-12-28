@@ -311,6 +311,10 @@ def load(path, unit="mm", strict=True):
     Vs, Fs, n, warnings = [], [], 0, []
     for T in parts:                                  # clean bodies separately so touching ones stay apart
         V, F = _clean_soup(T, warnings, strict)
+        part = Mesh(V, F)
+        if len(F) and (part.twin >= 0).all() and part.volume < 0:     # drawn inside out
+            F = F[:, ::-1].copy()
+            warnings.append("the mesh was inside out")
         V, F = _in_one_piece(V, F, warnings)
         Vs.append(V)
         Fs.append(F + n)

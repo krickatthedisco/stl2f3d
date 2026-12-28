@@ -1,0 +1,577 @@
+"""The whole history at once, as a puzzle.
+
+Thousands of points are placed a hair inside and a hair outside the surface of the part, and some anywhere in and
+around it. For each of them only one question counts: is it in the part or not? Everything a designer could have drawn
+(every outline seen at any height in any direction, every round shape completed, every step any other way of looking
+at the part came up with) covers some of these points and not others. A history is then a short list of such tools, each
+one filling or clearing the points it covers, and the last one that touches a point decides.
+
+That makes histories cheap to try. For any place in the list the best tool, with its best start and end, follows from
+one sum over the points: those a later step covers anyway do not count, which is what makes it possible to put a boss
+in after the hole that runs through it. So steps are put in, taken out and stretched until nothing helps any more, again
+from several starts, and only the winner is drawn.
+
+The idea of searching backwards, over what still has to be explained, is Codex's; testing tools on points rather
+than on solids follows ABRA-CAD (arXiv 2611.37420). The code is our own."""
+import time
+
+import numpy as np
+from . import air, shells
+from .mesh import area2, frame
+from .retell import cost, drilled, shadow, ways
+
+STEP, LINE = 0.3, 0.024                           # points for a step, and for each corner of its sketch, as in retell.cost
+trace = lambda *a: None
+
+
+class Side:
+    """What can be drawn in one direction: heights where something ends, and outlines."""
+
+    def __init__(self, d, levels, P):
+        self.d, self.levels = np.asarray(d, float), np.asarray(levels, float)
+        self.u, self.v = frame(self.d)
+        self.z = P @ self.d
+        self.Q = np.ascontiguousarray(np.c_[P @ self.u, P @ self.v])
+        self.slab = np.searchsorted(self.levels, self.z)            # 0: below everything, k: between levels k-1 and k
+        self.cs, self.price, self.A = [], [], None
+
+    def pack(self, one):
+        """Only one point of each kind, those of one slab next to each other"""
+        k = self.slab[one]
+        self.order = np.argsort(k, kind="stable")
+        self.first = np.searchsorted(k[self.order], np.arange(len(self.levels) + 1))
+        self.now = self.A[:, one][:, self.order].astype(np.float32)
+
+
+class Puzzle:
+    def __init__(self, m, until, tol, seed=0, count=9000):
+        from .verify import chord_error
+        self.m, self.tol, self.until, self.rng = m, tol, until, np.random.default_rng(3 + seed)
+        self.b = air.solid_of(m)
+        if self.b.num_tri() > 30000:
+            q = self.b.simplify(0.004)
+            self.b = q if not q.is_empty() else self.b
+        rng, area = self.rng, m.area / m.area.sum()
+        f = np.sort(rng.choice(len(m.F), count, p=area))
+        r = np.sort(rng.random((count, 2)), axis=1)
+        w = np.c_[r[:, 0], r[:, 1] - r[:, 0], 1 - r[:, 1]]
+        X = (m.V[m.F[f]] * w[:, :, None]).sum(1)
+        off = (0.08 + np.minimum(chord_error(m)[f], 0.1))[:, None] * m.N[f]
+        lo, hi = m.V.min(0), m.V.max(0)
+        more = 0.04 * (hi - lo) + 1
+        loose = rng.uniform(lo - more, hi + more, (count * 2 // 3, 3))
+        self.P = np.ascontiguousarray(np.vstack([X - off, X + off, loose]))
+        self.T = self.inside(self.b)
+        self.w = np.r_[np.full(2 * count, 50.0 / count), np.full(len(loose), 40.0 / len(loose))]
+        self.lo, self.hi = lo, hi
+        self.sides, self.ready, self.known = [], [], []
+
+    def inside(self, b):
+        return np.asarray(b.winding_number(self.P)) != 0
+
+    # ------------------------------------------------------------- what there is to draw with
+    def library(self, most=260):
+        """Outlines at every height, whole and without their openings, from every direction that has flat ends"""
+        import manifold3d as md
+        m = self.m
+        ds = [d for d in np.eye(3)]
+        for d in ways(m, 9) + self.leaning():
+            if not any(abs(d @ q) > 1 - 1e-7 for q in ds):
+                ds.append(d)
+        for d in ds:
+            flat = np.abs(m.N @ d) > 1 - 1e-6
+            z = (m.V[m.F] @ d).mean(1)
+            ends = [float((m.V @ d).min()), float((m.V @ d).max())]
+            if m.area[flat].sum() < 0.004 * m.area.sum() and np.abs(d).max() < 1 - 1e-9:
+                continue
+            levels = self.heights(z[flat], m.area[flat], ends)
+            s = Side(d, levels, self.P)
+            t = self.b.transform(np.c_[np.array([s.u, s.v, s.d]), np.zeros(3)].astype(float))
+            seen, small = {}, max(0.3, 2e-5 * m.area.sum())
+
+            def keep(cs):
+                a = cs.area()
+                if a < small or len(s.cs) >= most:
+                    return
+                x0, y0, x1, y1 = cs.bounds()
+                key = (round(a / max(0.02 * a ** 0.5, 0.02)), round(x0, 1), round(y0, 1), round(x1, 1), round(y1, 1))
+                if key in seen:
+                    return
+                seen[key] = True
+                s.cs.append(cs)
+            keep(shadow(self.b, d)[0])
+            cuts = [(a + b) / 2 for a, b in zip(s.levels[:-1], s.levels[1:]) if b - a > 0.02]
+            for a, b in zip(s.levels[:-1], s.levels[1:]):             # where it changes on the way: also near the ends
+                if b - a > 2:
+                    cuts += [a + 0.05, b - 0.05]
+            for h in cuts:
+                sec = t.slice(float(h)).simplify(3e-4)        # no more: an ellipse is known by its evenly spaced points
+                if sec.is_empty():
+                    continue
+                for c in sec.decompose():
+                    rings = [np.asarray(p, float) for p in c.to_polygons()]
+                    rings = [p for p in rings if abs(area2(p)) > small]
+                    if not rings:
+                        continue
+                    if len(rings) > 1:
+                        keep(c)
+                    for p in rings:
+                        whole = md.CrossSection([p if area2(p) > 0 else p[::-1]])
+                        keep(whole)
+                        for q in self.completed(p):
+                            keep(q)
+                if time.time() > self.until:
+                    break
+            if s.cs:
+                self.finish(s)
+                self.sides.append(s)
+        trace("  library", [(np.round(s.d, 2).tolist(), len(s.levels), len(s.cs)) for s in self.sides])
+
+    def leaning(self, most=8):
+        """What the largest flat faces look at: a wall that leans is a plate drawn on itself"""
+        m = self.m
+        key = np.round(m.N * np.sign(m.N[np.arange(len(m.N)), np.abs(m.N).argmax(1)])[:, None], 4)
+        U, inv = np.unique(key, axis=0, return_inverse=True)
+        w = np.bincount(inv.reshape(-1), m.area) / m.area.sum()
+        return [U[k] / np.linalg.norm(U[k]) for k in np.argsort(-w)[:most] if w[k] > 0.015]
+
+    @staticmethod
+    def heights(z, a, ends, most=60):
+        """Heights at which flat faces lie, the smallest ones left out where there are too many"""
+        o = np.argsort(z)
+        z, a = z[o], a[o]
+        group = np.r_[0, np.cumsum(np.diff(z) > 0.004)] if len(z) else np.zeros(0, int)
+        n = group[-1] + 1 if len(z) else 0
+        size = np.bincount(group, a, n)
+        mid = np.bincount(group, a * z, n) / np.maximum(size, 1e-30)
+        keep = np.argsort(-size)[:most]
+        out = sorted(ends + [float(mid[k]) for k in keep if size[k] > 0.02])
+        flat = [out[0]]
+        for q in out[1:]:
+            if q - flat[-1] > 0.01:
+                flat.append(q)
+        return flat
+
+    def completed(self, P):
+        """Round shapes that only show in part: a boss that a web runs into, a slot's end"""
+        import manifold3d as md
+        if not 8 <= len(P) <= 700:
+            return []
+        P = np.asarray(P, float)
+        d = np.roll(P, -1, 0) - P
+        n = np.hypot(*d.T)
+        turn = np.arctan2(d[:, 0] * np.roll(d[:, 1], -1) - d[:, 1] * np.roll(d[:, 0], -1), (d * np.roll(d, -1, 0)).sum(1))
+        out, k = [], 0
+        start = int(np.argmax(np.abs(turn)))                          # begin at a corner
+        idx = np.roll(np.arange(len(P)), -start - 1)
+        while k < len(P) - 3:
+            i = idx[k]
+            j, tw = k, turn[i]
+            if abs(tw) < 0.01 or abs(tw) > 0.7:
+                k += 1
+                continue
+            while j + 1 < len(P) and abs(turn[idx[j + 1]] - tw) < 0.15 * abs(tw) + 0.004 and abs(n[idx[j + 1]] - n[i]) < 0.12 * n[i] + 0.004:
+                j += 1
+            if j - k >= 2 and abs(tw) * (j - k + 1) > 0.9:            # some fifty degrees of it
+                from .segment import fit_circle
+                R = P[[idx[q] for q in range(k, min(j + 2, len(P)))]]
+                f = fit_circle(R)
+                if f is not None and f[2] < 0.03 and f[1] < 0.6 * np.ptp(self.m.V, axis=0).max():
+                    a = np.arange(96) * 2 * np.pi / 96
+                    out.append(md.CrossSection([np.asarray(f[0]) + f[1] * np.c_[np.cos(a), np.sin(a)]]))
+            k = max(j, k + 1)
+        return out
+
+    def finish(self, s, old=0):
+        """Which points each outline covers, whatever its height"""
+        A = np.array([np.asarray(c.winding_number(s.Q)) != 0 for c in s.cs[old:]], bool).reshape(-1, len(self.P))
+        s.price += [STEP + LINE * min(30, sum(self.corners(p) for p in c.to_polygons())) for c in s.cs[old:]]
+        s.A = A if s.A is None else np.vstack([s.A, A])
+
+    @staticmethod
+    def corners(p):
+        p = np.asarray(p, float)
+        a, rim = abs(area2(p)), np.hypot(*(np.roll(p, -1, 0) - p).T).sum()
+        if len(p) > 10 and 4 * np.pi * a > 0.985 * rim * rim:
+            return 1                              # a circle
+        return len(shells.straight(p, 0.06))
+
+    def offer(self, feats, whole=False):
+        """Steps that another way of looking at the part came up with, each as a tool of its own. A pattern or a mirror goes
+        with what it repeats. whole: they are a complete history, and that is a line to start from"""
+        from . import verify
+        have = {q[0].tobytes(): i for i, q in enumerate(self.ready)}
+        line, repeated = [], {id(q) for f in feats if f.get("of") for q in f["of"]}
+        for f in feats:
+            if time.time() > self.until:
+                return
+            k = f["type"]
+            if k in ("fillet", "chamfer", "thread") or id(f) in repeated:
+                continue                          # roundings are found again at the end
+            if k == "shell" or "until" in f:
+                whole = False
+                continue
+            group = [f] if not f.get("of") else [*f["of"], f]
+            kinds = {q.get("op", "cut") if q["type"] != "hole" else "cut" for q in group if not q.get("of")}
+            if len(kinds) != 1 or any("until" in q or q["type"] in ("shell", "thread") for q in group):
+                whole = False
+                continue
+            add = kinds != {"cut"}
+            copy = {id(q): dict(q, body=0) for q in group}
+            for q in copy.values():
+                if q.get("of"):
+                    q["of"] = [copy.get(id(x), x) for x in q["of"]]
+            group = list(copy.values())
+            try:
+                if any(q["type"] == "hole" for q in group):
+                    block = self.b.hull()
+                    b = block - verify.simulate(group, 1, start=[block])[0]
+                else:
+                    alike = {id(q): dict(q, op="new" if n == 0 else "pattern" if q.get("of") else "join") for n, q in enumerate(group)}
+                    for q in alike.values():
+                        if q.get("of"):
+                            q["of"] = [alike.get(id(x), x) for x in q["of"]]
+                    b = verify.simulate(list(alike.values()), 1)[0]
+                k = self.inside(b)
+            except (ValueError, RuntimeError, KeyError, IndexError, TypeError):
+                whole = False
+                continue
+            if not k.any():
+                continue
+            key = np.packbits(k).tobytes()
+            if key not in have:
+                have[key] = len(self.ready)
+                self.ready.append((np.packbits(k), k, float(STEP * cost(group, abs(self.m.volume))), group))
+            line.append((("ready", have[key]), add))
+        if whole and line and line[0][1]:
+            self.known.append(line)
+
+    # ------------------------------------------------------------- playing
+    def pack(self, share=1.0):
+        """Points that no step can tell apart count as one, with the weight of them all: fewer to add up. share: look at
+        some of the points only"""
+        N = len(self.P)
+        use = np.arange(N) if share >= 1 else np.sort(self.rng.choice(N, int(share * N), replace=False))
+        r = lambda n: self.rng.integers(1 << 63, size=n, dtype=np.uint64)
+        h = r(2)[self.T[use].astype(int)]
+        for s in self.sides:
+            h = h + r(len(s.levels) + 1)[s.slab[use]]
+            for q, x in zip(s.A[:, use], r(len(s.A))):
+                h[q] += x
+        for q, x in zip(self.ready, r(len(self.ready))):
+            h[q[1][use]] += x
+        _, one, which = np.unique(h, return_index=True, return_inverse=True)
+        self.v = np.bincount(which.reshape(-1), self.w[use]) * (N / len(use))
+        one = use[one]
+        self.t = self.T[one]
+        for s in self.sides:
+            s.pack(one)
+        self.R = np.array([q[1][one] for q in self.ready], np.float32).reshape(-1, len(one))
+        self.p = np.array([q[2] for q in self.ready])
+
+    def bits(self, t):
+        """The points a step fills or clears"""
+        if t[0] == "ready":
+            return self.R[t[1]] > 0
+        s = self.sides[t[0]]
+        k = np.zeros(len(self.t), bool)
+        a, b = s.first[t[2] + 1], s.first[t[3] + 1]
+        k[s.order[a:b]] = s.now[t[1], a:b] > 0
+        return k
+
+    @staticmethod
+    def done(S, step):
+        """The body after this step"""
+        return S | step[2] if step[1] else S & ~step[2]
+
+    def price(self, t):
+        return self.ready[t[1]][2] if t[0] == "ready" else self.sides[t[0]].price[t[1]]
+
+    def lost(self, line):
+        S, seen, c = np.zeros(len(self.t), bool), set(), 0.0
+        for q in line:
+            S, t = self.done(S, q), q[0]
+            c += self.price(t)
+            if t[0] != "ready":                   # several outlines between the same heights share a sketch
+                key = (t[0], t[2], t[3], q[1])
+                c -= STEP if key in seen else 0.0
+                seen.add(key)
+        return float(self.v[S != self.t].sum()) + c
+
+    def off(self, line):
+        """How much of the part this line gets wrong, in points"""
+        S = np.zeros(len(self.t), bool)
+        for q in line:
+            S = self.done(S, q)
+        return float(self.v[S != self.t].sum())
+
+    def best_new(self, S, C, add, wild=0.0):
+        """The best tool to put in where the body is S and only the points C still count: (gain, tool)"""
+        g = np.where(C & (~S if add else S), np.where(self.t == add, self.v, -self.v), 0.0).astype(np.float32)
+        top = (0.0, None)
+        noise = lambda n: 1 + wild * self.rng.random(n)
+        for i, s in enumerate(self.sides):
+            K = len(s.levels)
+            h = g[s.order]
+            sums = np.stack([s.now[:, a:b] @ h[a:b] for a, b in zip(s.first[1:K], s.first[2:K + 1])], 1)
+            c = np.cumsum(np.c_[np.zeros(len(s.cs)), sums], 1)       # c[k]: everything below level k
+            low = np.minimum.accumulate(c, 1)
+            v = c - low
+            j = v.argmax(1)
+            r = np.arange(len(s.cs))
+            gain = (v[r, j] - s.price) * noise(len(s.cs))
+            q = int(gain.argmax())
+            if gain[q] > top[0]:
+                hi = int(j[q])
+                lo = int(np.nonzero(c[q, :hi + 1] <= low[q, hi] + 1e-9)[0][-1])
+                if hi > lo:
+                    top = float(gain[q]), (i, q, lo, hi)
+        if self.ready:
+            gain = (self.R @ g - self.p) * noise(len(self.ready))
+            q = int(gain.argmax())
+            if gain[q] > top[0]:
+                top = float(gain[q]), ("ready", q)
+        return top
+
+    def settle(self, line, wild=0.0):
+        """Put steps in, take them out and stretch them until nothing helps any more"""
+        N = len(self.t)
+        now = self.lost(line)
+        for turn in range(80):
+            if time.time() > self.until:
+                break
+            n = len(line)
+            S = [np.zeros(N, bool)]
+            for q in line:
+                S.append(self.done(S[-1], q))
+            C = [np.ones(N, bool)]
+            for q in line[::-1]:
+                C.append(C[-1] & ~q[2])
+            C = C[::-1]
+            cuts = [i for i, q in enumerate(line) if not q[1]]
+            spots = {(0, True), (n, True), (n, False)} | ({(cuts[0], True), (cuts[0], False)} if cuts else set())
+            spots |= {(int(self.rng.integers(n + 1)), bool(self.rng.random() < 0.5))} if n > 2 else set()
+            ideas = []
+            for i, add in spots:
+                if not add and i == 0:
+                    continue
+                v, t = self.best_new(S[i], C[i], add, wild if turn < 3 else 0)
+                if t is not None:
+                    ideas.append((v, line[:i] + [(t, add, self.bits(t))] + line[i:]))
+            tries = [q for v, q in sorted(ideas, key=lambda x: -x[0])[:3]]
+            tries += [line[:i] + line[i + 1:] for i in range(n)]
+            score = [self.lost(q) for q in tries]
+            if not score or min(score) > now - 0.02:
+                # nothing to put in or take out: a step with another outline or other ends in the place of an old one?
+                better = None
+                for i in range(n):
+                    t = self.best_new(S[i], C[i + 1], line[i][1])[1]
+                    if t is not None and t != line[i][0]:
+                        q = line[:i] + [(t, line[i][1], self.bits(t))] + line[i + 1:]
+                        v = self.lost(q)
+                        if v < now - 0.02:
+                            better, now = q, v
+                if better is None:
+                    break
+                line = better
+                continue
+            line, now = tries[int(np.argmin(score))], min(score)
+        return now, line
+
+    def solve(self, patience):
+        """The best line found in this time: many starts on a quarter of the points, the best of them on all"""
+        begun, seen = time.time(), []
+        end = min(self.until, begun + patience)
+        again = lambda line: [(t, add, self.bits(t)) for t, add, *_ in line]
+        if patience > 3:
+            self.pack(0.25)
+            known = sorted(((self.lost(q), q) for q in map(again, self.known)), key=lambda q: q[0])[:4]
+            seen = [self.settle([])] + [self.settle(q) for _, q in known]       # answers from before, now that there is more to draw with
+            seen.sort(key=lambda q: q[0])
+            trace("  %d kinds of points; first" % len(self.t), round(seen[0][0], 2), len(seen[0][1]), "known", [round(v, 1) for v, _ in known])
+            stale = tries = 0
+            while time.time() < begun + 0.7 * (end - begun) and stale < 200:
+                v, line = seen[0] if self.rng.random() < 0.6 else seen[int(self.rng.integers(len(seen)))]
+                n = len(line)
+                if n and self.rng.random() < 0.85:                # forget some of it, and look again
+                    k = self.rng.random(n) > (0.15 + 0.5 * self.rng.random())
+                    if self.rng.random() < 0.3:
+                        k[0] = False
+                    got = self.settle([q for q, on in zip(line, k) if on], 0.3)
+                else:
+                    got = self.settle([], 0.5)
+                stale, tries = stale + 1, tries + 1
+                if got[0] < seen[0][0] - 0.02:
+                    stale = 0
+                    trace("  better", round(got[0], 2), len(got[1]))
+                if not any(abs(got[0] - v) < 1e-6 for v, _ in seen):
+                    seen = sorted(seen + [got], key=lambda q: q[0])[:8]
+            trace("  %d starts" % tries)
+        lines = [q for _, q in seen[:5]]
+        self.pack()
+        seen = [self.settle(again(q)) for q in lines or [[]]]
+        for _ in range(30):                       # and once more with all of them
+            if time.time() > end:
+                break
+            v, line = min(seen, key=lambda q: q[0])
+            k = self.rng.random(len(line)) > 0.3
+            seen.append(self.settle([q for q, on in zip(line, k) if on], 0.2))
+        seen.sort(key=lambda q: q[0])
+        self.known = [[q[:2] for q in line] for _, line in seen[:4]]
+        return seen[0]
+
+    # ------------------------------------------------------------- drawing
+    def drawn(self, line, teller):
+        """Features for this line, or None"""
+        rows = [("ready", self.ready[t[1]][3], add) if t[0] == "ready" else ((t[0], t[2], t[3]), self.sides[t[0]].cs[t[1]], add) for t, add, *_ in line]
+        out = []
+        for key, c, add in rows:
+            op = "join" if add else "cut"
+            if key == "ready":
+                new = {id(q): dict(q, body=0) for q in c}
+                for f in new.values():
+                    if f.get("of"):
+                        f["of"] = [new.get(id(q), q) for q in f["of"]]
+                    elif f["type"] != "hole":
+                        f["op"] = op
+                    elif add:
+                        return None
+                    f["piece"], f["residual"] = teller.no + 5000 + len(out), True
+                out += new.values()
+                continue
+            s = self.sides[key[0]]
+            fs = self.sketch(teller, c, s.d, float(s.levels[key[1]]), float(s.levels[key[2]]), op)
+            if fs is None:
+                trace("  could not draw", key, round(c.area(), 1))
+                continue
+            out += self.nested(fs) if out else fs     # the first one has nothing about it that its cuts could spoil
+        return out
+
+    @staticmethod
+    def nested(fs):
+        """An outline and the openings in it as one sketch: cuts of their own would go through whatever is there already"""
+        a = fs[0]
+        if len(fs) < 2 or any(f["type"] != "extrude" or "taper" in f or "until" in f or len(f["loops"]) != 1 or abs(f["distance"] - a["distance"]) > 1e-6 or
+                              f["dir"] != a["dir"] or np.abs(np.asarray(f["plane"]["o"], float) - np.asarray(a["plane"]["o"], float)).max() > 1e-6 or
+                              np.abs(np.asarray(f["plane"]["u"], float) - np.asarray(a["plane"]["u"], float)).max() > 1e-9 for f in fs):
+            return fs
+        return [dict(a, loops=[q for f in fs for q in f["loops"]])]
+
+    def sketch(self, teller, c, d, lo, hi, op):
+        """A straight step with this outline, drawn as plainly as it can be without covering other points than it should"""
+        from . import verify
+        want = self.inside(air.prism(c, d, lo, hi))
+        best = None
+        if op == "cut" and drilled(c):            # what can be drilled is a Hole
+            m = air.mesh_of(air.prism(c, d, lo, hi), self.tol)
+            fs = teller.solve(m, "cut") if m is not None else None
+            if fs and all(f["type"] == "hole" for f in fs):
+                block = self.b.hull()
+                try:
+                    if float(self.w[self.inside(block - verify.simulate([dict(f, body=0) for f in fs], 1, start=[block])[0]) != (want & self.inside(block))].sum()) < 0.25:
+                        return fs
+                except (ValueError, RuntimeError, KeyError, IndexError):
+                    pass
+        for k in range(4):
+            if k == 0:
+                fs = teller.draw(c, d, lo, hi, op)
+            else:                                 # taken more roughly each time; at last just from corner to corner
+                q = air.plain(c, (0, 0.01, 0.02, 0.03)[k], (0, 0.03, 0.06, 0.1)[k])
+                fs = None
+                if q is not None and k < 3:
+                    fs = teller.traced(q, d, lo, hi, op, (0, 0.006, 0.012)[k])
+                elif q is not None and sum(len(p) for p in q.to_polygons()) < 400:
+                    fs = self.straight(teller, q, d, lo, hi, op)
+            if not fs or any(f["type"] in ("fillet", "chamfer") and k for f in fs):
+                continue
+            try:
+                got = self.inside(verify.simulate([dict(f, body=0, op="new" if i == 0 else f.get("op")) if f["type"] not in ("fillet", "chamfer") else dict(f, body=0)
+                                                   for i, f in enumerate(fs if fs[0].get("op") == op else sorted(fs, key=lambda f: f.get("op") != op))
+                                                   ] if op == "join" else self.turned_over(fs), 1)[0])
+            except (ValueError, RuntimeError, KeyError, IndexError):
+                continue
+            off = float(self.w[got != want].sum())
+            if best is None or off < best[0] - 0.05:
+                best = off, fs
+            if off < 0.25:
+                break
+        if best and best[0] > 0.25:
+            trace("  drawn with", round(best[0], 2), "points off", len(best[1]), "steps")
+        return best[1] if best else None
+
+    @staticmethod
+    def turned_over(fs):
+        """A cut, looked at as if it were a body"""
+        flip = {"join": "cut", "cut": "join"}
+        out = [dict(f, body=0, op=flip.get(f.get("op"), f.get("op"))) for f in fs if f["type"] not in ("fillet", "chamfer")]
+        out.sort(key=lambda f: f["op"] != "join")
+        out[0]["op"] = "new"
+        return out
+
+    @staticmethod
+    def straight(teller, q, d, lo, hi, op):
+        """The same from corner to corner"""
+        from .loops import Loop
+        u, v = frame(d)
+        t = lambda x: [float(y) for y in x]
+        flip = {"join": "cut", "cut": "join"}
+        teller.no += 1
+        rings = sorted((np.asarray(p, float) for p in q.to_polygons()), key=lambda p: -area2(p))
+        return [dict(type="extrude", op=op if area2(p) > 0 else flip[op], loops=[Loop([dict(t="line", a=p[i], b=p[(i + 1) % len(p)]) for i in range(len(p))], p)], dir=1,
+                     distance=hi - lo, on_face=True, plane=dict(n=t(d), u=t(u), v=t(v), o=t(np.asarray(d) * lo), offset=round(lo, 10)), piece=teller.no, residual=True) for p in rings]
+
+
+def model(rec, m, tol, pick=0, patience=120, pool=()):
+    """A complete history, or None. pool: steps that others have found."""
+    from . import verify
+    from .hand import Hand
+    from .overshoot import overshoot
+    t0 = time.time()
+    end = t0 + patience
+    h = Hand(rec, m, tol, end)
+    h.teller.rounds, h.teller.rough = True, 0.02
+    z = Puzzle(m, end, tol, pick)
+    z.library()
+    for feats in pool:
+        z.offer(feats, True)
+    trace("  %d ready steps, %.1f s" % (len(z.ready), time.time() - t0))
+    if not z.sides and not z.ready:
+        return None
+    best = None
+    for turn in range(3):
+        left = end - time.time()
+        if turn and left < 0.2 * patience:
+            break
+        v, line = z.solve(0.3 * left)
+        trace("  puzzle", round(v, 2), "steps", len(line), "wrong %.2f" % z.off(line), "%.1f s" % (time.time() - t0))
+        feats = z.drawn(line, h.teller) if line else None
+        if not feats or not any(f.get("op") == "join" for f in feats):
+            break
+        try:
+            H = verify.simulate([dict(f, body=0, **({"op": "new"} if i == 0 else {})) for i, f in enumerate(feats)], 1)[0]
+        except (ValueError, RuntimeError, KeyError, IndexError) as e:
+            trace("  not simulated:", e)
+            break
+        hit = h.far(h.P, H, 0.08) < 0.08
+        trace("  drawn", len(feats), "right %.1f%%" % (100 * hit.mean()), "points off %.2f" % z.w[z.inside(H) != z.T].sum(), "%.1f s" % (time.time() - t0))
+        h.until = time.time() + (0.45 if turn < 2 else 0.9) * (end - time.time())
+        old = {id(f) for f in feats}
+        got = h.grow(feats, H, hit)               # what no outline explains: lofts, turned parts, slanted cuts
+        trace("  from puzzle", "lost", round(got[0], 1), "right %.1f%%" % (100 * got[2]), "steps", len(got[1]), "%.1f s" % (time.time() - t0))
+        if best is None or got[0] < best[0]:
+            best = got
+        elif turn:
+            break
+        new = [f for f in got[1] if id(f) not in old]
+        if not new:
+            break
+        z.offer([dict(f) for f in new])           # and with those the puzzle is another one
+    if best is None or best[2] < 0.4:
+        return None
+    lost, feats, right = best
+    feats[0]["op"] = "new"
+    overshoot([f for f in feats[1:] if f["type"] == "extrude"], m)
+    for f in feats:
+        f["body"] = 0
+        f.setdefault("piece", 0)
+    return feats

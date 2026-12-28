@@ -81,7 +81,7 @@ def send(recipe, f3d, mesh, close, wait, launch=True):
     with open(stem + ".tmp", "w", encoding="utf8") as fh:
         json.dump(dict(recipe=dict(recipe, limit=wait), f3d=f3d, mesh=mesh, close=close, run=RUN), fh)
     os.replace(stem + ".tmp", stem + ".job.json")
-    end, look = time.time() + wait, time.time() + 20
+    end, look, last = time.time() + wait, time.time() + 20, time.time() + max(1200, 4 * wait)
     while not os.path.exists(stem + ".result.json"):
         if time.time() > look:
             look = time.time() + 10
@@ -89,8 +89,8 @@ def send(recipe, f3d, mesh, close, wait, launch=True):
                 for x in (".job.json", ".running"):
                     drop(stem + x)
                 raise Crashed("Fusion closed by itself while it was building this")
-        if os.path.exists(stem + ".job.json") and alive():       # Fusion is busy with somebody else's part
-            end = time.time() + wait
+        if os.path.exists(stem + ".job.json") and alive():       # Fusion is busy with somebody else's part, or shows a question
+            end = min(last, time.time() + wait)
         if time.time() > end:
             open(stem + ".cancel", "w").close()   # do not leave Fusion working for nobody
             if drop(stem + ".job.json"):          # nobody has started on it. Else the add-in reads the note
@@ -304,7 +304,7 @@ def guarded(path, a, job, at):
             import traceback
             traceback.print_exc()
             e = RuntimeError("%s: %s" % (type(e).__name__, e))
-        if a.always and not a.recipe_only and as_mesh(path, a, "%s" % e):
+        if a.always and not a.recipe_only and not isinstance(e, Taken) and as_mesh(path, a, "%s" % e):
             return 1
         why = str(e) if isinstance(e, RuntimeError) else "%s: %s" % (type(e).__name__, e)
         print("error: " + why, file=sys.stderr)
@@ -336,12 +336,28 @@ def as_mesh(path, a, why):
     return True
 
 
+def publish(src, dst):
+    """Put a finished file in its place all at once: a drive that goes away half way must not leave half a file there"""
+    part = "%s.%s.part" % (dst, uuid.uuid4().hex[:8])
+    try:
+        shutil.copyfile(src, part)
+        if os.path.getsize(part) != os.path.getsize(src):
+            raise OSError("only part of %s could be written" % dst)
+        os.replace(part, dst)
+    finally:
+        drop(part)
+
+
 class Stopped(RuntimeError):
     """Nothing came out; code is the exit code."""
 
     def __init__(self, text, code):
         super().__init__(text)
         self.code = code
+
+
+class Taken(Stopped):
+    """There is a file in the way that may be somebody's work"""
 
 
 def one(path, a, ready, at):
@@ -351,6 +367,11 @@ def one(path, a, ready, at):
     name = os.path.splitext(os.path.basename(path))[0]
     out = os.path.abspath(a.output or os.path.splitext(path)[0] + ".f3d")
     rpath = None if a.recipe == "" else os.path.abspath(a.recipe or os.path.splitext(out)[0] + ".recipe.json")
+    where = lambda q: os.path.normcase(os.path.realpath(q))
+    if len({where(q) for q in (path, out, rpath) if q}) < 2 + bool(rpath):
+        raise Taken("the original, the design and the recipe need different names", 2)
+    if not a.recipe_only and not a.overwrite and not at and os.path.exists(out):
+        raise Taken("%s is there already; it is only replaced with --overwrite" % out, 2)
     try:
         if ready:
             rec, m = ready, straightened(path, a.unit, ready["rotation"])
@@ -373,7 +394,7 @@ def one(path, a, ready, at):
     from .convert import loss
     from .mesh import load
     os.makedirs(HOME, exist_ok=True)
-    best, clean, hung = None, 0, []
+    best, clean, hung, mark = None, 0, [], uuid.uuid4().hex[:12]       # its own names: an earlier part may still be on its way in Fusion
     plan, k = Ways(rec, others, budget=a.patience), -1
     while True:
         step = plan.next()
@@ -381,7 +402,7 @@ def one(path, a, ready, at):
             break
         k, (label, variant) = k + 1, step
         # several runs may share Fusion, and after a hang it may still hold the files of the last try
-        tmp, mesh = (os.path.join(HOME, "%s%d_%d%s" % (n, os.getpid(), k, x)) for n, x in (("try", ".f3d"), ("result", ".stl")))
+        tmp, mesh = (os.path.join(HOME, "%s_%s_%d%s" % (n, mark, k, x)) for n, x in (("try", ".f3d"), ("result", ".stl")))
         for p in (mesh, tmp):
             if os.path.exists(p):
                 os.remove(p)
@@ -468,7 +489,7 @@ def one(path, a, ready, at):
     if poor and as_mesh(path, a, "the rebuilt part matches only %.0f%% of the surface" % (100 * dev["within"] if dev else 0)):
         res["exported"], plain = False, out if os.path.exists(out) else None
     elif res.get("exported") and os.path.exists(tmp):
-        shutil.copyfile(tmp, out)
+        publish(tmp, out)
         print("saved: " + out)
         keep(rpath, rec)                          # the recipe that was actually used
         RESULTS.append(dict(file=path, status="matches" if good else "close" if dev and dev["within"] > 0.99 else "partly right",
@@ -478,7 +499,7 @@ def one(path, a, ready, at):
     tell("result", name, good=good, max=dev.get("max"), within=dev.get("within"), spots=dev.get("spots", [])[:3], limit=a.limit,
          built=res["built"], total=res["total"], failed=[f["name"] for f in res["failed"]],
          f3d=out if res.get("exported") else plain, mesh_only=bool(plain), **at)
-    for q in glob.glob(os.path.join(HOME, "try%d_*.f3d" % os.getpid())) + glob.glob(os.path.join(HOME, "result%d_*.stl" % os.getpid())):
+    for q in glob.glob(os.path.join(HOME, "try_%s_*.f3d" % mark)) + glob.glob(os.path.join(HOME, "result_%s_*.stl" % mark)):
         try:
             os.remove(q)
         except OSError:                           # still open in Fusion; the add-in clears old ones away
@@ -523,7 +544,9 @@ class Ways:
                 self.count.append(0)
                 d, c = r.get("deviation"), r.get("cost", len(r["features"]))
                 self.cost.append(c)
-                self.hope.append(self.loss(d["within"], c, bool(r.get("complete"))) if d else 0.0)      # not measured: worth one try
+                # not measured: worth one try. The same with some steps made in another way: that is for where Fusion refuses the
+                # first one, and it promises to come out right then, not just as nearly right as that was planned to be
+                self.hope.append(self.loss(d["within"], c, bool(r.get("complete") or r.get("remedy"))) if d else 0.0)
         self.at, self.label, self.best, self.idle = 0, "", (0, -9e9), 0
 
     def drop(self):
@@ -536,8 +559,10 @@ class Ways:
         left = [h for h, q in enumerate(self.queues) if q]
         if not left or self.tried >= self.most or self.tried > 1 and time.time() > self.end:
             return None
-        if self.tried >= 2 and self.best[0] < 0.8:    # nowhere near: another order will not save it
-            return None
+        if self.tried >= 2 and self.best[0] < 0.8:    # nowhere near: another order will not save it, another history might
+            left = [h for h in left if self.score[h] is None]
+            if not left:
+                return None
         # give up when nothing has helped for a while, sooner the further off it is
         if self.idle >= (6 if self.best[0] > 0.995 else 4 if self.best[0] > 0.95 else 2) and all(s is not None for s in self.score[:3]):
             return None

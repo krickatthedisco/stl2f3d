@@ -169,27 +169,36 @@ def simulate(features, bodies, raw=False, start=None):
         side, lead, tail = dict(new=(0, 0, 0), join=(2e-3, .01, 0), cut=(1e-3, .01, 1e-3))[op]
         if raw:
             side, lead, tail = side / 10, lead / 40, tail / 10
-        ex = None
+        ex, rings = None, []
         for q in loops:
             P = np.asarray(q.raw) if raw and not taper and q.raw is not None else q.polygon(0.05)
-            P = P if Mesh2(P) > 0 else P[::-1]
+            rings.append(P if Mesh2(P) > 0 else P[::-1])
+        # an outline inside another one is an opening in it, one inside that is solid again: as Fusion reads a sketch
+        deep = nesting(rings) if len(rings) > 1 else [0]
+        for k in np.argsort(deep, kind="stable"):
+            P, hole = rings[k], deep[k] % 2
             if taper:
+                if hole:
+                    raise ValueError("a tapered step with an opening in its sketch")
                 c = md.CrossSection([P]).offset(-d * np.tan(np.radians(taper)), md.JoinType.Miter, 10.0)
                 R = max(c.to_polygons(), key=len)
                 k = np.argmin(np.linalg.norm(R[None] - P[:, None], axis=2), axis=1)
-                ex = add(ex, skin(P, R[k], d))
+                b = skin(P, R[k], d)
             else:
-                ex = add(ex, md.Manifold.extrude(md.CrossSection([P]).offset(side, md.JoinType.Miter, 4.0), d + lead + tail)
-                         .translate([0, 0, -lead]))
+                b = md.Manifold.extrude(md.CrossSection([P]).offset(-side if hole else side, md.JoinType.Miter, 4.0), d + lead + tail).translate([0, 0, -lead])
+            ex = ex - b if hole else add(ex, b)
         return ex
 
     def skin(P, R, d):
+        if Mesh2(P) < 0:
+            P, R = P[::-1], R[::-1]
         n = len(P)
-        V = np.vstack([np.c_[P, np.zeros(n)], np.c_[R, np.full(n, d)], [[*P.mean(0), 0], [*R.mean(0), d]]])
+        V = np.vstack([np.c_[P, np.zeros(n)], np.c_[R, np.full(n, d)]])
         F = []
         for i in range(n):
             j = (i + 1) % n
-            F += [(i, j, n + j), (i, n + j, n + i), (2 * n, j, i), (2 * n + 1, n + i, n + j)]
+            F += [(i, j, n + j), (i, n + j, n + i)]
+        F += [tuple(t[::-1]) for t in np.asarray(md.triangulate([P]))] + [tuple(t + n) for t in np.asarray(md.triangulate([R]))]     # an outline may bend inwards
         return md.Manifold(md.Mesh64(vert_properties=V, tri_verts=np.array(F, np.uint64)))
 
     def curve3(P):
@@ -245,7 +254,7 @@ def simulate(features, bodies, raw=False, start=None):
         return solid(V, F)
 
     def tube(C, r, frames, lean=None):
-        k = 40
+        k = segments(r, 40)
         a = np.arange(k) * 2 * np.pi / k
         V = np.vstack([c + mitred(r * (np.cos(a)[:, None] * u + np.sin(a)[:, None] * v), w) for c, (u, v), w in zip(C, frames, lean or [None] * len(C))]
                       + [C[0], C[-1]])
@@ -277,7 +286,7 @@ def simulate(features, bodies, raw=False, start=None):
                 x, mid = a - c, A3(e["mid"]) - c
                 ang = 2 * np.arccos(np.clip(unit(x) @ unit(mid), -1, 1))
                 nrm = unit(np.cross(x, mid))
-                for t in np.linspace(0, ang, 25):
+                for t in np.linspace(0, ang, 1 + max(24, int(np.ceil(segments(np.linalg.norm(x)) * ang / (2 * np.pi))))):
                     p = np.cos(t) * x + np.sin(t) * np.cross(nrm, x)
                     C.append(c + p)
                     D.append(unit(np.cross(nrm, p)))
@@ -372,7 +381,13 @@ def simulate(features, bodies, raw=False, start=None):
         pl = f["plane"]
         M = np.c_[pl["u"], pl["v"], pl["n"], pl["o"]].astype(float)
         if k == "extrude":
-            ex = prism(f["loops"], pl, f["distance"], f.get("taper", 0), f["op"])
+            long = f["distance"]
+            if "until" in f:                      # Fusion goes on until all of it is there
+                n, a = A3(f["until"]["n"]), A3(pl["n"]) * f["dir"]
+                if abs(n @ a) > 1e-6:
+                    X = np.vstack([q.polygon(0.3) for q in f["loops"]]) @ np.array([pl["u"], pl["v"]], float) + A3(pl["o"])
+                    long = max(long, float(((f["until"]["offset"] - X @ n) / (n @ a)).max()) + 0.1)
+            ex = prism(f["loops"], pl, long, f.get("taper", 0), f["op"])
             if f["dir"] < 0:
                 ex = ex.mirror([0, 0, 1])
             ex = ex.transform(M)
@@ -399,7 +414,12 @@ def simulate(features, bodies, raw=False, start=None):
             x0 = f["axis2d"][0][0]
             P = [q.polygon(0.05) - [x0, 0] for q in f["loops"]]
             P = [np.c_[np.maximum(p[:, 0], 0), p[:, 1]] for p in P]
-            ex = md.Manifold.revolve(md.CrossSection([p if Mesh2(p) > 0 else p[::-1] for p in P]), 96)
+            P, ex = [p if Mesh2(p) > 0 else p[::-1] for p in P], None
+            deep = nesting(P) if len(P) > 1 else [0]
+            round_ = segments(max(p[:, 0].max() for p in P), 96)
+            for i in np.argsort(deep, kind="stable"):
+                ring = md.Manifold.revolve(md.CrossSection([P[i]]), round_)
+                ex = ex - ring if deep[i] % 2 else add(ex, ring)
             # manifold revolves (x, y) -> (x, z); map z onto the axis
             a = A3(pl["v"])
             e = A3(pl["u"])
@@ -407,13 +427,18 @@ def simulate(features, bodies, raw=False, start=None):
             o = pt - a * (pt @ a)
             return ex.transform(np.c_[e, np.cross(a, e), a, o])
 
-    def hole(f, p):
+    def hole(f, p, body=None):
         d = A3(f["dir"])
         u, v = basis(d)
         r = f["diameter"] / 2
         # an opening on a curved face needs some extra length, but not where a wall stands behind it
-        L = f["depth"] + (0 if not f["through"] or f.get("through_all") is False else 2 * r)
-        c = lambda r0, r1, h, z=0.0: md.Manifold.cylinder(h, r0, r1, 72).translate([0, 0, z])
+        L = f["depth"]
+        if f["through"] and f.get("through_all") is not False:        # Fusion goes through all there is
+            L += 2 * r
+            if body is not None and not body.is_empty():
+                lo, hi = np.array(body.bounding_box()).reshape(2, 3)
+                L = max(L, float((np.where(d > 0, hi, lo) - A3(p)) @ d) + 0.1)
+        c = lambda r0, r1, h, z=0.0: md.Manifold.cylinder(h, r0, r1, segments(max(r0, r1), 72)).translate([0, 0, z])
         t = c(r, r, L + .01, -.01)               # start a hair above the face
         if f["kind"] == "counterbore":
             t += c(f["cb_diameter"] / 2, f["cb_diameter"] / 2, f["cb_depth"] + .01, -.01)
@@ -425,6 +450,15 @@ def simulate(features, bodies, raw=False, start=None):
             t += c(r, 0, r / np.tan(np.radians(f["tip_angle"] / 2)), L)
         return t.transform(np.c_[u, v, d, A3(p)])
 
+    def piece(s, body):
+        """What a pattern or a mirror repeats of this step: of a hole, every one of its places"""
+        if s["type"] != "hole":
+            return tool(s)
+        out = None
+        for p in s["points"]:
+            out = add(out, hole(s, p, body))
+        return out
+
     B = list(start) if start else [None] * bodies
     for f in features:
         b, k = f["body"], f["type"]
@@ -432,7 +466,7 @@ def simulate(features, bodies, raw=False, start=None):
             continue
         if k == "hole":
             for p in f["points"]:
-                B[b] -= hole(f, p)
+                B[b] -= hole(f, p, B[b])
         elif k == "shell" and "general" in f:
             from .hollow import within
             B[b] -= within(B[b], f["thickness"], [(q, A3(f["normal"]) * s) for q, s in zip(f["open_faces"], f["general"])])
@@ -452,8 +486,8 @@ def simulate(features, bodies, raw=False, start=None):
         elif k == "mirror":
             n, off = A3(f["plane"]["n"]), f["plane"]["offset"]
             for s in f["of"]:
-                t = tool(s).mirror(list(map(float, n))).translate(list(map(float, 2 * off * n)))
-                B[b] = B[b] - t if s["op"] == "cut" else B[b] + t
+                t = piece(s, B[b]).mirror(list(map(float, n))).translate(list(map(float, 2 * off * n)))
+                B[b] = B[b] - t if s.get("op", "cut") == "cut" else B[b] + t
         elif k in ("pattern_rect", "pattern_circ"):
             if k == "pattern_rect":
                 D = [(A3(d["dir"]) * d["spacing"], d["count"]) for d in f["directions"]] + [(np.zeros(3), 1)]
@@ -467,9 +501,9 @@ def simulate(features, bodies, raw=False, start=None):
                     R = np.eye(3) + np.sin(g) * K + (1 - np.cos(g)) * K @ K
                     mv.append(np.c_[R, c - R @ c])
             for s in f["of"]:
-                t = hole(s, s["points"][0]) if s["type"] == "hole" else tool(s)
+                t = piece(s, B[b])
                 for M in mv:
-                    B[b] = B[b] - t.transform(M) if s["op"] == "cut" else B[b] + t.transform(M)
+                    B[b] = B[b] - t.transform(M) if s.get("op", "cut") == "cut" else B[b] + t.transform(M)
         else:
             t = tool(f)
             if t is None or t.is_empty():         # manifold3d 4.0.0 can crash later on after joining nothing
@@ -479,6 +513,23 @@ def simulate(features, bodies, raw=False, start=None):
     for b in B:                                   # work it out now: done later, the library can crash
         b.num_tri()
     return B
+
+
+def segments(r, least=16, error=0.01):
+    """How many sides a circle of this radius needs to be right to a hundredth"""
+    return least if r <= error else max(least, int(np.ceil(np.pi / np.arccos(1 - error / r))))
+
+
+def nesting(rings):
+    """How many of the other outlines each of these lies in"""
+    import manifold3d as md
+    size, box = [abs(Mesh2(P)) for P in rings], [np.r_[P.min(0), -P.max(0)] for P in rings]
+    out = [0] * len(rings)
+    for i, P in enumerate(rings):
+        for j, Q in enumerate(rings):
+            if size[j] > size[i] and (box[j] <= box[i] + 1e-9).all():
+                out[i] += int(np.mean(np.asarray(md.CrossSection([Q]).winding_number(np.ascontiguousarray(P, float))) != 0) > 0.5)
+    return out
 
 
 def Mesh2(P):
@@ -544,12 +595,16 @@ def compare(orig, new, skip=None, rounded=None, n=700, limit=0.1, dense=False):
     (P, fp), (Q, fnew) = sample(orig, n, rng), sample(new, n, rng)
     # and once on every face of the original (or the largest of a great many): small details
     # such as a side hole must not slip through a random sample
-    every = np.argsort(-orig.area)[:5000]
+    every = np.argsort(-orig.area)[:40000 if dense else 5000]
     T = orig.V[orig.F[every]]                            # a needle says nothing its neighbours do not
     tall = 2 * orig.area[every] / np.linalg.norm(np.roll(T, -1, 1) - T, axis=2).max(1)
     every = every[tall > 0.005]
     P, fp = np.vstack([P, orig.V[orig.F[every]].mean(1)]), np.r_[fp, every]
     if dense:                                            # places where edges meet, just inside every corner
+        k = np.argsort(-new.area)[:40000]                 # and every face of what was built
+        T = new.V[new.F[k]]
+        k = k[2 * new.area[k] / np.maximum(np.linalg.norm(np.roll(T, -1, 1) - T, axis=2).max(1), 1e-12) > 0.02]
+        Q, fnew = np.vstack([Q, new.V[new.F[k]].mean(1)]), np.r_[fnew, k]
         for m, big in ((orig, 20000), (new, 20000)):
             T = m.V[m.F]
             tall = 2 * m.area / np.maximum(np.linalg.norm(np.roll(T, -1, 1) - T, axis=2).max(1), 1e-12)

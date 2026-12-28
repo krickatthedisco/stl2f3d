@@ -155,7 +155,7 @@ converted once.
 | `-o`, `--output` | `.f3d` to write, or a folder when there are several files. Default: next to the original |
 | `--recursive` | Look in the folders inside a folder too |
 | `--always` | Give shapes that cannot be rebuilt an `.f3d` as well. It holds the mesh itself, and the timeline says so |
-| `--overwrite` | With several files: replace `.f3d` files that exist already |
+| `--overwrite` | Replace `.f3d` files that exist already. Without it they are left alone |
 | `--report file.csv` | With several files: save the results as a table, updated after every part |
 | `--files-from list.txt` | Read the file names from a text file, one per line |
 | `--unit in` | Units of an STL: `mm` (default), `cm`, `m`, `in`, `ft`. A 3MF states its own |

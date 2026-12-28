@@ -103,6 +103,8 @@ def profile(m, a, c, n=16, thin=0.0):
             continue
         out = np.array(out)
         out[out[:, 0] < 0.02, 0] = 0.0
+        r2 = out.round(2)                         # a radius of 8.09992 beside a bore of 8.1: no kernel can join those
+        out = np.where(np.abs(out - r2) < 0.003, r2, out)
         out = out[np.linalg.norm(out - np.roll(out, 1, 0), axis=1) > 2e-3]
         if len(out) > 2 and area2(out) > 0.5 * area2(P):
             found.append(out)

@@ -18,6 +18,8 @@ def _matrix(s, unit=1.0):
     if not s:
         return np.eye(4)
     v = [float(x) for x in s.split()]
+    if len(v) != 12 or not np.isfinite(v).all():
+        raise ValueError("a transform in the 3MF that is none")
     M = np.eye(4)
     M[:3, :3] = np.array(v[:9]).reshape(3, 3).T       # 3MF stores row vectors
     M[:3, 3] = np.array(v[9:12]) * unit
@@ -58,8 +60,8 @@ def read(path):
         return next((v for k, v in e.attrib.items() if k.rsplit("}", 1)[-1] == n), None)
 
     def walk(model, oid, M, name, depth=0):
-        if depth > 16 or model not in models or oid not in models[model][1]:
-            return
+        if depth > 16 or model not in models or oid not in models[model][1]:      # better no part than one with something missing
+            raise ValueError("the 3MF refers to an object that is not in it")
         unit, objs, _ = models[model]             # M leads to millimetres; what this file says is in its own unit
         o = objs[oid]
         name = o.get("name") or name
@@ -72,6 +74,8 @@ def read(path):
                 if F and V:
                     P = np.c_[np.array(V) * unit, np.ones(len(V))] @ M.T
                     G = np.array(F)
+                    if G.min() < 0 or G.max() >= len(V):
+                        raise ValueError("a triangle in the 3MF refers to a point that is not there")
                     if np.linalg.det(M[:3, :3]) < 0:
                         G = G[:, ::-1]
                     out.append((name, P[:, :3], G))
