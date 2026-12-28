@@ -7,65 +7,95 @@ import numpy as np
 
 from .loops import Loop, rot
 
-CHOP, WASTE = 0.9, 6.0                            # points for a cut that trims the outside, and for cutting off as much as the part has
+CHOP, WASTE = 2.0, 8.0                            # points for a cut that trims the outside, and for cutting off as much as the part has
 
 
 # ------------------------------------------------------------------ built up, or chopped off?
 
-def chopped(feats, volume, bodies=1):
-    """How many cuts trim the outside of what was made before, and how much of it they throw away, as a share of the part.
-    A hole, a pocket or a slot has its own walls round about; a cut that trims takes the old ones with it."""
-    from .verify import simulate
-    if bodies != 1:
-        return 0, 0.0
-    H, n, waste = None, 0, 0.0
-    for f in feats:
-        k = f["type"]
-        if k in ("fillet", "chamfer", "thread"):
-            continue
-        seeds = [f] if not f.get("of") else [q for q in f["of"] if q["type"] != "hole"]
-        cut = k not in ("hole", "shell") and H is not None and bool(seeds) and seeds[0].get("op") == "cut"
-        try:
-            G = simulate([f], 1, start=[H] if H is not None else None)
-        except (ValueError, RuntimeError, KeyError, AttributeError, IndexError):
-            return n, waste
-        if not G:
-            return n, waste
-        G = G[0]
-        if cut and "plane" in seeds[0] and seeds[0]["type"] in ("extrude", "loft", "sweep"):
-            A = H.as_original()
-            R = A - G
-            if not R.is_empty() and R.volume() > 2e-4 * volume:
-                share = skin(R, A.original_id(), np.asarray(seeds[0]["plane"]["n"], float))
-                if share > 0.35:
-                    n += 1
-                    waste += R.volume() / max(volume, 1e-9)
-        H = G
-    return n, float(waste)
+def ramp(x, lo, hi):
+    t = min(max((x - lo) / (hi - lo), 0.0), 1.0)
+    return t * t * (3 - 2 * t)
 
 
-def skin(R, mark, n):
-    """Of the side walls of what was cut away, the share that had been the outside of the body"""
+def trims(R, mark, n):
+    """Was this piece trimmed off the outside (1), or cut out as a hole, a pocket or a slot (0)? What it leaves are walls: in an
+    opening they are new, and they face each other; a trim takes much of the old outside with it and leaves one side.
+    (Which walls are old is my measure; looking at whether the new ones face each other is Codex's.)"""
     g = R.to_mesh64()
     V, F = np.asarray(g.vert_properties)[:, :3], np.asarray(g.tri_verts).astype(int)
+    n = np.asarray(n, float) / max(np.linalg.norm(n), 1e-12)
     w = np.cross(V[F[:, 1]] - V[F[:, 0]], V[F[:, 2]] - V[F[:, 0]])
-    area = np.linalg.norm(w, axis=1)
-    side = area * (np.abs(w @ n) < 0.5 * area)
+    side = w - (w @ n)[:, None] * n               # caps count for nothing, slopes for what is upright in them
+    area = np.linalg.norm(side, axis=1)
     old = np.zeros(len(F), bool)
-    runs, ids = np.asarray(g.run_index).astype(int) // 3, np.asarray(g.run_original_id)
-    for a, b, i in zip(runs[:-1], runs[1:], ids):
+    runs = np.asarray(g.run_index).astype(int) // 3
+    for a, b, i in zip(runs[:-1], runs[1:], np.asarray(g.run_original_id)):
         old[a:b] = i == mark
-    return float(side[old].sum() / max(side.sum(), 1e-12))
+    share, new = float(area[old].sum() / max(area.sum(), 1e-12)), float(area[~old].sum())
+    if new < 1e-9:
+        return 1.0 if share > 0.8 else 0.0
+    one = float(np.linalg.norm(side[~old].sum(0))) / new        # 0: the new walls face each other, 1: they all look one way
+    return max(ramp(share, 0.12, 0.52) * (0.15 + 0.85 * ramp(one, 0.25, 0.85)), ramp(share, 0.6, 0.9))
+
+
+def removed(H, G, n, volume):
+    """What a step that turns the body H into G trims off the outside: (how much of a trimming cut it is, share of the part)"""
+    A = H.as_original()
+    marks, waste = [], 0.0
+    for q in (A - G).decompose():
+        v = q.volume() / volume
+        if v > 2e-4:                              # each piece by itself: a cut may bore through one boss and shave another
+            t = trims(q, A.original_id(), n)
+            marks.append(t * ramp(v, 2e-4, 6e-3))  # a small bevel is no crime
+            waste += t * v
+    marks.sort(reverse=True)
+    return (min(marks[0] + 0.2 * sum(marks[1:]), 2.0) if marks else 0.0), waste
+
+
+def chopped(feats, volume, bodies=1):
+    """How much of the history trims what was made before, as a number of cuts, and what it throws away, as a share of the part"""
+    from .verify import simulate
+    count, waste = 0.0, 0.0
+    for body in range(bodies):
+        mine = [f for f in feats if f.get("body", 0) == body]
+        copy = {id(f): dict(f, body=0) for f in mine}
+        for g in copy.values():
+            if g.get("of"):
+                g["of"] = [copy.get(id(q), q) for q in g["of"]]
+        H, before = None, []
+        for f in copy.values():
+            k = f["type"]
+            if k in ("fillet", "chamfer", "thread"):
+                continue
+            before.append(f)
+            try:                                  # a plain Shell looks at the block it hollows out
+                G = simulate(before, 1) if k == "shell" else simulate([f], 1, start=[H] if H is not None else None)
+            except (ValueError, RuntimeError, KeyError, AttributeError, IndexError, StopIteration):
+                break
+            if not G:
+                break
+            G = G[0]
+            seeds = [q for q in f.get("of") or [f] if q.get("op") == "cut" and q["type"] not in ("hole", "shell")]
+            if H is not None and seeds:
+                axes = [q["axis"] if q["type"] == "revolve" else q["plane"]["n"] for q in seeds if q["type"] == "revolve" or "plane" in q]
+                got = [removed(H, G, n, max(abs(volume), 1e-9)) for n in {tuple(np.round(np.abs(a), 4)): a for a in axes}.values()]
+                if got:
+                    a, b = min(got, key=lambda q: fine(*q))
+                    count, waste = count + a, waste + b
+            H = G
+    return round(count, 2), float(waste)
 
 
 def spare(H, b, n, volume):
     """The same for a body somebody means to start from: what is too much of it, and has to be trimmed off"""
     A = H.as_original()
-    k, waste = 0, 0.0
+    k, waste = 0.0, 0.0
     for q in (A - b).decompose():
-        if q.volume() > 2e-3 * volume and skin(q, A.original_id(), n) > 0.35:
-            k, waste = k + 1, waste + q.volume() / volume
-    return min(k, 4), waste
+        v = q.volume() / volume
+        if v > 1e-3:
+            t = trims(q, A.original_id(), n)
+            k, waste = k + t * ramp(v, 1e-3, 6e-3), waste + t * v
+    return min(k, 4.0), waste
 
 
 def fine(chops, waste):
@@ -197,7 +227,7 @@ def corners_of(feats):
     return out
 
 
-def into_sketch(feats, few=8, kinds=2):
+def into_sketch(feats, few=8, kinds=1):
     """The same history with the corners of its outlines drawn as they are, or None if nothing changes. A handful of equal
     ones may stay the fillets they probably were."""
     found = corners_of(feats)

@@ -473,8 +473,8 @@ class Hand:
                 self.seen[key] = [got[i] for i in np.argsort([-s for s in size])[:14] if size[i] > 0.02]
             def trimmed(d, bar, q=q):
                 """What it costs that this cuts off the outside instead of making an opening"""
-                share = manner.skin(q, H.original_id(), np.asarray(d, float)) if op == "cut" else 0.0
-                return manner.CHOP + manner.WASTE * min((q ^ bar).volume() / self.volume, 1.0) if share > 0.35 else 0.0
+                share = manner.trims(q, H.original_id(), d) if op == "cut" else 0.0
+                return share * manner.fine(1.0, min((q ^ bar).volume() / self.volume, 1.0))
             for c, d, l0, l1, bar in self.seen[key]:
                 corners = sum(len(shells.straight(np.asarray(p, float), 0.06)) for p in c.to_polygons())
                 gain = 100 * self.won(X, bar) / n

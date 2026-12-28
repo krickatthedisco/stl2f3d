@@ -1,0 +1,960 @@
+"""One smooth curve where the designer drew one.
+
+An outline comes out of a mesh as many short lines. Several ways of reading it are tried, and the plainest one that stays with
+the points everywhere, and has no bow of its own in between, is the one that is drawn: a line, a circle, an arc or a spline for
+every run between two real corners.
+
+`designer_outline` with its helpers was written by OpenAI's Codex, the search for the fewest curves in `fewest` by Google's Gemini;
+on some two hundred outlines of real parts each of them was the best one now and then, and so was `loops.plainest`."""
+import time
+
+import numpy as np
+
+from . import loops as L2
+from .loops import Loop, area2, fit_ellipse, rot, spline_curve, thin
+
+PRICE = dict(line=1.0, circle=1.0, ellipse=1.5, arc=1.2, spline=2.6)
+
+
+def outline_distance(A, B, closed=True, chunk=128):
+    """Maximum distance from points in A to segments of B."""
+    A = np.asarray(A, float)
+    B = np.asarray(B, float)
+
+    if len(A) == 0 or len(B) < 2:
+        return float("inf")
+
+    if closed:
+        X = B
+        D = np.roll(B, -1, axis=0) - B
+    else:
+        X = B[:-1]
+        D = np.diff(B, axis=0)
+
+    length2 = np.maximum((D * D).sum(axis=1), 1e-24)
+    worst = 0.0
+
+    for i in range(0, len(A), chunk):
+        W = A[i:i + chunk, None, :] - X[None, :, :]
+
+        t = np.clip(
+            (W * D[None]).sum(axis=2) / length2[None],
+            0.0,
+            1.0,
+        )
+
+        delta = W - t[:, :, None] * D[None]
+
+        d2 = (delta * delta).sum(axis=2).min(axis=1)
+
+        if len(d2):
+            worst = max(worst, float(np.sqrt(d2.max())))
+
+    return worst
+
+
+def faithful_both(loop, P, tol):
+    """Check the original facets and the actual fitted curve."""
+    P = np.asarray(P, float)
+    Q = loop.polygon(0.035)
+
+    if len(P) < 3 or len(Q) < 3:
+        return False
+
+    a = area2(P)
+    b = area2(Q)
+
+    if a * b <= 0:
+        return False
+
+    if abs(a - b) > max(0.02, 0.025 * abs(a)):
+        return False
+
+    err = max(0.025, min(0.055, 5.0 * tol))
+
+    if outline_distance(P, Q) > err:
+        return False
+
+    # Original circular facets may be chords of a true curve.
+    # Allow modest chord error in the reverse comparison.
+    return outline_distance(Q, P) <= max(0.045, 1.5 * err)
+
+
+def endpoint_arc(P, err):
+    """Fit one circle through both endpoints of a smooth open run."""
+    from scipy.optimize import least_squares
+
+    P = np.asarray(P, float)
+
+    if len(P) < 4:
+        return None
+
+    a, b = P[0], P[-1]
+    chord = b - a
+    length = np.linalg.norm(chord)
+
+    if length < 1e-8:
+        return None
+
+    midpoint = (a + b) / 2
+    normal = rot(chord / length)
+
+    X = P - midpoint
+    half = length / 2
+
+    # Algebraic estimate for the signed centre displacement.
+    y = X @ normal
+    rhs = (X * X).sum(axis=1) - half * half
+    denom = 2.0 * float(y @ y)
+
+    if denom < 1e-16:
+        return None
+
+    initial = float(y @ rhs) / denom
+
+    def residual(h):
+        centre = midpoint + h[0] * normal
+        radius = np.hypot(half, h[0])
+
+        return np.linalg.norm(P - centre, axis=1) - radius
+
+    result = least_squares(
+        residual,
+        np.array([initial]),
+        loss="soft_l1",
+        f_scale=max(err * 0.5, 1e-5),
+        max_nfev=20,
+    )
+
+    h = float(result.x[0])
+    centre = midpoint + h * normal
+    radius = float(np.hypot(half, h))
+
+    if radius > 40.0 * max(np.ptp(P, axis=0).max(), 1e-9):
+        return None
+
+    if np.max(np.abs(residual([h]))) > err:
+        return None
+
+    V = P - centre
+    angles = np.unwrap(np.arctan2(V[:, 1], V[:, 0]))
+    turns = np.diff(angles)
+    sweep = angles[-1] - angles[0]
+
+    if not 0.08 < abs(sweep) < 2 * np.pi - 1e-4:
+        return None
+
+    sign = 1.0 if sweep > 0 else -1.0
+
+    if (sign * turns < -0.01).any():
+        return None
+
+    # A long intentional flat with endpoints on a circle must
+    # not disappear into the circle.
+    lengths = np.linalg.norm(np.diff(P, axis=0), axis=1)
+    median = max(float(np.median(lengths)), 1e-9)
+
+    mids = (P[1:] + P[:-1]) / 2
+    deviation = np.abs(
+        np.linalg.norm(mids - centre, axis=1) - radius
+    )
+
+    if np.any(
+        (lengths > 2.5 * median)
+        & (deviation > max(0.025, 2 * err))
+    ):
+        return None
+
+    return dict(
+        t="arc",
+        a=a.copy(),
+        b=b.copy(),
+        c=centre,
+        r=radius,
+        ccw=bool(sweep > 0),
+    )
+
+
+def tangent_corner(P, before, after, err):
+    """Fit a circular corner tangent to two observed support lines."""
+    from scipy.optimize import least_squares
+
+    P = np.asarray(P, float)
+    before = np.asarray(before, float)
+    after = np.asarray(after, float)
+
+    if len(P) < 4:
+        return None
+
+    A = before[-1]
+    B = after[0]
+
+    u = before[-1] - before[0]
+    v = after[-1] - after[0]
+
+    lu = np.linalg.norm(u)
+    lv = np.linalg.norm(v)
+
+    if min(lu, lv) < 1e-8:
+        return None
+
+    u /= lu
+    v /= lv
+
+    cross = u[0] * v[1] - u[1] * v[0]
+
+    if abs(cross) < 1e-4:
+        return None
+
+    n1 = rot(u)
+    n2 = rot(v)
+
+    M = np.array([n1, n2])
+    side = 1.0 if cross > 0 else -1.0
+
+    def geometry(r):
+        c = np.linalg.solve(
+            M,
+            np.array([
+                n1 @ A + side * r,
+                n2 @ B + side * r,
+            ]),
+        )
+
+        a = c - side * r * n1
+        b = c - side * r * n2
+
+        return c, a, b
+
+    def residual(x):
+        r = float(x[0])
+        c, a, b = geometry(r)
+
+        radial = np.linalg.norm(P - c, axis=1) - r
+
+        return np.r_[
+            radial,
+            0.5 * (a - P[0]),
+            0.5 * (b - P[-1]),
+        ]
+
+    initial = endpoint_arc(P, max(0.03, 3 * err))
+
+    if initial is None:
+        return None
+
+    upper = max(lu, lv, np.ptp(P, axis=0).max()) * 20
+
+    fit = least_squares(
+        residual,
+        [min(initial["r"], 0.99 * upper)],
+        bounds=(1e-5, upper),
+        loss="soft_l1",
+        f_scale=max(err, 1e-5),
+        max_nfev=24,
+    )
+
+    r = float(fit.x[0])
+    c, a, b = geometry(r)
+
+    if np.max(np.abs(residual([r]))) > 2 * err:
+        return None
+
+    if np.linalg.norm(a - P[0]) > 3 * err:
+        return None
+
+    if np.linalg.norm(b - P[-1]) > 3 * err:
+        return None
+
+    if (a - before[0]) @ u <= 0:
+        return None
+
+    if (after[-1] - b) @ v <= 0:
+        return None
+
+    return dict(
+        t="arc",
+        a=a,
+        b=b,
+        c=c,
+        r=r,
+        ccw=bool(side > 0),
+    )
+
+
+def smooth_run(P, err):
+    """One straight line, one arc, or one controlled spline."""
+    P = np.asarray(P, float)
+
+    if len(P) < 2:
+        return []
+
+    if len(P) == 2:
+        return [
+            dict(t="line", a=P[0].copy(), b=P[-1].copy())
+        ]
+
+    if outline_distance(P, P[[0, -1]], closed=False) <= err:
+        return [
+            dict(t="line", a=P[0].copy(), b=P[-1].copy())
+        ]
+
+    arc = endpoint_arc(P, err)
+
+    if arc is not None:
+        return [arc]
+
+    if len(P) < 5:
+        return [
+            dict(t="line", a=a.copy(), b=b.copy())
+            for a, b in zip(P[:-1], P[1:])
+        ]
+
+    try:
+        fits = thin(P, max(err, 0.008), closed=False)
+        actual = spline_curve(fits, 16, closed=False)
+    except (
+        ValueError,
+        RuntimeError,
+        FloatingPointError,
+        np.linalg.LinAlgError,
+    ):
+        return []
+
+    if len(fits) > min(32, max(8, len(P) // 2)):
+        return []
+
+    if outline_distance(P, actual, closed=False) > 1.5 * err:
+        return []
+
+    if outline_distance(actual, P, closed=False) > max(0.04, 2 * err):
+        return []
+
+    return [
+        dict(
+            t="spline",
+            pts=np.asarray(fits, float),
+            closed=False,
+        )
+    ]
+
+
+def designer_outline(P, tol):
+    """Fit maximal smooth runs without replacing corners by fillets."""
+    P = np.asarray(P, float)
+
+    if len(P) < 3:
+        return None
+
+    keep = np.linalg.norm(
+        P - np.roll(P, 1, axis=0),
+        axis=1,
+    ) > 1e-7
+
+    P = P[keep]
+
+    if len(P) < 3:
+        return None
+
+    err = max(0.008, min(0.025, 4 * tol))
+
+    if len(P) >= 8:
+        oval = fit_ellipse(P, max(err, 0.012))
+
+        if oval:
+            q = Loop([oval], P)
+
+            if faithful_both(q, P, tol):
+                return q
+
+    D = np.roll(P, -1, axis=0) - P
+    lengths = np.linalg.norm(D, axis=1)
+
+    if np.min(lengths) < 1e-10:
+        return None
+
+    U = D / lengths[:, None]
+    previous = np.roll(U, 1, axis=0)
+
+    turn = np.abs(
+        np.arctan2(
+            previous[:, 0] * U[:, 1] - previous[:, 1] * U[:, 0],
+            (previous * U).sum(axis=1),
+        )
+    )
+
+    nearby = np.median(
+        np.stack(
+            [
+                np.roll(turn, k)
+                for k in (-2, -1, 1, 2)
+            ]
+        ),
+        axis=0,
+    )
+
+    sharp = (
+        (turn > 0.65)
+        | ((turn > 0.15) & (turn > 3.5 * nearby + 0.025))
+    )
+
+    cuts = set(np.flatnonzero(sharp).tolist())
+
+    # Keep separate long support lines, including tangent flats.
+    for i, length in enumerate(lengths):
+        j = (i + 1) % len(P)
+
+        neighbours = [
+            lengths[(i - 1) % len(P)],
+            lengths[j],
+        ]
+
+        if (
+            length > 3.0 * max(min(neighbours), 1e-9)
+            and length > max(0.08, 0.025 * lengths.sum())
+        ):
+            cuts.update((i, j))
+
+    if not cuts:
+        Q = np.vstack([P, P[:1]])
+
+        try:
+            fits = thin(Q, err, closed=True)
+        except (ValueError, RuntimeError, np.linalg.LinAlgError):
+            return None
+
+        if len(fits) > 48:
+            return None
+
+        q = Loop(
+            [
+                dict(
+                    t="spline",
+                    pts=fits,
+                    closed=True,
+                )
+            ],
+            P,
+        )
+
+        return q if faithful_both(q, P, tol) else None
+
+    ids = sorted(cuts)
+    runs = []
+
+    for i, start in enumerate(ids):
+        finish = ids[(i + 1) % len(ids)]
+        count = (finish - start) % len(P)
+
+        if count == 0:
+            count = len(P)
+
+        indices = (start + np.arange(count + 1)) % len(P)
+        runs.append(P[indices])
+
+    pieces = []
+
+    for run in runs:
+        entities = smooth_run(run, err)
+
+        if not entities:
+            return None
+
+        pieces.append(entities)
+
+    # Replace suitable fitted arcs by exactly tangent arcs.
+    if len(pieces) >= 3:
+        for i, entities in enumerate(pieces):
+            if len(entities) != 1 or entities[0]["t"] != "arc":
+                continue
+
+            left = pieces[i - 1]
+            right = pieces[(i + 1) % len(pieces)]
+
+            if (
+                len(left) != 1
+                or len(right) != 1
+                or left[0]["t"] != "line"
+                or right[0]["t"] != "line"
+            ):
+                continue
+
+            arc = tangent_corner(
+                runs[i],
+                runs[i - 1],
+                runs[(i + 1) % len(runs)],
+                err,
+            )
+
+            if arc is None:
+                continue
+
+            left[0]["b"] = arc["a"]
+            right[0]["a"] = arc["b"]
+            pieces[i] = [arc]
+
+    E = [e for group in pieces for e in group]
+
+    if len(E) < 2:
+        return None
+
+    q = Loop(E, P)
+
+    if faithful_both(q, P, tol):
+        return q
+
+    return None
+
+
+def _fit_circle_geom(Q):
+    """Algebraic Kasa circle fit refined by median radius."""
+    if len(Q) < 3:
+        return None
+    O = Q.mean(0)
+    X = Q - O
+    A = np.c_[2.0 * X, np.ones(len(Q))]
+    b = (X * X).sum(1)
+    sol, _, rank, _ = np.linalg.lstsq(A, b, rcond=None)
+    if rank < 3:
+        return None
+    c = O + sol[:2]
+    rad = np.hypot(*(Q - c).T)
+    r = float(np.median(rad))
+    if not np.isfinite(r) or r < 1e-4 or r > 1e5:
+        return None
+    err = float(np.max(np.abs(rad - r)))
+    return c, r, err
+
+
+def _arc_from_chain(Q, err):
+    """Fit a single circular arc to polyline Q within geometric tolerance err."""
+    fit = _fit_circle_geom(Q)
+    if fit is None:
+        return None
+    c, r, max_err = fit
+    if max_err > err:
+        return None
+    d = Q - c
+    th = np.unwrap(np.arctan2(d[:, 1], d[:, 0]))
+    step = np.diff(th)
+    sweep = float(th[-1] - th[0])
+    if abs(sweep) < 0.08 or abs(sweep) > 2 * np.pi - 1e-3:
+        return None
+    # Monotonic angular progression
+    if sweep > 0 and np.min(step) < -0.05:
+        return None
+    if sweep < 0 and np.max(step) > 0.05:
+        return None
+    # Project endpoints onto fitted circle so arcs stay watertight
+    a = c + r * (Q[0] - c) / max(float(np.hypot(*(Q[0] - c))), 1e-12)
+    b = c + r * (Q[-1] - c) / max(float(np.hypot(*(Q[-1] - c))), 1e-12)
+    if np.hypot(*(a - Q[0])) > err or np.hypot(*(b - Q[-1])) > err:
+        return None
+    return dict(t="arc", a=Q[0].copy(), b=Q[-1].copy(), c=c.copy(), r=r, ccw=bool(sweep > 0))
+
+
+def _fit_smooth_spline(Q, err, closed=False):
+    """Fit a single smooth cubic spline to Q with the fewest fit points meeting err."""
+    Q = np.asarray(Q, float)
+    n = len(Q)
+    if n < 4:
+        return None
+    s = np.r_[0.0, np.cumsum(np.hypot(*np.diff(Q, axis=0).T))]
+    if s[-1] < 1e-6:
+        return None
+    for k in (5, 7, 9, 13, 17, 25):
+        if k >= n:
+            ctrl = Q.copy()
+        else:
+            targets = np.linspace(0.0, s[-1], k)
+            idx = np.unique(np.r_[0, np.searchsorted(s, targets[1:-1]), n - 1])
+            ctrl = Q[idx]
+        curve = spline_curve(ctrl, 8, closed)
+        # Measure max point-to-polyline distance from Q to curve
+        A = curve[:-1]
+        B = np.diff(curve, axis=0)
+        BB = np.maximum((B * B).sum(1), 1e-30)
+        worst = 0.0
+        for p in Q:
+            t = np.clip(((p - A) * B).sum(1) / BB, 0.0, 1.0)
+            d = float(np.sqrt(((A + t[:, None] * B - p) ** 2).sum(1).min()))
+            if d > worst:
+                worst = d
+        if worst <= err:
+            ent = dict(t="spline", a=ctrl[0].copy(), b=ctrl[-1].copy(), pts=ctrl.copy())
+            if closed:
+                ent["closed"] = True
+            return ent
+        if k >= n:
+            break
+    return dict(t="spline", a=Q[0].copy(), b=Q[-1].copy(), pts=Q.copy(), closed=closed)
+
+
+def _sharp_corners(P, closed=True):
+    """Return indices of genuine sharp corners (excluding smooth faceted curve vertices)."""
+    n = len(P)
+    e = np.roll(P, -1, 0) - P if closed else np.diff(P, axis=0)
+    L = np.hypot(e[:, 0], e[:, 1])
+    ang = np.arctan2(e[:, 1], e[:, 0])
+    if closed:
+        turn = (ang - np.roll(ang, 1) + np.pi) % (2 * np.pi) - np.pi
+        abs_t = np.abs(turn)
+        med = float(np.median(abs_t))
+        # Sharp corner: large turn (> 22 deg) OR sudden jump relative to local smooth curvature
+        local = np.minimum(np.roll(abs_t, 1), np.roll(abs_t, -1))
+        sharp = (abs_t > 0.38) | ((abs_t > 0.14) & (abs_t > 3.5 * np.maximum(local, med) + 0.05))
+        # Also mark transitions between long straight lines and curves
+        long_edge = L > max(3.0 * float(np.median(L)), 0.5)
+        sharp |= (long_edge != np.roll(long_edge, 1)) & (abs_t > 0.06)
+        return np.nonzero(sharp)[0].tolist()
+    turn = (ang[1:] - ang[:-1] + np.pi) % (2 * np.pi) - np.pi
+    abs_t = np.abs(turn)
+    med = float(np.median(abs_t)) if len(abs_t) else 0.0
+    sharp = (abs_t > 0.38) | ((abs_t > 0.14) & (abs_t > 3.5 * med + 0.05))
+    return [0] + (np.nonzero(sharp)[0] + 1).tolist() + [n - 1]
+
+
+def fewest_open(P, tol, closed=False):
+    """Fit clean lines, single arcs, or single smooth splines between sharp corners."""
+    P = np.asarray(P, float)
+    if closed and len(P) > 1 and np.hypot(*(P[0] - P[-1])) < 1e-7:
+        P = P[:-1]
+    err = max(float(tol), 0.015)
+
+    # Full closed smooth curve check (single circle or single closed spline)
+    if closed and len(P) >= 8:
+        corners = _sharp_corners(P, closed=True)
+        if not corners:
+            fit = _fit_circle_geom(P)
+            if fit is not None and fit[2] <= err:
+                c, r, _ = fit
+                return [dict(t="circle", c=c.copy(), r=r, ccw=bool(area2(P) > 0))]
+            sp = _fit_smooth_spline(np.vstack([P, P[:1]]), err, closed=True)
+            if sp is not None:
+                return [sp]
+        # Rotate P so it starts at a genuine sharp corner (never splits a smooth arc)
+        P = np.roll(P, -corners[0], axis=0)
+        cuts = [0] + [(k - corners[0]) % len(P) for k in corners[1:]] + [len(P)]
+        P = np.vstack([P, P[:1]])
+    else:
+        cuts = _sharp_corners(P, closed=False)
+
+    ents = []
+    for i0, i1 in zip(cuts, cuts[1:]):
+        Q = P[i0:i1 + 1]
+        if len(Q) < 2:
+            continue
+        # 1. Single straight line
+        d = Q[-1] - Q[0]
+        L = float(np.hypot(*d))
+        if L < 1e-7:
+            continue
+        if len(Q) == 2:
+            ents.append(dict(t="line", a=Q[0].copy(), b=Q[-1].copy()))
+            continue
+        perp = np.abs((Q - Q[0]) @ np.array([-d[1], d[0]])) / L
+        if float(perp.max()) <= err:
+            ents.append(dict(t="line", a=Q[0].copy(), b=Q[-1].copy()))
+            continue
+        # 2. Single circular arc
+        arc = _arc_from_chain(Q, err)
+        if arc is not None:
+            ents.append(arc)
+            continue
+        # 3. Single smooth cubic spline (preferred over multi-arc chains of varying radii)
+        sp = _fit_smooth_spline(Q, err, closed=False)
+        if sp is not None:
+            ents.append(sp)
+            continue
+        ents.extend(dict(t="line", a=a.copy(), b=b.copy()) for a, b in zip(Q, Q[1:]))
+    return ents
+
+
+def fewest(P, err):
+    """Minimum-entity DP over a closed polygon, preferring one smooth arc or spline over arc chains."""
+    P = np.asarray(P, float)
+    err = max(float(err), 0.012)
+    corners = _sharp_corners(P, closed=True)
+    if not corners:
+        return fewest_open(P, err, closed=True)
+    if len(P) > 220:
+        return fewest_open(P, err, closed=True)
+
+    # Rotate so vertex 0 is a true sharp corner
+    P = np.roll(P, -corners[0], axis=0)
+    Q = np.vstack([P, P[:1]])
+    n = len(P)
+
+    LINE_COST, ARC_COST, SPLINE_COST = 1.0, 1.25, 2.05
+    dp = [1e18] * (n + 1)
+    prev = [None] * (n + 1)
+    dp[0] = 0.0
+
+    for i in range(n):
+        if dp[i] >= 1e17:
+            continue
+        for j in range(i + 1, n + 1):
+            seg = Q[i:j + 1]
+            # Line test
+            d = seg[-1] - seg[0]
+            L = float(np.hypot(*d))
+            if L > 1e-7:
+                perp = np.abs((seg - seg[0]) @ np.array([-d[1], d[0]])) / L
+                if float(perp.max()) <= err:
+                    c = dp[i] + LINE_COST
+                    if c < dp[j]:
+                        dp[j] = c
+                        prev[j] = (i, dict(t="line", a=seg[0].copy(), b=seg[-1].copy()))
+                    continue
+            # Single arc test
+            if j - i >= 3:
+                arc = _arc_from_chain(seg, err)
+                if arc is not None:
+                    c = dp[i] + ARC_COST
+                    if c < dp[j]:
+                        dp[j] = c
+                        prev[j] = (i, arc)
+                    continue
+            # Single smooth spline test (for runs >= 5 vertices with no internal sharp corner)
+            if j - i >= 5:
+                inner_corners = _sharp_corners(seg, closed=False)
+                if len(inner_corners) == 2:  # only endpoints
+                    sp = _fit_smooth_spline(seg, err, closed=False)
+                    if sp is not None:
+                        c = dp[i] + SPLINE_COST
+                        if c < dp[j]:
+                            dp[j] = c
+                            prev[j] = (i, sp)
+
+    if prev[n] is None:
+        return fewest_open(P, err, closed=True)
+    ents, k = [], n
+    while k > 0:
+        i, e = prev[k]
+        ents.append(e)
+        k = i
+    ents.reverse()
+    return ents
+
+
+def _sample_ent(e, step=0.15):
+    """Dense polyline points along one entity (excluding the closing point)."""
+    if e["t"] == "line":
+        return np.array([e["a"], e["b"]], float)
+    lp = Loop([e], None)
+    P = lp.polygon(step)
+    end = e.get("b", np.asarray(e["pts"])[-1] if "pts" in e else P[0])
+    return np.vstack([P, end])
+
+
+def _merge_curved_runs(ents, err):
+    """Merge consecutive tangent arcs/splines of the same turning sense into one arc or spline."""
+    if len(ents) < 2:
+        return ents
+
+    def is_curved(e):
+        return e["t"] in ("arc", "spline")
+
+    def tangent_end(e, at_end):
+        P = _sample_ent(e, 0.1)
+        d = P[-1] - P[-2] if at_end else P[1] - P[0]
+        return d / max(float(np.hypot(*d)), 1e-12)
+
+    out, i = [], 0
+    n = len(ents)
+    while i < n:
+        if not is_curved(ents[i]):
+            out.append(ents[i])
+            i += 1
+            continue
+        run = [ents[i]]
+        j = i + 1
+        while j < n:
+            cur = ents[j]
+            if is_curved(cur):
+                t0 = tangent_end(run[-1], True)
+                t1 = tangent_end(cur, False)
+                if float(t0 @ t1) > 0.94:  # tangent within ~20 deg
+                    run.append(cur)
+                    j += 1
+                    continue
+            elif cur["t"] == "line" and np.hypot(*(cur["b"] - cur["a"])) < max(0.35, 8 * err):
+                if j + 1 < n and is_curved(ents[j + 1]):
+                    t0 = tangent_end(run[-1], True)
+                    t1 = tangent_end(ents[j + 1], False)
+                    if float(t0 @ t1) > 0.94:
+                        run.append(cur)
+                        run.append(ents[j + 1])
+                        j += 2
+                        continue
+            break
+        if len(run) == 1:
+            out.append(run[0])
+        else:
+            pts = np.vstack([_sample_ent(e, 0.1)[:-1] for e in run] + [_sample_ent(run[-1], 0.1)[-1:]])
+            merged = _arc_from_chain(pts, err * 1.35) or _fit_smooth_spline(pts, err * 1.25, closed=False)
+            out.append(merged if merged is not None else run[0])
+            if merged is None:
+                out.extend(run[1:])
+        i = j
+    return out
+
+
+def fewest_tidy(ents, tol=1e-3):
+    """Collapse micro-lines, merge collinear lines, and merge multi-radius arc chains."""
+    if not ents:
+        return ents
+    err = max(12.0 * tol, 0.025)
+    # 1. Merge collinear consecutive lines
+    out = []
+    for e in ents:
+        if out and out[-1]["t"] == "line" and e["t"] == "line":
+            a, b, c = out[-1]["a"], out[-1]["b"], e["b"]
+            d = c - a
+            L = float(np.hypot(*d))
+            if L > 1e-7 and abs((b[0] - a[0]) * d[1] - (b[1] - a[1]) * d[0]) / L < err:
+                out[-1] = dict(t="line", a=a.copy(), b=c.copy())
+                continue
+        out.append(e)
+    # 2. Merge consecutive tangent arcs/splines into one single arc or spline
+    out = _merge_curved_runs(out, err)
+    # 3. Check wrap-around merge on closed loop
+    if len(out) >= 2 and out[0]["t"] in ("arc", "spline") and out[-1]["t"] in ("arc", "spline"):
+        wrapped = _merge_curved_runs([out[-1], out[0]], err)
+        if len(wrapped) == 1:
+            out = wrapped + out[1:-1]
+    return out
+
+
+def sure(P, err, until):
+    """The cheapest way round the outline in runs that were each looked at: straight, an arc through both ends, or a spline
+    from corner to corner. There is always one: from point to point."""
+    d = np.roll(P, -1, 0) - P
+    w = np.arctan2(d[:, 1], d[:, 0])
+    turn = np.abs((w - np.roll(w, 1) + np.pi) % (2 * np.pi) - np.pi)
+    k = int(np.argmax(turn))
+    Q, turn = np.vstack([np.roll(P, -k, 0), P[k:k + 1]]), np.roll(turn, -k)
+    n = len(P)
+    best, back = np.full(n + 1, 1e9), [None] * (n + 1)
+    best[0] = 0.0
+
+    def offer(i, j, c, e):
+        if best[i] + c < best[j] - 1e-9:
+            best[j], back[j] = best[i] + c, (i, e)
+    sharp = [0] + [i for i in range(1, n) if turn[i] > 0.45] + [n]
+    bends = {a: b for a, b in zip(sharp, sharp[1:])}
+    for i in range(n):
+        offer(i, i + 1, 1.0, ("line", None))
+        for j in range(i + 2, n + 1):             # as far as it stays straight
+            u = Q[j] - Q[i]
+            L = np.hypot(*u)
+            if L < 1e-9 or np.abs((Q[i + 1:j] - Q[i]) @ np.array([-u[1], u[0]])).max() / L > err:
+                break
+            offer(i, j, 1.0, ("line", None))
+        missed = 0
+        for j in range(i + 3, min(n, i + 90) + 1):                  # as far as one arc goes
+            if missed > 2 or time.time() > until or turn[i + 1:j].max() > 0.7:
+                break
+            e = endpoint_arc(Q[i:j + 1], err)
+            if e is None:
+                missed += 1
+                continue
+            missed = 0
+            offer(i, j, 1.2, ("arc", e))
+        j = bends.get(i)
+        if j and j - i > 4 and time.time() < until:
+            got = smooth_run(Q[i:j + 1], err)
+            if len(got) == 1 and got[0]["t"] == "spline":
+                offer(i, j, 2.6, ("spline", got[0]))
+    E, j = [], n
+    while j:
+        i, (t, e) = back[j]
+        E.append(e if e is not None else dict(t="line", a=Q[i].copy(), b=Q[j].copy()))
+        j = i
+    return E[::-1]
+
+
+def two_way(q, P):
+    """How far the outline and its drawing are apart, whichever way one looks"""
+    C = q.polygon(0.05)
+    k = np.maximum(1, np.ceil(np.hypot(*(np.roll(P, -1, 0) - P).T) / 0.4).astype(int))
+    D = np.vstack([a + (b - a) * np.arange(n)[:, None] / n for a, b, n in zip(P, np.roll(P, -1, 0), k)])
+    return max(outline_distance(D, C), outline_distance(C, P))
+
+
+def price(q):
+    return sum(PRICE.get(e["t"], 2.6) for e in q.ents)
+
+
+def drawn(P, tol, near=0.045):
+    """The plainest drawing of the closed outline P: a Loop, or None. near: mm it may be off"""
+    P = np.asarray(P, float)
+    P = P[np.hypot(*(P - np.roll(P, 1, 0)).T) > 1e-7]
+    if len(P) < 3:
+        return None
+    way = area2(P) > 0
+    A = P if way else P[::-1]                     # they are used to outlines that run counter-clockwise
+    d = np.roll(A, -1, 0) - A
+    chord = float(np.hypot(*d.T).max())
+    begun, best = time.time(), None
+
+    def plain():
+        w = np.arctan2(d[:, 1], d[:, 0])
+        k = int(np.argmax(np.abs((w - np.roll(w, 1) + np.pi) % (2 * np.pi) - np.pi)))
+        Q = np.roll(A, -k, 0)
+        E = L2.plainest(A, max(4 * tol, 0.006)) if len(A) <= 150 else L2.free_ents(np.vstack([Q, Q[:1]]), tol, True)
+        if len(E) > 1:
+            E = L2.tidy_ents(E, tol)
+            L2.trim_corners(E)
+        return E
+
+    def oval():
+        f = fit_ellipse(A, max(6 * tol, 0.012)) if len(A) >= 10 else None
+        return [f] if f else None
+
+    def codex():
+        q = designer_outline(A, tol)
+        return q.ents if q else None
+
+    def few():
+        E = fewest(A, max(4 * tol, 0.012)) if len(A) <= 45 else fewest_open(A, tol, True)
+        return fewest_tidy(E, tol) if len(E) > 1 else E
+
+    def certain():
+        return sure(A, 0.02, begun + 2.5) if len(A) <= 600 else None
+
+    for way_of in (oval, codex, plain, few, certain):
+        if best and (best[0] < 5 or way_of is few and time.time() - begun > 0.5 or way_of is certain and best[0] < 9):
+            break
+        try:
+            E = way_of()
+            if not E or len(E) == 1 and E[0]["t"] == "line":
+                continue
+            E = [{k: v for k, v in e.items() if not (e["t"] == "spline" and k in ("a", "b"))} for e in E]
+            q = Loop(E, A).tidy()
+            off = two_way(q, A)
+        except (ValueError, RuntimeError, IndexError, KeyError, TypeError, ZeroDivisionError, FloatingPointError, np.linalg.LinAlgError):
+            continue
+        if off < near and abs(q.area - area2(A)) < 0.02 * abs(area2(A)) + 0.02 * chord:
+            v = price(q) + 15 * off
+            if best is None or v < best[0]:
+                best = v, q
+    if best is None:
+        return None
+    q = best[1]
+    if not way:                                   # the way it was
+        q = Loop([turned(e) for e in q.ents[::-1]], P)
+    return Loop(q.ents, P)
+
+
+def turned(e):
+    """A curve run through from its other end"""
+    e = dict(e)
+    if e["t"] == "spline":
+        e["pts"] = np.asarray(e["pts"])[::-1].copy()
+        e.pop("_line", None)
+    if "a" in e:
+        e["a"], e["b"] = e["b"], e["a"]
+    if e["t"] in ("arc", "circle", "ellipse"):
+        e["ccw"] = not e.get("ccw", True)
+    return e
