@@ -516,6 +516,8 @@ def add(feats, m, N, tol, surfs=(), upto=None, share=0.0):
     found = [q for q in found if np.min(q[1]) < 1.2 * wall or span(q) < 3 * wall]
     if upto:
         found, wrong = [q for q in found if q[0] == "fillet" and np.max(q[1]) < 1.05 * upto], []
+    if not share and not upto and len(found) > 24 and len({round(float(np.max(q[1])), 1) for q in found}) > 3:
+        share = 0.3                               # many, and of many sizes: that is a curved shape and no job for fillets
     if share:                                     # equal ones make one feature and are weighed together
         sizes = {}
         for q in found:

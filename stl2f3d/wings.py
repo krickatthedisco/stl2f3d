@@ -3189,7 +3189,7 @@ def _run(rec, m, tol, pick, axes, end, publish):
     )
 
     h.solid = True
-    h.teller.rounds = True
+    h.teller.rounds = False                       # the corners of an outline stay in its sketch
     h.teller.rough = 0.02
 
     h.ds = [a, u, v] + [

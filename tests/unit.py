@@ -479,6 +479,69 @@ def test_puzzle_uses_what_others_found():
     assert right > 0.985 and any(f["type"] == "sweep" for f in feats), (right, [f["type"] for f in feats])
 
 
+def poly(P):
+    from stl2f3d.loops import Loop
+    P = np.array(P, float)
+    return Loop([dict(t="line", a=P[i], b=P[(i + 1) % len(P)]) for i in range(len(P))], P)
+
+
+def step(op, q, z, d, name="x", **more):
+    return dict(type="extrude", op=op, body=0, plane=dict(FLOOR, o=[0, 0, z], offset=float(z)), dir=1, distance=float(d), loops=[q if hasattr(q, "ents") else poly(q)], name=name, **more)
+
+
+def box(x0, y0, x1, y1):
+    return [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+
+
+def test_openings_are_free_and_trimming_is_not():
+    from stl2f3d import manner
+    plate = step("new", box(0, 0, 60, 40), 0, 10)
+    points = lambda *cuts: manner.fine(*manner.chopped([plate, *cuts], verify.simulate([plate, *cuts], 1)[0].volume()))
+    for cut in (step("cut", circle(5, 20, 20), 0, 10), step("cut", box(10, 10, 50, 30), 8, 2), step("cut", box(-1, 18, 30, 22), 0, 10), step("cut", box(20, -1, 30, 41), 7, 3),
+                step("cut", [[58, -1], [61, -1], [61, 2]], 0, 10)):
+        assert points(cut) < 0.2
+    for cut in (step("cut", [[40, -1], [61, -1], [61, 20]], 0, 10), step("cut", box(30, -1, 61, 41), 5, 5), step("cut", box(-1, 30, 61, 41), 5, 5.1)):
+        assert points(cut) > 2
+
+
+def test_corners_go_into_the_sketch():
+    """An L with six corners of three radii: drawn round, not rounded six times. Four equal ones may stay fillets"""
+    from stl2f3d import manner
+    P = [[0, 0], [60, 0], [60, 40], [30, 40], [30, 20], [0, 20]]
+    f = step("new", P, 0, 8)
+    blend = lambda r, *ks: dict(type="fillet", size=r, size2=r, vertical=True, body=0, name="F", edges=[dict(p=[*map(float, P[k]), 4.0], check=None) for k in ks])
+    got = manner.into_sketch([f, blend(3, 0, 1), blend(5, 2, 3), blend(2, 4, 5)])
+    assert [q["type"] for q in got] == ["extrude"] and sum(e["t"] == "arc" for e in got[0]["loops"][0].ents) == 6
+    want = 1800 - (4 - np.pi) / 4 * (9 * 2 + 25 * 2 + 4 - 4)          # the one that points inwards adds what the others take away
+    assert abs(got[0]["loops"][0].area - want) < 0.5
+    plate = step("new", box(0, 0, 60, 40), 0, 8)
+    four = dict(blend(3), edges=[dict(p=[float(x), float(y), 4.0], check=None) for x, y in box(0, 0, 60, 40)])
+    assert manner.into_sketch([plate, four]) is None
+
+
+def test_bosses_before_openings():
+    from stl2f3d import manner
+    a, b, c, d = step("new", box(0, 0, 80, 50), 0, 6, "plate"), step("cut", box(35, 5, 45, 15), 3, 3, "pocket"), step("join", circle(9, 20, 25), 6, 14, "boss"), step("cut", circle(4, 20, 25), 0, 20, "bore")
+    plug = step("join", circle(4, 20, 25), 0, 3, "plug")
+    assert [f["name"] for f in manner.in_order([a, b, c, d])] == ["plate", "boss", "pocket", "bore"]
+    assert [f["name"] for f in manner.in_order([a, c, d, plug, b])] == ["plate", "boss", "bore", "plug", "pocket"]
+
+
+def test_one_curve_for_many_facets():
+    """An egg, a rounded box and a circle, each as a mesh has them"""
+    from stl2f3d import curves
+    t = np.linspace(0, 2 * np.pi, 90, endpoint=False)
+    egg = np.c_[20 * np.cos(t), (12 + 3 * np.cos(t)) * np.sin(t)]
+    arc = lambda x, y, a: [[x + 4 * np.cos(w), y + 4 * np.sin(w)] for w in np.radians(np.linspace(a, a + 90, 10))]
+    rounded = np.array(arc(26, 16, 0) + arc(4, 16, 90) + arc(4, 4, 180) + arc(26, 4, 270))
+    ring = 7.5 * np.c_[np.cos(t), np.sin(t)]
+    for P, kinds in ((egg, {"spline": 1}), (rounded, {"line": 4, "arc": 4}), (ring, {"circle": 1})):
+        for Q in (P, P[::-1]):
+            q = curves.drawn(Q, 1e-3)
+            have = {k: sum(e["t"] == k for e in q.ents) for k in {e["t"] for e in q.ents}}
+            assert have == kinds and curves.two_way(q, Q) < 0.045 and q.area * mesh.area2(Q) > 0, (have, kinds)
+
+
 if __name__ == "__main__":
     bad = 0
     for n, f in list(globals().items()):

@@ -1029,14 +1029,15 @@ def straightened(path, unit_name, R):
     return Mesh((m.V - c) @ np.array(R).T + c, m.F)
 
 
-def loss(within, steps, right):
+def loss(within, steps, right, worst=9.0):
     """What is wrong with a history, in points: one for each percent of surface that is off, and a third of one for each
     step to read. A person would rather have ten plain steps that are nearly right than forty slices that are. One
     that is right everywhere may take more steps and still comes first: a missing groove or shoulder covers next to
-    nothing of the surface, but the part is useless without it."""
+    nothing of the surface, but the part is useless without it. Where nothing is further off than a third of a millimetre
+    (worst), nothing is missing either: then the way it is made counts for more."""
     if right:
         return min(17.9, 0.3 * min(steps, 55) + 0.02 * max(0, steps - 55))
-    return 100 * (1 - within) + 0.3 * steps + 18
+    return 100 * (1 - within) + 0.3 * steps + (4 if worst < 0.35 and within > 0.985 else 18)
 
 
 def rate(rec, limit):
@@ -1048,7 +1049,7 @@ def rate(rec, limit):
     steps = rec.get("cost", len(rec["features"])) + 3 * odd
     if not wrong:                                 # of two that are right, the one that says what its round openings are: Holes
         steps += min(6, 2 * sum(f["type"] == "extrude" and f.get("op") == "cut" and all(c["t"] == "circle" for c in f["sketch"]["curves"]) for f in rec["features"]))
-    return round(loss(dev["within"], steps, not wrong), 2), bool(wrong or odd or rec.get("slivers")), wrong, dev["max"]
+    return round(loss(dev["within"], steps, not wrong, dev["max"]), 2), bool(wrong or odd or rec.get("slivers")), wrong, dev["max"]
 
 
 BUDGET = int(os.environ.get("STL2F3D_THINK") or 400)          # seconds for one part, all attempts together
@@ -1405,7 +1406,7 @@ def attempt(m, path, unit_name, max_angle, limit, R, warnings, mode, pick, tell,
         feats = merged
     if not any(f.get("op") in ("new", "join") for f in feats):
         return None                               # nothing but cuts: no body to begin with
-    feats = from_a_body(feats)
+    feats = manner.in_order(from_a_body(feats), r.bodies)
     real_openings(feats, r.bodies)
     plain_feats, half = feats, semantics.mirrors(feats)
     if half and same_solid(feats, half, r.bodies):

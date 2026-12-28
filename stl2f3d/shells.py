@@ -829,8 +829,8 @@ def shell(rec, m, tol, pick=0, patience=200):
     if miss > 0.6 * m.volume:
         return None
     feats[0]["op"] = "new"
-    feats += details(teller, H - b, "cut", ds, until)
-    feats += details(teller, b - H, "join", ds, until + 30)
+    feats += details(teller, b - H, "join", ds, until)        # build first, then open
+    feats += details(teller, H - b, "cut", ds, until + 30)
     for q in feats:
         q["body"] = 0
     return feats

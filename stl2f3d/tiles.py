@@ -1117,52 +1117,49 @@ class Tiles:
         return made
 
     def enrich(self, seconds):
-        """Bounded generation of additional native tools."""
+        """Generate constructive features and real openings."""
         begun = time.time()
         end = min(self.until, begun + max(0.0, seconds))
 
         generators = [
-            ("trims", self.add_oblique_trims, 0.14),
-            ("webs", self.add_webs, 0.20),
-            ("drafts", self.add_drafts, 0.14),
-            ("revolves", self.add_local_revolves, 0.20),
-            ("lofts", self.add_section_lofts, 0.22),
-            ("bores", self.add_nozzle_bores, 0.10)
+            ("webs", self.add_webs, 0.32),
+            ("drafts", self.add_drafts, 0.15),
+            ("revolves", self.add_local_revolves, 0.19),
+            ("lofts", self.add_section_lofts, 0.23),
+            ("bores", self.add_nozzle_bores, 0.11),
         ]
 
         counts = {}
         allocation = 0.0
 
-        for name, generate, fraction in generators:
-            allocation += fraction
-            deadline = begun + allocation * (end - begun)
+        try:
+            for name, generate, fraction in generators:
+                allocation += fraction
+                deadline = begun + allocation * (end - begun)
 
-            if time.time() >= end:
-                break
+                if time.time() >= end:
+                    break
 
-            if time.time() >= deadline:
-                counts[name] = 0
-                continue
+                if time.time() >= deadline:
+                    counts[name] = 0
+                    continue
 
-            try:
-                counts[name] = generate(deadline)
+                try:
+                    counts[name] = generate(deadline)
+                except (
+                    ValueError,
+                    RuntimeError,
+                    IndexError,
+                    TypeError,
+                    KeyError,
+                    np.linalg.LinAlgError,
+                ) as exc:
+                    counts[name] = 0
+                    trace("tool generation failed", name, str(exc))
 
-            except (
-                ValueError, RuntimeError, IndexError,
-                TypeError, KeyError, np.linalg.LinAlgError
-            ) as e:
-                trace("  tool generation failed", name, str(e))
-                counts[name] = 0
-
-        # These cached transformed manifolds are no longer required.
-        self.__dict__.pop("_local_solids", None)
-        self.__dict__.pop("_native_index", None)
-        self.__dict__.pop("_native_count", None)
-
-        trace(
-            "  extra tools",
-            counts,
-            "%.2f s" % (time.time() - begun)
-        )
+        finally:
+            self.__dict__.pop("_local_solids", None)
+            self.__dict__.pop("_native_index", None)
+            self.__dict__.pop("_native_count", None)
 
         return counts

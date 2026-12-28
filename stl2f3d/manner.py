@@ -280,3 +280,66 @@ def still_there(feats, N):
         if "edges" not in g or g["edges"]:
             out.append(g)
     return out
+
+
+# ------------------------------------------------------------------ the order of the steps
+
+def in_order(feats, bodies=1):
+    """The same history the way one is told: the bodies first, then what is cut out of them, then holes. A boss may go ahead of
+    a cut if neither touches what the other does; anything else stays where it is. Roundings come after all of it anyway."""
+    import manifold3d as md
+    from .verify import simulate
+    blends = ("fillet", "chamfer", "thread")
+    if bodies != 1 or any(f["type"] in ("shell", "copy") for f in feats):
+        return feats
+    body, tail = [f for f in feats if f["type"] not in blends], [f for f in feats if f["type"] in blends]
+    if tail and any(a["type"] in blends and b["type"] not in blends for a, b in zip(feats, feats[1:])):
+        return feats
+    groups, own = [], {}                          # what repeats a step goes with it
+    for f in body:
+        of = {own[id(q)] for q in f.get("of") or () if id(q) in own}
+        if f.get("of"):
+            if len(of) != 1 or groups[next(iter(of))][-1].get("late"):
+                return feats
+            k = next(iter(of))
+            if k != len(groups) - 1:              # something was done in between
+                return feats
+            groups[k].append(f)
+        else:
+            k = len(groups)
+            groups.append([f])
+        own[id(f)] = k
+    is_cut = [g[0]["type"] == "hole" or g[0].get("op") == "cut" for g in groups]
+    if not groups or is_cut[0] or not any(a and not b for a, b in zip(is_cut, is_cut[1:])):
+        return feats
+    try:
+        whole = simulate(body, 1)[0]
+        lo, hi = np.array(whole.bounding_box()).reshape(2, 3) - [[50.0], [-50.0]]
+        block = md.Manifold.cube(tuple(hi - lo)).translate(tuple(lo))
+
+        def tool(g, cut):
+            if cut:
+                return block - simulate(g, 1, start=[block])[0]
+            new = {id(q): dict(q, op="new" if q is g[0] else q.get("op")) for q in g}
+            for q in new.values():
+                if q.get("of"):
+                    q["of"] = [new[id(x)] for x in q["of"]]
+            return simulate(list(new.values()), 1)[0]
+        tools, order, moved = [tool(g, c) for g, c in zip(groups, is_cut)], list(range(len(groups))), False
+        for k in range(1, len(order)):
+            i = k
+            while i > 1 and is_cut[order[i - 1]] and not is_cut[order[i]]:
+                a, b = tools[order[i - 1]], tools[order[i]]
+                if (a ^ b).volume() > 1e-4:
+                    break
+                order[i - 1], order[i] = order[i], order[i - 1]
+                i, moved = i - 1, True
+        if not moved:
+            return feats
+        out = [f for k in order for f in groups[k]]
+        now = simulate(out, 1)[0]
+        if (now - whole).volume() + (whole - now).volume() > 1e-5 * abs(whole.volume()) + 1e-3:
+            return feats
+    except (ValueError, RuntimeError, KeyError, IndexError, AttributeError, TypeError):
+        return feats
+    return out + tail

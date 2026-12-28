@@ -102,6 +102,7 @@ class Puzzle(Tiles):
             s = Side(d, levels, self.P)
             t = self.b.transform(np.c_[np.array([s.u, s.v, s.d]), np.zeros(3)].astype(float))
             seen, small, late, begun = {}, max(0.3, 2e-5 * m.area.sum()), [], time.time()
+            mid = []
 
             def keep(cs):
                 a = cs.area()
@@ -163,6 +164,8 @@ class Puzzle(Tiles):
                 late.append((lambda sec=sec, last=last: (pieces(outline - sec), pieces(sec - last) if last else None, pieces(last - sec) if last else None,
                                                          [apart(sec, r) for r in (1.0, 2.0, 4.0, 8.0)])))
                 last = sec
+                if nth < middles:
+                    mid.append(sec)
                 for c in sec.decompose():
                     rings = [np.asarray(p, float) for p in c.to_polygons()]
                     rings = [p for p in rings if abs(area2(p)) > small]
@@ -177,6 +180,13 @@ class Puzzle(Tiles):
                             keep(q)
                 if time.time() > self.until:
                     break
+            for a, c in enumerate(mid):           # what several of them have in common goes through all of them (Codex's idea)
+                for b in mid[a + 1:a + 7]:
+                    c = c ^ b
+                    if c.is_empty() or c.area() < small:
+                        break
+                    if c.area() < 0.98 * b.area():
+                        late.append(lambda c=c: pieces(c))
             for more in late:                     # what lies between two sections, notches, webs and what they join: if there is room
                 if time.time() < begun + 6 and len(s.cs) < most:
                     more()
@@ -650,7 +660,7 @@ def model(rec, m, tol, pick=0, patience=120, pool=()):
     t0 = time.time()
     end = t0 + patience
     h = Hand(rec, m, tol, end)
-    h.teller.rounds, h.teller.rough = True, 0.02
+    h.teller.rough = 0.02
     z = Puzzle(m, end, tol, pick)
     z.library()
     for feats in pool:

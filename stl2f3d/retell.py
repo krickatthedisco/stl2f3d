@@ -6,7 +6,7 @@ draws the outline from one side, cuts away whatever can be seen past from the ot
 shapes in an outline into one cut or boss plus a pattern, and leaves pockets for the end."""
 import time
 import numpy as np
-from . import air, semantics
+from . import air, curves, semantics
 from . import loops as L2
 from .loops import Loop
 from .mesh import Mesh, area2, frame
@@ -34,11 +34,12 @@ def sliver(f, volume):
 
 def cost(feats, volume):
     """What a history costs to read: its steps, its curves, and a fine for slivers."""
-    c = 0.0
+    c, blends = 0.0, 0
     for f in feats:
         k = f["type"]
         # roundings are part of the design: a part has as many as it needs, and they are easy to read
-        c += 0.3 if k in ("fillet", "chamfer") else 0.6 if k in ("mirror", "pattern_rect", "pattern_circ", "copy") else 1.0
+        blends += k in ("fillet", "chamfer")
+        c += 0.3 + 0.03 * max(0, len(f.get("edges", [])) - 8) + 0.5 * (blends > 6) if k in ("fillet", "chamfer") else 0.6 if k in ("mirror", "pattern_rect", "pattern_circ", "copy") else 1.0
         n = sum(CURVES.get(e["t"], 2) for q in loops_of(f) for e in q.ents)
         c += 0.06 * n + 0.1 * max(0, n - 12)      # a sketch with many curves is hard to work with
         c += 1.0 * len(f.get("mids", []))         # every section of a loft is a step of its own
@@ -117,6 +118,7 @@ def loops_all(fs):
 class Teller:
     def __init__(self, rec, N, tol):
         self.rec, self.N, self.tol, self.no = rec, N, tol, 1000
+        self.memo = {}                            # outlines that were drawn before
         self.rounds = False                       # may the base outline bring fillets of its own?
         self.rough = 0.0                          # mm; how freely an outline may be drawn, if that makes it plainer
         self.solid, self.volume = air.solid_of(N), N.volume
@@ -152,28 +154,13 @@ class Teller:
         out, tol = [], tol or self.tol
         for P in cs.to_polygons():
             P = np.asarray(P, float)
-            d = np.hypot(*(np.roll(P, -1, 0) - P).T)
-            # a flat on a round bar has its two ends on the circle as well, but it is longer than the other facets
-            f = L2.fit_ellipse(P, max(6 * tol, 0.012)) if len(P) >= 10 else None
-            if f and d.max() > 1.7 * np.median(d):              # unless its points are just spaced unevenly
-                long = d > 1.7 * np.median(d)
-                C = L2.Loop([f], None).polygon(0.02)
-                mid = ((P + np.roll(P, -1, 0)) / 2)[long]
-                f = f if np.min(np.hypot(*np.moveaxis(mid[:, None] - C[None], 2, 0)), axis=1).max() < 0.05 else None
-            if f:
-                ents = [f]
-            else:
-                d = np.roll(P, -1, 0) - P         # begin at the sharpest corner
-                w = np.arctan2(d[:, 1], d[:, 0])
-                k = int(np.argmax(np.abs((w - np.roll(w, 1) + np.pi) % (2 * np.pi) - np.pi)))
-                Q = np.roll(P, -k, 0)
-                ents = L2.plainest(P, max(4 * tol, 0.006)) if len(P) <= 150 else L2.free_ents(np.vstack([Q, Q[:1]]), tol, True)
-                if len(ents) > 1:
-                    ents = L2.tidy_ents(ents, tol)
-                    L2.trim_corners(ents)
-            q = L2.Loop(ents, P).tidy()
-            if len(ents) < 2 and ents[0]["t"] == "line" or not L2.faithful(q, P, tol):
+            key = P.round(6).tobytes(), round(tol, 5)
+            if key not in self.memo:
+                self.memo[key] = curves.drawn(P, tol, 0.045 + 2 * max(0.0, tol - self.tol))
+            q = self.memo[key]
+            if q is None:
                 return None
+            q = Loop([dict(e) for e in q.ents], P)
             out.append(q)
         if not out or not any(area2(q.raw) > 0 for q in out):
             return None
@@ -864,7 +851,6 @@ def outright(rec, m, tol, pick=0):
     """A history told straight from the mesh: its outline from one side, cut to its outlines from the others.
     For shapes that are the meeting of two or three outlines, and that no build direction explains by itself."""
     teller = Teller(rec, m, tol)
-    teller.rounds = True
     face = lambda d: m.area[np.abs(m.N @ d) > 1 - 1e-6].sum() / m.area.sum()
     ds = [d for d in ways(m, 12, 0.05) if np.abs(d).max() > 1 - 1e-9 or face(d) > 0.08]
 

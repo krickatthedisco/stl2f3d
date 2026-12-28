@@ -68,11 +68,126 @@ class Hand:
         return closest(X, self.nets[k][1], cap)[0]
 
     # ------------------------------------------------------------- the first body
+    def base_prisms(self, most=32):
+        """Actual sections extended only through intervals they occupy."""
+        from .puzzle import Puzzle             # by OpenAI's Codex
+
+        candidates = []
+        seen = set()
+
+        for d in self.ds[:7]:
+            if time.time() >= self.until:
+                break
+
+            d = np.asarray(d, float)
+            d /= np.linalg.norm(d)
+
+            u, v = frame(d)
+            T = self.b.transform(
+                np.c_[np.array([u, v, d]), np.zeros(3)]
+            )
+
+            z = self.m.V @ d
+            flat = np.abs(self.m.N @ d) > 1 - 1e-6
+            heights = z[self.m.F].mean(axis=1)
+
+            levels = Puzzle.heights(
+                heights[flat],
+                self.m.area[flat],
+                [float(z.min()), float(z.max())],
+                most=24,
+            )
+
+            sections = []
+
+            for lo, hi in zip(levels, levels[1:]):
+                if hi - lo < 0.02:
+                    sections.append(None)
+                    continue
+
+                cs = T.slice(float((lo + hi) / 2)).simplify(0.002)
+                sections.append(None if cs.is_empty() else cs)
+
+            for i, section in enumerate(sections):
+                if section is None or time.time() >= self.until:
+                    continue
+
+                common = section
+
+                for j in range(i, min(len(sections), i + 10)):
+                    if time.time() >= self.until:
+                        break
+
+                    if sections[j] is None:
+                        break
+
+                    if j > i:
+                        common = common ^ sections[j]
+
+                    if common.is_empty():
+                        break
+
+                    lo = float(levels[i])
+                    hi = float(levels[j + 1])
+
+                    for cs in common.decompose():
+                        if cs.area() < 0.3:
+                            continue
+
+                        key = (
+                            tuple(np.round(d, 5)),
+                            round(lo, 3),
+                            round(hi, 3),
+                            tuple(np.round(cs.bounds(), 3)),
+                            round(cs.area(), 3),
+                        )
+
+                        if key in seen:
+                            continue
+
+                        seen.add(key)
+
+                        # An intersection of sampled sections is only
+                        # a proposal. Check the complete solid as well.
+                        H = air.prism(cs, d, lo, hi)
+
+                        if H.is_empty():
+                            continue
+
+                        excess = (H - self.b).volume()
+
+                        if excess > max(
+                            1e-5 * self.volume,
+                            0.002 * H.volume(),
+                        ):
+                            continue
+
+                        footprint = cs.area()
+                        corners = sum(
+                            len(shells.straight(np.asarray(p, float), 0.06))
+                            for p in cs.to_polygons()
+                        )
+
+                        rank = (
+                            100 * H.volume() / self.volume
+                            + 12 * footprint
+                            / max(self.m.area.sum(), 1e-9)
+                            - 0.025 * corners
+                        )
+
+                        candidates.append((rank, cs, d, lo, hi, H))
+
+        candidates.sort(key=lambda x: -x[0])
+        return candidates[:most]
+
     def base(self, kind):
         """The best body of this kind to start from: (features, solid, points that are right) or None"""
         out = []
         if kind == "outline":                     # its outline from one side, pulled straight
-            out = [(self.without_lofts(s, d, l0, l1), d, l0, l1) for d in self.ds[:7] for s, l0, l1 in [shadow(self.b, d)]]
+            # what is really there between two heights, not the shadow of all of it: nothing of that has to be trimmed off again
+            out = [q[1:5] for q in self.base_prisms()[:10]]
+            out += [q for q in ((self.without_lofts(s, d, l0, l1), d, l0, l1) for d in self.ds[:7] for s, l0, l1 in [shadow(self.b, d)])
+                    if (air.prism(*q) - self.b).volume() < 0.15 * self.volume]
         elif kind == "stretch":                   # only the part of the length over which its section stays the same
             out = [q for q in map(self.stretch, self.ds[:7]) if q]
         drawn = {}
@@ -111,8 +226,6 @@ class Hand:
         if not rows:
             return None
         _, fs, H, hit = max(rows, key=lambda r: r[0])
-        if id(fs) in drawn:                       # its rounded corners as fillets
-            fs = self.teller.draw(*drawn[id(fs)], "join", "all") or fs
         return fs, H, hit
 
     def without_lofts(self, s, d, l0, l1):
@@ -478,7 +591,8 @@ class Hand:
             for c, d, l0, l1, bar in self.seen[key]:
                 corners = sum(len(shells.straight(np.asarray(p, float), 0.06)) for p in c.to_polygons())
                 gain = 100 * self.won(X, bar) / n
-                rows.append((gain - POINT * (1 + 0.08 * min(corners, 30)) - trimmed(d, bar), gain, op, c, d, l0, l1, bar))
+                gain -= trimmed(d, bar)           # so it still counts when the step is drawn and weighed again
+                rows.append((gain - POINT * (1 + 0.08 * min(corners, 30)), gain, op, c, d, l0, l1, bar))
             # a straight bar may be nearly all of it: then there is no need to look for anything fancier
             if any(b[4].volume() < 1.03 * q.volume() and (b[4] ^ q).volume() > 0.97 * q.volume() for b in self.seen[key]):
                 continue
@@ -493,12 +607,12 @@ class Hand:
                     # one between two sketches may be simplified a little: a socket in a flared foot is cut afterwards
                     if ((bar ^ self.b) if op == "cut" else (bar - self.b)).volume() < (0.03 if fs[0].get("mids") else 0.1) * bar.volume():
                         fs = [dict(f, op=op) for f in fs]
-                        gain = 100 * self.won(X, bar) / n
+                        gain = 100 * self.won(X, bar) / n - trimmed(fs[0]["plane"]["n"], bar)
                         rows.append((gain - POINT * cost(fs, self.volume), gain, op, fs, "ready", 0, 0, bar))
             if q.volume() > 0.004 * self.volume:  # a bore with steps and cones in it, or a turned boss
                 for fs, bar, deep in self.lathe(q, key, hit):
                     fs = [dict(f, op=op) for f in fs]
-                    gain = 100 * (self.won(X, bar) - int((hit & deep).sum())) / n        # less what it spoils
+                    gain = 100 * (self.won(X, bar) - int((hit & deep).sum())) / n - trimmed(fs[0]["axis"], bar)      # less what it spoils
                     rows.append((gain - POINT * cost(fs, self.volume), gain, op, fs, "ready", 0, 0, bar))
             # perhaps the leftover is a shape of its own, a drilled hole say
             if (key, "own") not in self.seen:
@@ -519,8 +633,10 @@ class Hand:
                 self.seen[c, "own"] = fs
             else:
                 fs = c if isinstance(d, str) else self.teller.draw(c, d, l0, l1, op)
-            if fs:
-                v = (v + POINT if d is None else gain) - POINT * cost(fs, self.volume)
+            if fs:                                # what it really changes: it may put one place right and spoil another
+                now = self.far(self.P, H - bar if op == "cut" else H + bar, NEAR) < NEAR
+                spoilt = 100 * float((hit & ~now).mean())
+                v = (v + POINT if d is None else gain) - spoilt - POINT * cost(fs, self.volume)
                 if v > 0.05 and (best is None or v > best[0]):
                     best = v, fs, op, bar
         self.others = self.apart(best, rows) if best else []
@@ -778,7 +894,7 @@ def model(rec, m, tol, pick=0, patience=120):
     if pick >= len(KINDS):
         return None
     h = Hand(rec, m, tol, time.time() + patience)
-    h.teller.rounds, h.teller.rough = True, 0.02
+    h.teller.rough = 0.02
     got = h.base(KINDS[pick])
     if got is None:
         return None

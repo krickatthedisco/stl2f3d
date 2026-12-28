@@ -3475,7 +3475,7 @@ def _run(rec, m, tol, pick, end, publish):
             setattr(local, key, list(getattr(local, key) or []))
 
     h = _HullHand(local, m, tol, overall_until)
-    h.teller.rounds, h.teller.rough = True, 0.02
+    h.teller.rough = 0.02
     h.fork_data = None
 
     # Preserve the ordinary hull path. Only confirmed forks have
