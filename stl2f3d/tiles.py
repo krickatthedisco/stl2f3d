@@ -6,6 +6,8 @@ native step that the puzzle may use or not. Written by OpenAI's Codex."""
 import time
 
 import numpy as np
+from scipy.spatial import cKDTree
+from .loops import arc_angles
 from .mesh import area2, frame
 from .retell import cost
 
@@ -807,6 +809,155 @@ class Tiles:
 
         return made
 
+    def add_plate_lofts(self, deadline, most=6):
+        """A body between two sketches: an outline that grows or shrinks evenly from one flat face to another. It is drawn once, inside,
+        away from rounded edges; every curve then follows the outline to a second height, and on to the faces themselves. So both
+        sketches have the same curves in the same order, as a loft wants them."""
+        from . import curves
+        made = 0
+
+        def outline(b, h):
+            try:
+                rings = [np.asarray(p, float) for p in b.slice(h).simplify(0.02).to_polygons()]
+            except (ValueError, RuntimeError):
+                return None
+            return max(rings, key=area2, default=None)
+
+        def follow(A, Q):
+            """The curves of A moved until they lie on the outline Q"""
+            a, c = Q, np.roll(Q, -1, axis=0)
+            mid = cKDTree(np.vstack([a + (c - a) * k for k in (0.0, 0.25, 0.5, 0.75)]))
+            size = len(Q)
+
+            def gap(X, n):
+                """How far Q lies from each point, along the normal"""
+                who = mid.query(X, k=min(12, 4 * size))[1] % size
+                x, y = a[who], c[who]
+                t = np.clip(((X[:, None] - x) * (y - x)).sum(axis=2) / (((y - x) ** 2).sum(axis=2) + 1e-18), 0, 1)
+                d = x + t[:, :, None] * (y - x) - X[:, None]
+                k = np.argmin((d ** 2).sum(axis=2), axis=1)
+                d = d[np.arange(len(X)), k]
+                side = np.sign((d * n).sum(axis=1))
+                return side * np.linalg.norm(d, axis=1)
+
+            def normal(T):
+                return np.c_[T[:, 1], -T[:, 0]] / (np.linalg.norm(T, axis=1)[:, None] + 1e-12)
+
+            new = []
+            for e in A.ents:
+                g = {k: (np.array(v, float) if k in ("a", "b", "c", "pts", "d") else v) for k, v in e.items()}
+                for _ in range(8):
+                    if g["t"] in ("arc", "circle"):
+                        if g["t"] == "arc":
+                            w0, sweep = arc_angles(g)
+                            w = w0 + sweep * np.linspace(0.08, 0.92, 15)
+                        else:
+                            w = np.linspace(0, 2 * np.pi, 24, endpoint=False)
+                        out = np.c_[np.cos(w), np.sin(w)]
+                        way = gap(g["c"] + g["r"] * out, out)
+                        # where it goes, and how much it grows; growing is held back where a short arc cannot tell the two apart
+                        x = np.linalg.lstsq(np.vstack([np.c_[out, np.ones(len(w))], [0, 0, 0.3]]), np.r_[way, 0], rcond=None)[0]
+                        g["c"], g["r"] = g["c"] + x[:2], g["r"] + x[2]
+                        for k in ("a", "b"):
+                            if k in g:
+                                g[k] = g[k] + x[:2]
+                                g[k] = g["c"] + g["r"] * (g[k] - g["c"]) / np.linalg.norm(g[k] - g["c"])
+                    elif g["t"] == "line":
+                        X = g["a"] + np.linspace(0.1, 0.9, 7)[:, None] * (g["b"] - g["a"])
+                        n = normal((g["b"] - g["a"])[None])
+                        way = gap(X, np.repeat(n, 7, axis=0))
+                        x = np.polyfit(np.linspace(0.1, 0.9, 7), way, 1)
+                        g["a"], g["b"] = g["a"] + n[0] * x[1], g["b"] + n[0] * (x[0] + x[1])
+                    else:
+                        X = g["pts"]
+                        n = normal(np.gradient(X, axis=0))
+                        way = gap(X, n)
+                        x = np.linalg.lstsq(np.vstack([n, 0.02 * np.eye(2)]), np.r_[way, 0, 0], rcond=None)[0]
+                        g["pts"] = X + x if _ < 5 else X + n * way[:, None]
+                        for k, i in (("a", 0), ("b", -1)):
+                            if k in g:
+                                g[k] = g["pts"][i]
+                    if np.abs(way).max() < 0.003:
+                        break
+                new.append(g)
+            return new
+
+        def joined(E):
+            """The ends made to meet: a straight side goes from the end of one curve to the start of the next"""
+            start = lambda e: e["a"] if "a" in e else e["pts"][0]
+            stop = lambda e: e["b"] if "b" in e else e["pts"][-1]
+            for i, e in enumerate(E):
+                f = E[(i + 1) % len(E)]
+                if e["t"] == "line" and f["t"] == "line":
+                    M = np.c_[e["b"] - e["a"], f["a"] - f["b"]]
+                    if abs(np.linalg.det(M)) < 1e-9:
+                        p = (e["b"] + f["a"]) / 2
+                    else:
+                        p = e["a"] + np.linalg.solve(M, f["a"] - e["a"])[0] * (e["b"] - e["a"])
+                elif e["t"] == "line":
+                    p = start(f)
+                elif f["t"] == "line":
+                    p = stop(e)
+                else:
+                    p = (start(f) + stop(e)) / 2
+                p = np.array(p, float)
+                for q, k, j in ((e, "b", -1), (f, "a", 0)):
+                    if k in q:
+                        q[k] = p.copy()
+                    if q["t"] == "spline":
+                        q["pts"][j] = p
+            return E
+
+        def between(e, g, t):
+            """The curve e moved on towards g; t = 0 is e, t = 1 is g"""
+            return {k: (np.asarray(v, float) + t * (np.asarray(g[k], float) - np.asarray(v, float)) if k in ("a", "b", "c", "pts") else
+                        float(v + t * (g[k] - v)) if k == "r" else v) for k, v in e.items() if k != "d"}
+
+        todo = []
+        for s in self.sides:
+            z, b = [float(h) for h in s.levels], self.local_solid(s)
+            for i in range(len(z)):
+                for j in range(i + 1, len(z)):
+                    if z[j] - z[i] >= 1.5 and time.time() < deadline:
+                        p = outline(b, 0.5 * (z[i] + z[j]))
+                        todo.append(((z[j] - z[i]) * (area2(p) if p is not None else 0), z[j] - z[i], s, b, z[i], z[j]))
+        seen = []
+        for _, long, s, b, lo, hi in sorted(todo, key=lambda q: -q[0])[:30]:      # the main body first
+            if time.time() >= deadline or made >= most:
+                break
+            if any(q is s and lo > l - 1e-6 and hi < h + 1e-6 for q, l, h in seen):
+                continue
+            hs = [lo + k * long for k in (0.3, 0.475, 0.65)]
+            P = [outline(b, h) for h in hs]
+            if any(p is None or len(p) < 3 or area2(p) < 4 for p in P):
+                continue
+            box = [np.r_[p.min(axis=0), p.max(axis=0)] for p in P]
+            grown = np.abs(box[2] - box[0]).max()
+            if not 0.1 < grown < 1.5 * long or np.abs(box[1] - (box[0] + box[2]) / 2).max() > 0.03 + 0.03 * grown:
+                continue                          # straight walls, or not even
+            try:
+                A = curves.drawn(P[0], 1e-3, 0.06)
+                if A is None or any(e["t"] not in ("line", "arc", "circle", "spline") for e in A.ents):
+                    continue
+                B, ends = follow(A, P[2]), []
+                for h in (lo, hi):
+                    E = [between(x, y, (h - hs[0]) / (hs[2] - hs[0])) for x, y in zip(A.ents, B)]
+                    loop = type(A)(joined(E) if len(E) > 1 else E, None)
+                    loop.raw = loop.polygon(0.02)
+                    if loop.area * A.area <= 0:
+                        break
+                    ends.append(loop)
+                if len(ends) < 2:
+                    continue
+                f = dict(type="loft", plane=self.tool_plane(s, lo), plane2=self.tool_plane(s, hi), loops=[ends[0]], loops2=[ends[1]], mids=[], dir=1,
+                         distance=hi - lo, on_face=False)
+                if self.register_tool(f, deadline + 1):
+                    made += 1
+                    seen.append((s, lo, hi))
+            except (ValueError, RuntimeError, IndexError, TypeError, KeyError, np.linalg.LinAlgError) as exc:
+                trace("plate loft failed", str(exc))
+        return made
+
     def add_nozzle_bores(self, deadline, most=24):
         """Subtractive lofts through openings that change their size or shape on the way from one level to another."""
         made = 0
@@ -1073,11 +1224,12 @@ class Tiles:
         end = min(self.until, begun + max(0.0, seconds))
 
         generators = [
-            ("bores", self.add_nozzle_bores, 0.28),
-            ("webs", self.add_webs, 0.26),
-            ("drafts", self.add_drafts, 0.12),
-            ("revolves", self.add_local_revolves, 0.15),
-            ("lofts", self.add_section_lofts, 0.19),
+            ("bores", self.add_nozzle_bores, 0.22),
+            ("plates", self.add_plate_lofts, 0.22),
+            ("webs", self.add_webs, 0.22),
+            ("drafts", self.add_drafts, 0.10),
+            ("revolves", self.add_local_revolves, 0.10),
+            ("lofts", self.add_section_lofts, 0.14),
         ]
 
         counts = {}
