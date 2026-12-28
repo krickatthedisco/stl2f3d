@@ -343,7 +343,7 @@ class Builder(construct.Construct):
         if not ps:
             raise Failed("the sketch did not close into a profile")
         # nested loops: the ring with the most boundaries is the solid region
-        return max(ps, key=lambda p: (p.profileLoops.count, p.areaProperties().area))
+        return max(ps, key=lambda p: (p.profileLoops.count, extent(p)))
 
     @timed
     def regions(self, sk, f):
@@ -370,7 +370,7 @@ class Builder(construct.Construct):
             for i, v in step:
                 solid[i] = v
                 todo.discard(i)
-        areas = [p.areaProperties().area for p in ps]
+        areas = [extent(p) for p in ps]
         got = [p for i, p in enumerate(ps) if solid.get(i) and areas[i] > 1e-5]        # no crumbs where curves cross by a hair
         return got[0] if len(got) == 1 else coll(got) if got else main
 
@@ -878,7 +878,7 @@ class Builder(construct.Construct):
                 a, b = (a, b) if s.distanceTo(pt(p)) < s.distanceTo(pt(q)) else (b, a)
                 inp.edgeSetInputs.addVariableRadiusEdgeSet(coll(es), real(a), real(b), False)
             else:
-                inp.edgeSetInputs.addConstantRadiusEdgeSet(coll(self.edges(g)), real(f["size"]), not f.get("solo"))
+                inp.edgeSetInputs.addConstantRadiusEdgeSet(coll(self.edges(g)), real(g["size"]), not g.get("solo"))
             self.finish(f, ff.add(inp), strict)
         self.blend(f, attempt)
 
@@ -906,6 +906,8 @@ class Builder(construct.Construct):
         except (RuntimeError, Failed) as e:
             first, left = e, f["edges"]
         if len(f["edges"]) < 2:
+            if self.hair_smaller(f, attempt):
+                return
             raise first
         if self.spent() > 0.5:
             if not good:
@@ -939,13 +941,29 @@ class Builder(construct.Construct):
             if len(left) == len(todo):
                 break
             todo = left
-        todo = [g for g in todo if not self.already(g) and not self.earlier(g, attempt)]
+        todo = [g for g in todo if not self.already(g) and not self.hair_smaller(g, attempt) and not self.earlier(g, attempt)]
         if len(todo) == len(f["edges"]):
             raise first
         if todo:
             self.log.append("%s: %d of %d edges could not be done" % (f["name"], len(todo), len(f["edges"])))
             self.log += ["  (%s): %s" % (", ".join("%.1f" % v for v in g["edges"][0]["p"]), g.get("why", "")) for g in todo[:12]]
             self.partial.append(f["name"])
+
+    def hair_smaller(self, g, attempt):
+        """Fusion refuses a blend that uses up a face to the last bit. One a little smaller leaves a hair of the face"""
+        if "variable" in g:
+            return False
+        for k, solo in ((0.995, False), (0.98, False), (0.995, True)):
+            if self.spent() > 0.5:
+                return False
+            try:
+                attempt(dict(g, size=g["size"] * k, size2=g["size2"] * k, solo=solo or g.get("solo")))
+            except (RuntimeError, Failed):
+                continue
+            if self.already(g):
+                self.log.append("%s: %s to %g mm, as Fusion would not make it any bigger" % (g["name"], "one edge" if len(g["edges"]) < 2 else "some edges", round(g["size"] * k, 3)))
+                return True
+        return False
 
     def earlier(self, g, attempt):
         """An edge may run into something that was added later. Roll the timeline back and
@@ -1058,20 +1076,21 @@ class Builder(construct.Construct):
         if abs(f["size"] - f["size2"]) < 2e-3:
             def attempt(g):
                 inp = cf.createInput2()
-                inp.chamferEdgeSets.addEqualDistanceChamferEdgeSet(coll(self.edges(g)), real(f["size"]), True)
+                inp.chamferEdgeSets.addEqualDistanceChamferEdgeSet(coll(self.edges(g)), real(g["size"]), not g.get("solo"))
                 self.finish(f, cf.add(inp))
             return self.blend(f, attempt)
-        es = coll(self.edges(f))
-        chk = next((e["check"] for e in f["edges"] if e["check"]), None)
-        for flip in (False, True):
-            inp = cf.createInput2()
-            inp.chamferEdgeSets.addTwoDistancesChamferEdgeSet(es, real(f["size"]), real(f["size2"]), flip, True)
-            feat = cf.add(inp)
-            near = min(self.gap(q, pt(chk)) for q in feat.faces) if chk else 0
-            if near < 0.003 or flip:
-                return self.finish(f, feat)
-            feat.deleteMe()
-            es = coll(self.edges(f))
+
+        def uneven(g):
+            chk = next((e["check"] for e in g["edges"] if e["check"]), None)
+            for flip in (False, True):
+                inp = cf.createInput2()
+                inp.chamferEdgeSets.addTwoDistancesChamferEdgeSet(coll(self.edges(g)), real(g["size"]), real(g["size2"]), flip, not g.get("solo"))
+                feat = cf.add(inp)
+                near = min(self.gap(q, pt(chk)) for q in feat.faces) if chk else 0
+                if near < 0.003 or flip:
+                    return self.finish(f, feat)
+                feat.deleteMe()
+        self.blend(f, uneven)
 
     def shell(self, f):
         body = self.parts(f)
@@ -1373,13 +1392,29 @@ def whole(root):
     return [b for b in root.bRepBodies if volume(b) > 0]
 
 
+def extent(p):
+    """The area of a profile. Fusion cannot always work it out for an outline with ragged curves: its box will do then"""
+    try:
+        return p.areaProperties().area
+    except RuntimeError:
+        lo, hi = p.boundingBox.minPoint, p.boundingBox.maxPoint
+        return (hi.x - lo.x) * (hi.y - lo.y)
+
+
 class Drawing:
     """Draw planned geometry, then its constraints and dimensions."""
 
     def __init__(self, sk, to3, plan, pl):
         self.sk, self.plan, self.skipped = sk, plan, []
         self.flat = set()                         # arcs so flat that Fusion takes three of their points for a line
-        at = lambda q: sk.modelToSketchSpace(to3(q))
+        raw = lambda q: sk.modelToSketchSpace(to3(q))
+
+        def at(q):
+            """In the plane exactly: with one point a hair above it, the sketch encloses nothing"""
+            p = raw(q)
+            if abs(p.z) < 0.01:
+                p.z = 0
+            return p
         P = plan["points"]
         self.points, self.curves = [None] * len(P), []
         sk.isComputeDeferred = True
@@ -1445,7 +1480,7 @@ class Drawing:
             self.skipped.append("sketch axes are not square to the part, so positions are not dimensioned")
         free = any(c["t"] == "spline" for c in plan["curves"])
         whole = free and sk.profiles.count
-        self.off = [max([abs(at(P[i]).z) for i in used] or [0]) / K, self.drift(at, P)]
+        self.off = [max([abs(raw(P[i]).z) for i in used] or [0]) / K, self.drift(at, P)]
         sk.isComputeDeferred = not free and plan.get("defer", True)       # the points are where they belong already
         self.constrain()
         sk.isComputeDeferred = False

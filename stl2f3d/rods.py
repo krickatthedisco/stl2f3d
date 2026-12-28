@@ -315,6 +315,54 @@ def drawn(path, r):
     return out
 
 
+def round_the_corner(path, r):
+    """Tight bends as one arc. In a bend hardly wider than the bar itself the middle of the wall is hard to tell, and comes
+    out as a few wobbly pieces of curve, which no bar can be led along."""
+    out, i = [], 0
+    while i < len(path):
+        j = i
+        while j < len(path) and (path[j]["t"] == "spline" or j > i and path[j]["t"] == "line" and np.linalg.norm(np.subtract(path[j]["b"], path[j]["a"])) < 0.5 * r):
+            j += 1
+        while j > i and path[j - 1]["t"] == "line":
+            j -= 1
+        if j == i or not out or j == len(path) or out[-1]["t"] != "line" or path[j]["t"] != "line":
+            out += path[i:max(j, i + 1)]
+            i = max(j, i + 1)
+            continue
+        x, y = out[-1], path[j]
+        a, b, c, d = (np.array(q, float) for q in (x["a"], x["b"], y["a"], y["b"]))
+        Q = np.vstack([np.array(e["pts"], float) if e["t"] == "spline" else np.array([e["a"], e["b"]], float) for e in path[i:j]])
+        u, w = unit(a - b), unit(d - c)           # both point away from the bend
+        t = np.linalg.lstsq(np.c_[-u, w], b - c, rcond=None)[0]
+        p, q = b + t[0] * u, c + t[1] * w
+        X, half, best = (p + q) / 2, np.arccos(np.clip(u @ w, -1, 1)) / 2, None
+        lo, hi = 1.05 * r / np.tan(half), 0.98 * min((a - X) @ u, (d - X) @ w)
+        if np.linalg.norm(p - q) < 0.1 * r and 0.6 < half < 1.5 and (a - X) @ u > 0.3 * r and (d - X) @ w > 0.3 * r:      # mitred, without an arc
+            best = float(np.minimum(*(np.linalg.norm(Q - X - ((Q - X) @ e)[:, None] * e, axis=1) for e in (u, w))).max()), 0.0, 0.0, X
+        if np.linalg.norm(p - q) < 0.1 * r and 0.2 < half < 1.5 and hi > lo:
+            m = unit(u + w)
+            for g in np.linspace(lo, min(hi, max(lo, 3 * max((b - X) @ u, (c - X) @ w))), 40):
+                R = g * np.tan(half)
+                o = X + m * (R / np.sin(half))
+                v = Q - o
+                on = (v @ u < 0) & (v @ w < 0)    # beside the arc; else beside one of the two lines
+                away = np.where(on, np.abs(np.linalg.norm(v, axis=1) - R), np.minimum(*(np.linalg.norm(Q - X - ((Q - X) @ e)[:, None] * e, axis=1) for e in (u, w))))
+                if best is None or away.max() < best[0]:
+                    best = float(away.max()), g, R, o
+        if best is None or best[0] > 0.1 * r + 0.03:
+            out += path[i:j]
+            i = j
+            continue
+        _, g, R, o = best
+        s, e = X + g * u, X + g * w
+        out[-1] = dict(t="line", a=a.tolist(), b=s.tolist())
+        if g:
+            out.append(dict(t="arc", a=s.tolist(), b=e.tolist(), mid=(o - R * unit(u + w)).tolist(), c=o.tolist(), r=float(R)))
+        path = path[:j] + [dict(t="line", a=e.tolist(), b=d.tolist())] + path[j + 1:]
+        i = j
+    return out
+
+
 def likely(m):
     """Is this part made of round bars? Volume and surface say how thick and how long a bar would have to be; the
     curvature of the surface has to agree."""
@@ -361,7 +409,7 @@ def rods(rec, m, tol, patience=120, bare=False):
                 continue
             Q = Q[np.r_[True, np.linalg.norm(np.diff(Q, axis=0), axis=1) > 0.05 * r]]
             if up < 0.04 + 0.04 * r:              # nobody bends a bar out of its plane by a hair
-                sweep(skins.flat_path(Q, Vt[2], 0.02, r))
+                sweep(round_the_corner(skins.flat_path(Q, Vt[2], 0.02, r), r))
             else:
                 sweep([dict(t="spline", pts=skins.few_points(Q, 0.03 + 0.005 * r).tolist())])
         for p in chains(straight, r):

@@ -93,6 +93,32 @@ def test_two_parts_a_hair_apart():
     assert abs(body.volume - 1000) < 1e-3 and len(cuts) == 1
 
 
+def test_no_scraps_where_slits_meet():
+    """A filled body is one body, but a real hollow stays"""
+    from stl2f3d import slits
+    big = md.Manifold.cube((30, 30, 30))
+    scrap = md.Manifold.cube((0.2, 0.2, 0.2)).translate((5, 5, 5))
+    assert slits._whole(of(big - scrap), of(big)).components().max() == 0
+    assert slits._whole(of(big - md.Manifold.cube((9, 9, 9)).translate((5, 5, 5))), of(big)).components().max() == 1
+
+
+def test_mitred_tube():
+    """A round bar led round a sharp corner keeps its thickness: as much volume as its middle line is long"""
+    path = [dict(t="line", a=[0, 0, 0], b=[20, 0, 0]), dict(t="line", a=[20, 0, 0], b=[20, 30, 0])]
+    b = verify.simulate([dict(type="sweep", op="new", diameter=4.0, path=path, body=0)], 1)[0]
+    assert abs(b.volume() / (np.pi * 4 * 50) - 1) < 0.01
+
+
+def test_openings_of_a_shell():
+    """Only faces that are still there, and a point that lies on them"""
+    from stl2f3d import hollow
+    b = CUBE - md.Manifold.cube((20, 20, 9)).translate((-1, 0.5, 5))          # of the top only a rim half a millimetre wide is left
+    got = hollow.openings(b, 1.0, [((5, 5, 10), (0, 0, 1)), ((99, 99, 0), (0, 0, -1))])
+    assert [i for i, _ in got] == [1]
+    x = got[0][1]
+    assert abs(x[2]) < 1e-9 and 0 < x[0] < 10 and 0 < x[1] < 10
+
+
 def test_label_only_when_certain():
     from stl2f3d import hardware
     assert hardware.nut(18.05) is None and hardware.nut(5.55) == "M3"

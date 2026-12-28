@@ -58,7 +58,7 @@ class Construct:
                         round_.append((f, xyz(g.axis), xyz(g.origin), None, f.area))
                 for b in self.root.bRepBodies:
                     for e in b.edges:
-                        if e.geometry.curveType == ac.Curve3DTypes.Line3DCurveType:
+                        if e.geometry and e.geometry.curveType == ac.Curve3DTypes.Line3DCurveType:     # (an edge shrunk to a point has none)
                             a, c = xyz(e.startVertex.geometry), xyz(e.endVertex.geometry)
                             L = size(sub(c, a))
                             if L > 1e-3:

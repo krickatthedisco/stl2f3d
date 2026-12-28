@@ -364,7 +364,35 @@ def _rays(pp, xs):
     return low, high
 
 
-def _stations(T, z0, z1, end):
+def _without_tip(T, z0, z1, end):
+    """How far along the span there is a profile worth the name. A tip that is rounded off as seen from above runs out
+    into nothing: the loft goes as far as the profile keeps some size, and the rest is added to it."""
+    data = _stations(T, z0, z1, end, False)
+
+    if len(data) < 9:
+        return z0, z1
+
+    chord = np.array([s["right"] - s["left"] for s in data])
+    tall = np.array([s["top"] - s["bottom"] for s in data])
+    ok = (chord > 0.45 * np.median(chord)) & (tall > 0.25 * np.median(tall))
+    k = len(data) // 2
+
+    if not ok[k]:
+        return z0, z1
+
+    i, j = k, k
+    while i > 0 and ok[i - 1]:
+        i -= 1
+    while j < len(data) - 1 and ok[j + 1]:
+        j += 1
+
+    lo = z0 if i == 0 and data[0]["t"] <= 0.035 else data[i]["z"]
+    hi = z1 if j == len(data) - 1 and data[-1]["t"] >= 0.965 else data[j]["z"]
+
+    return (lo, hi) if hi - lo > 0.6 * (z1 - z0) else (z0, z1)
+
+
+def _stations(T, z0, z1, end, strict=True):
     """More stations than loft sketches, including near both ends."""
     L = z1 - z0
 
@@ -404,6 +432,9 @@ def _stations(T, z0, z1, end):
             top=float(Q[:, 1].max()),
             area=float(sum(area2(q) for q in pp)),
         ))
+
+    if not strict:
+        return data
 
     if len(data) < 11:
         return None
@@ -591,6 +622,56 @@ def _edge_values(P, x, left, centre, chord):
     return float(y.min()), float(y.max())
 
 
+def _outline(t, raw, err, outward):
+    """The leading or trailing edge as seen from above. Mostly a line or a gentle curve; a rounded tip or a fin
+    needs more than one polynomial can do."""
+    fit, good = _robust(t, raw, err, outward)
+    if np.isfinite(fit).all() and good.mean() > 0.7 or len(t) < 9:
+        return fit, good
+    from scipy.interpolate import make_splrep
+    w = np.ones(len(t))
+    for _ in range(6):                            # what stands back is a cut-out: it counts less and less
+        s = make_splrep(t, raw, w=w, k=3, s=len(t) * (0.7 * err) ** 2)(t)
+        off = outward * (raw - s)
+        w = np.where(off < -2. * err, 0.02, np.where(off > 4. * err, 0.2, 1.))
+    ok = np.abs(raw - s) <= 2. * err
+    if ok.mean() < 0.6 or ok.mean() <= good.mean() or np.abs(np.diff(s, 2)).max() > 0.2 * np.ptp(raw) + err:
+        return fit, good
+    return s, ok
+
+
+def _square_end(data, t, sign, chord):
+    """Is the profile cut off at this end, as where a rudder is hinged? -> its two corners at every station, or None.
+    A groove for the hinge does not matter: that is cut into the straight end later."""
+    low, high, ok = np.zeros((len(data), 2)), np.zeros((len(data), 2)), np.zeros(len(data), bool)
+
+    for i, s in enumerate(data):
+        P = s["P"]
+        Q = P[sign * P[:, 0] > (sign * P[:, 0]).max() - 0.12 * chord]
+        if len(Q) < 2:
+            continue
+        lo = Q[np.argmax(sign * Q[:, 0] - Q[:, 1])]
+        hi = Q[np.argmax(sign * Q[:, 0] + Q[:, 1])]
+        low[i], high[i] = lo, hi
+        d = hi - lo
+        w = float(np.linalg.norm(d))
+        if w < 0.1 or w < 0.45 * np.ptp(P[:, 1]) and w < 0.6 * np.ptp(Q[:, 1]) or abs(d[1]) < 0.7 * w:
+            continue
+        out = np.array([d[1], -d[0]]) * sign / w
+        ok[i] = ((Q - lo) @ out).max() < 0.05 * w       # a round nose stands out beyond that line
+
+    if ok.sum() < max(3, 0.55 * len(data)):
+        return None
+
+    at = np.where(ok[:, None], np.c_[low, high], np.nan)
+    fit, good = _robust(t, at, 0.1, 0)
+
+    if not np.isfinite(fit).all() or good[ok].mean() < 0.5:
+        return None
+
+    return fit[:, :2], fit[:, 2:]
+
+
 def _measure(data, end):
     t = np.array([s["t"] for s in data])
     raw_l = np.array([s["left"] for s in data])
@@ -602,8 +683,8 @@ def _measure(data, end):
 
     edge_err = max(0.025, min(0.10, 0.0006 * chord))
 
-    left, good_l = _robust(t, raw_l, edge_err, -1)
-    right, good_r = _robust(t, raw_r, edge_err, +1)
+    left, good_l = _outline(t, raw_l, edge_err, -1)
+    right, good_r = _outline(t, raw_r, edge_err, +1)
 
     if not np.isfinite(left).all() or not np.isfinite(right).all():
         return None
@@ -676,6 +757,8 @@ def _measure(data, end):
             L[:, j] = mid[:, j] - half
             U[:, j] = mid[:, j] + half
 
+    _tips_between(L, U)
+
     support = (ML.sum() + MU.sum()) / max(
         1, np.isfinite(lower).sum() + np.isfinite(upper).sum()
     )
@@ -684,13 +767,34 @@ def _measure(data, end):
         return None
 
     X = left[:, None] + (right - left)[:, None] * x
+    lower_, upper_, square = np.stack([X, L], axis=2), np.stack([X, U], axis=2), []
+
+    for sign in (-1, 1):
+        corners = _square_end(data, t, sign, chord)
+        square.append(corners is not None)
+        if corners is None:
+            continue
+        # the skin runs straight on to its corner: next to it the rays tell about the groove, and not about the skin
+        for side, corner in zip((lower_, upper_), corners):
+            for i in range(len(t)):
+                keep = np.nonzero(sign * (corner[i, 0] - X[i]) > 0.02 * chord)[0]
+                if len(keep) < 20:
+                    continue
+                k = keep[-1] if sign > 0 else keep[0]
+                js = np.arange(k, len(x)) if sign > 0 else np.arange(k, -1, -1)
+                skin_ = keep[-16:] if sign > 0 else keep[:16]
+                line = np.polyfit(side[i, skin_, 0], side[i, skin_, 1], 1)
+                y = float(np.polyval(line, corner[i, 0]))
+                if abs(y - corner[i, 1]) < 0.25:  # where the skin leads to; the corner itself may be rounded
+                    corner[i, 1] = y
+                side[i, js] = side[i, k] + np.linspace(0, 1, len(js))[:, None] * (corner[i] - side[i, k])
 
     return dict(
-        x=x, t=t,
+        x=x, t=t, square=square,
         z=np.array([s["z"] for s in data]),
         left=left, right=right,
-        lower=np.stack([X, L], axis=2),
-        upper=np.stack([X, U], axis=2),
+        lower=lower_,
+        upper=upper_,
         observed_l=lower,
         observed_u=upper,
         mask_l=ML,
@@ -864,6 +968,42 @@ def _line(a, b):
     return dict(t="line", a=a.copy(), b=b.copy())
 
 
+def _few(P, err):
+    """Fit points for a spline. A curve somebody drew has a dozen of them. If it takes a hundred, they follow the
+    unevenness of the mesh, and Fusion will not loft through all those ripples."""
+    Q = None
+    for e in (err, 2. * err, 4. * err):
+        try:
+            Q = loops.thin(np.array(P, float), e, False)
+        except (ValueError, RuntimeError, np.linalg.LinAlgError):
+            continue
+        if len(Q) <= 24:
+            return Q
+    if Q is None:
+        return None
+    # a few points of the mesh lie beside the curve, and a hundred would follow them as well: most of them count
+    d = np.r_[0., np.cumsum(np.linalg.norm(np.diff(P, axis=0), axis=1))]
+    w = np.ones(len(P))
+    w[[0, -1]] = 1.e3
+    try:
+        for _ in range(3):
+            C = make_smoothing(d, P, w, 0.03)
+            off = np.linalg.norm(C(d) - P, axis=1)
+            w[1:-1] = np.where(off[1:-1] > 0.06, 0.05, 1.)
+        t = np.linspace(0., d[-1], 300)
+        R = loops.thin(np.vstack([P[:1], C(t)[1:-1], P[-1:]]), 0.02, False)
+    except (ValueError, RuntimeError, np.linalg.LinAlgError):
+        return Q
+    return R if len(R) <= 24 and np.quantile(off, 0.9) < 0.07 and off.max() < 0.4 else Q
+
+
+def make_smoothing(d, P, w, err):
+    """A smooth curve that passes the points at about the distance err"""
+    from scipy.interpolate import make_splrep
+    parts = [make_splrep(d, P[:, k], w=w, k=3, s=len(d) * err ** 2) for k in (0, 1)]
+    return lambda t: np.stack([q(t) for q in parts], -1)
+
+
 def _spline(P, err=0.015):
     P = np.asarray(P, float)
     d = np.linalg.norm(np.diff(P, axis=0), axis=1)
@@ -875,12 +1015,8 @@ def _spline(P, err=0.015):
     if len(P) == 2:
         return _line(P[0], P[-1])
 
-    try:
-        Q = loops.thin(P, err, False)
-    except (ValueError, RuntimeError, np.linalg.LinAlgError):
-        Q = P
-
-    Q = np.asarray(Q, float).copy()
+    Q = _few(P, err)
+    Q = np.asarray(P if Q is None else Q, float).copy()
     Q[0], Q[-1] = P[0], P[-1]
 
     return dict(t="spline", pts=Q)
@@ -955,8 +1091,9 @@ def _edge_plan(data, skin):
     j0 = int(np.argmin(np.abs(x - 0.065)))
     j1 = int(np.argmin(np.abs(x - 0.935)))
 
-    nose = _persistent_edge(data, skin, j0, True)
-    tail = _persistent_edge(data, skin, j1, False)
+    square = skin.get("square", (False, False))
+    nose = None if square[0] else _persistent_edge(data, skin, j0, True)
+    tail = None if square[1] else _persistent_edge(data, skin, j1, False)
 
     L, U = skin["lower"], skin["upper"]
 
@@ -966,9 +1103,9 @@ def _edge_plan(data, skin):
     left = np.median(U[:, 4, 1] - L[:, 4, 1])
     right = np.median(U[:, -5, 1] - L[:, -5, 1])
 
-    if nose is None and left < 0.08 * h:
+    if nose is None and left < 0.08 * h or square[0]:
         j0 = 0
-    if tail is None and right < 0.08 * h:
+    if tail is None and right < 0.08 * h or square[1]:
         j1 = len(x) - 1
 
     return j0, j1, nose, tail
@@ -1016,7 +1153,8 @@ def _choose(skin, end):
 
         worst = int(np.argmax(error))
 
-        if error[worst] <= 0.055 or len(ids) >= 5:
+        if error[worst] <= 0.055 or len(ids) >= 5 and (
+                error[worst] <= 0.2 or len(ids) >= 9):
             return ids, float(error.max())
 
         ids.append(worst)
@@ -1565,7 +1703,10 @@ def _wl_sections(m, T, axes, end):
         if P is None or len(P) < 3:
             continue
 
-        P = _wl_clean(P)
+        try:
+            P = _wl_clean(P)
+        except ValueError:                        # a scrap beyond the tip
+            continue
 
         out.append(dict(
             z=float(z),
@@ -1969,9 +2110,8 @@ def _wl_spline(P):
     if len(P) < 3 or _wl_line_error(P) < 0.0002:
         Q = _resample(P, 4)
     else:
-        try:
-            Q = loops.thin(P.copy(), 0.014, False)
-        except (ValueError, RuntimeError, np.linalg.LinAlgError):
+        Q = _few(P, 0.014)
+        if Q is None:
             Q = _resample(P, min(24, max(5, len(P))))
 
     Q = np.asarray(Q, float).copy()
@@ -2294,13 +2434,29 @@ def _wl_edges(data, right):
     return at
 
 
+def _tips_between(L, U, square=(False, False)):
+    """Towards an edge a profile gets thinner: each of the last few points lies between the two before it. There is little
+    to measure there, and a point continued from elsewhere makes a needle, along which no loft can be led."""
+    n = L.shape[1]
+    for order, flat in zip((range(5, -1, -1), range(n - 6, n)), square):
+        for j in order if not flat else ():
+            k = j + 1 if j < n // 2 else j - 1
+            lo, hi = np.minimum(L[:, k], U[:, k]), np.maximum(L[:, k], U[:, k])
+            L[:, j] = np.clip(L[:, j], lo, hi)
+            U[:, j] = np.clip(U[:, j], L[:, j], hi)
+    for j in (0, -1):                             # an edge is sharp all along, or nowhere
+        gap = U[:, j] - L[:, j]
+        mid, half = (U[:, j] + L[:, j]) / 2, np.maximum(gap / 2, 0.005) if np.median(gap) > 0.02 else 0. * gap
+        L[:, j], U[:, j] = mid - half, mid + half
+
+
 def _wl_apply_edges(skin, data, plan):
     """Put the two spline endpoints on the measured closing facet."""
     j0, j1, nose, tail = plan
 
     for right in (False, True):
         if (right and tail is not None) or (
-                not right and nose is not None):
+                not right and nose is not None) or skin.get("square", (False, False))[right]:
             continue
 
         measure = _wl_edges(data, right)
@@ -2337,6 +2493,9 @@ def _wl_apply_edges(skin, data, plan):
             j1 = len(skin["x"]) - 1
         else:
             j0 = 0
+
+    if nose is None and tail is None:
+        _tips_between(skin["lower"][:, :, 1], skin["upper"][:, :, 1], skin.get("square", (False, False)))
 
     return j0, j1, nose, tail
 
@@ -2714,6 +2873,11 @@ def _wl_safe_features(Z, Q, a, u, v, op, end):
 
             return [f]
 
+        if report["reason"] == "input section" and report["index"] in (0, len(q) - 1) and len(q) > 2:
+            # a tip that runs out in a point has no outline there: the loft ends at the section before
+            k = slice(1, None) if report["index"] == 0 else slice(None, -1)
+            return build(z[k], q[k], operation)
+
         if len(q) <= 2:
             return None
 
@@ -2939,6 +3103,10 @@ def _run(rec, m, tol, pick, axes, end, publish):
 
     T = _section_body(source, a, u, v)
 
+    if pick != 1:
+        z0, z1 = _without_tip(T, z0, z1, end)
+        axes = a, u, v, z0, z1
+
     data = _stations(T, z0, z1, end)
 
     if data is None:
@@ -3145,7 +3313,7 @@ def wing(rec, m, tol, pick=0, patience=120):
             return None
 
         end = start + patience - min(0.05, 0.02 * patience)
-        axis_end = min(end, start + 0.90)
+        axis_end = min(end, start + max(0.90, 0.08 * patience))    # (other work may slow this down)
 
         done = threading.Event()
         tested = threading.Event()

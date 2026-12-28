@@ -1706,7 +1706,30 @@ def _crossing_gaps(found):
     return False
 
 
+def _whole(body, m):
+    """Without the scraps that stay where two filled slits meet: shells next to nothing in size that the part as it is
+    does not have. With them it would no longer count as one body."""
+    c = body.components()
+    if c.max() == 0:
+        return body
+    T = body.V[body.F]
+    v = np.bincount(c, np.einsum("ij,ij->i", T[:, 0], np.cross(T[:, 1], T[:, 2])) / 6)
+    least = (1e-3 if m.components().max() == 0 else 1e-7) * np.abs(v).max()
+    keep = np.abs(v) > least
+    if keep.all():
+        return body
+    F = body.F[keep[c]]
+    used, F = np.unique(F, return_inverse=True)
+    return Mesh(body.V[used], F.reshape(-1, 3))
+
+
 def all_closed(m, tol):
+    """The body with its slits filled in, and the cuts that make them again; None if there are none."""
+    got = _all_closed(m, tol)
+    return got and (_whole(got[0], m), got[1])
+
+
+def _all_closed(m, tol):
     """Prefer exact repairs. Reserve slab repair for crossings."""
     found = gaps(m)
 

@@ -202,10 +202,10 @@ def simulate(features, bodies, raw=False, start=None):
         m = m if m.volume > 0 else m.flipped()
         return md.Manifold(md.Mesh64(vert_properties=m.V, tri_verts=m.F.astype(np.uint64)))
 
-    def bar(C, S, frames):
+    def bar(C, S, frames, lean=None):
         """Any section along a path, with flat ends."""
         n, k = len(C), len(S)
-        V = np.vstack([c + S[:, :1] * u + S[:, 1:] * v for c, (u, v) in zip(C, frames)])
+        V = np.vstack([c + mitred(S[:, :1] * u + S[:, 1:] * v, w) for c, (u, v), w in zip(C, frames, lean or [None] * n)])
         F = [t for i in range(n - 1) for j in range(k) for t in
              ((i * k + j, i * k + (j + 1) % k, (i + 1) * k + (j + 1) % k), (i * k + j, (i + 1) * k + (j + 1) % k, (i + 1) * k + j))]
         T = np.asarray(md.triangulate([S]))
@@ -242,10 +242,10 @@ def simulate(features, bodies, raw=False, start=None):
             F += [tuple(w[::-1]) if flip else tuple(w) for w in T]
         return solid(V, F)
 
-    def tube(C, r, frames):
+    def tube(C, r, frames, lean=None):
         k = 40
         a = np.arange(k) * 2 * np.pi / k
-        V = np.vstack([c + r * (np.cos(a)[:, None] * u + np.sin(a)[:, None] * v) for c, (u, v) in zip(C, frames)]
+        V = np.vstack([c + mitred(r * (np.cos(a)[:, None] * u + np.sin(a)[:, None] * v), w) for c, (u, v), w in zip(C, frames, lean or [None] * len(C))]
                       + [C[0], C[-1]])
         F, n = [], len(C)
         for i in range(n - 1):
@@ -280,7 +280,17 @@ def simulate(features, bodies, raw=False, start=None):
                     C.append(c + p)
                     D.append(unit(np.cross(nrm, p)))
         keep = [0] + [i for i in range(1, len(C)) if np.linalg.norm(C[i] - C[i - 1]) > 1e-6]
-        return np.array(C)[keep], np.array(D)[keep]
+        lean = [None] * len(C)
+        for i in range(1, len(C)):                # a sharp corner is mitred: cut half way between the two directions
+            c = float(np.clip(D[i - 1] @ D[i], -1, 1))
+            if np.linalg.norm(C[i] - C[i - 1]) <= 1e-6 and -0.95 < c < 0.9999:
+                lean[max(k for k in keep if k < i)] = unit(D[i] - D[i - 1]), 1 / np.sqrt((1 + c) / 2)
+                D[max(k for k in keep if k < i)] = unit(D[i - 1] + D[i])
+        return np.array(C)[keep], np.array(D)[keep], [lean[k] for k in keep]
+
+    def mitred(X, w):
+        """The section X (from its centre) as it lies in the cut through a corner"""
+        return X if w is None else X + (w[1] - 1) * (X @ w[0])[:, None] * w[0]
 
     def around(f):
         """Section led round a closed outline, mitred at its corners."""
@@ -314,7 +324,7 @@ def simulate(features, bodies, raw=False, start=None):
         if k == "sweep" and "path_loops" in f:
             return around(f)
         if k == "sweep" and "loops" in f:
-            C, D = path_points(f["path"])
+            C, D, lean = path_points(f["path"])
             pl, S = f["plane"], f["loops"][0].polygon(0.05)
             S = S if Mesh2(S) > 0 else S[::-1]
             c0 = A3(C[0])
@@ -323,7 +333,7 @@ def simulate(features, bodies, raw=False, start=None):
             for d in D:                           # carried along without twisting
                 v = unit(v - d * (v @ d))
                 fr.append((np.cross(v, d), v))
-            return bar(C, S, fr)
+            return bar(C, S, fr, lean)
         if k == "twist":
             pl = f["plane"]
             c = np.array([A3(f["center"]) @ A3(pl["u"]), A3(f["center"]) @ A3(pl["v"])])
@@ -333,13 +343,13 @@ def simulate(features, bodies, raw=False, start=None):
             ex = md.Manifold.extrude(md.CrossSection([P]), f["distance"], n, f["angle"])
             return ex.transform(np.c_[A3(pl["u"]), A3(pl["v"]), A3(pl["n"]), A3(pl["o"]) + c[0] * A3(pl["u"]) + c[1] * A3(pl["v"])])
         if k == "sweep":
-            C, D = path_points(f["path"])
+            C, D, lean = path_points(f["path"])
             u = basis(D[0])[0]
             fr = []
             for d in D:
                 u = unit(u - d * (u @ d))
                 fr.append((u, np.cross(d, u)))
-            return tube(C, f["diameter"] / 2, fr)
+            return tube(C, f["diameter"] / 2, fr, lean)
         if k == "coil":
             from .mesh import frame
             a, c = A3(f["axis"]), A3(f["point"])

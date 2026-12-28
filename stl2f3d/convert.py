@@ -262,6 +262,34 @@ def inner_first(feats):
     return out
 
 
+def real_openings(feats, bodies):
+    """The faces a Shell takes away, as they are when its turn comes: Fusion has to find them"""
+    from . import hollow
+    for k, f in enumerate(feats):
+        if f["type"] != "shell" or "general" not in f:
+            continue
+        try:
+            b = verify.simulate(feats[:k], bodies)[f.get("body", 0)]
+        except (ValueError, RuntimeError, IndexError):
+            continue
+        n = np.asarray(f["normal"], float)
+        good = hollow.openings(b, f["thickness"], [(p, n * s) for p, s in zip(f["open_faces"], f["general"])])
+        if good:
+            f["open_faces"], f["general"] = [np.asarray(x, float).tolist() for _, x in good], [f["general"][i] for i, _ in good]
+
+
+def from_a_body(feats):
+    """The history without what comes before there is a body: a cut into nothing does nothing, and Fusion refuses it"""
+    k = next((i for i, f in enumerate(feats) if f.get("op") in ("new", "join")), 0)
+    if not k or feats[k]["op"] == "new":
+        return feats
+    idle = {id(f) for f in feats[:k]}
+    if any(id(q) in idle for f in feats[k:] for q in f.get("of", [])):
+        return feats                              # (repeated later on, where there is something to cut)
+    feats[k]["op"] = "new"
+    return feats[k:]
+
+
 def bites(feats):
     """Another history: where a round bite ends a rounded edge, model the block without it,
     round the edge, and cut the bite last. Returns None if there is no such place."""
@@ -683,7 +711,7 @@ def together(recs, m, bodies, weight):
             f["name"] = base if names[base] == 1 else "%s (%d)" % (base, names[base])
             feats.append(f)
     D = [r["deviation"] or dict(max=9e9, mean=9.0, within=0.0, spots=[], volume=0) for r in recs]
-    w = np.array(weight) / sum(weight)
+    w = np.array(weight) / max(sum(weight), float(m.area.sum()))        # a body that is missing is wrong all over
     dev = dict(max=max(d["max"] for d in D), mean=round(float(w @ [d["mean"] for d in D]), 5), within=round(float(w @ [d["within"] for d in D]), 4),
                limit=D[0].get("limit"), spots=[q for d in D for q in d["spots"]][:8], volume=round(sum(d.get("volume", 0) for d in D), 3))
     first = recs[0]
@@ -1184,7 +1212,7 @@ def search(args, variants, patience=1e9):
                     now = time.time()
                     if dirty and (out[i][0]["deviation"] or {}).get("within", 0) > 0.985:
                         # all but right: the others may still do better, but not for ever
-                        deadline = min(deadline, now + max(40., 1.5 * (now - begun)))
+                        deadline = min(deadline, now + max(90., 2.5 * (now - begun)))
 
                     if not dirty:
 
@@ -1310,6 +1338,8 @@ def attempt(m, path, unit_name, max_angle, limit, R, warnings, mode, pick, tell,
         feats = merged
     if not any(f.get("op") in ("new", "join") for f in feats):
         return None                               # nothing but cuts: no body to begin with
+    feats = from_a_body(feats)
+    real_openings(feats, r.bodies)
     plain_feats, half = feats, semantics.mirrors(feats)
     if half and same_solid(feats, half, r.bodies):
         for f in half:

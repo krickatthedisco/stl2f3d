@@ -12,6 +12,32 @@ def facets(b, fine=0.02):
     return Mesh(np.asarray(g.vert_properties)[:, :3], np.asarray(g.tri_verts).astype(int))
 
 
+def openings(b, t, opens):
+    """Which of these flat faces are really there on the solid b, and big enough to look into the hollow? Something may
+    have been cut off since they were chosen. -> [(index, a point well on the face)]"""
+    out = []
+    for i, (p, n) in enumerate(opens):
+        n, p = np.asarray(n, float), np.asarray(p, float)
+        o = float(p @ n)
+        u, v = air.frame(n)
+        c = b.transform(np.c_[np.array([u, v, n]), np.zeros(3)].astype(float)).slice(o - 1e-3)
+        best = None
+        for q in c.decompose():
+            if q.offset(-t).is_empty():
+                continue
+            P = max((np.asarray(r, float) for r in q.to_polygons()), key=lambda r: len(r) and abs(np.dot(r[:, 0], np.roll(r[:, 1], -1)) - np.dot(r[:, 1], np.roll(r[:, 0], -1))))
+            k = int(np.argmax(np.linalg.norm(np.roll(P, -1, 0) - P, axis=1)))      # beside the middle of its longest edge
+            a, e = P[k], P[(k + 1) % len(P)] - P[k]
+            w = a + e / 2 + 0.3 * t * np.array([-e[1], e[0]]) / np.hypot(*e)
+            x = w[0] * u + w[1] * v + o * n
+            d = float(np.linalg.norm(x - p))
+            if best is None or d < best[0]:
+                best = d, x
+        if best:
+            out.append((i, best[1]))
+    return out
+
+
 def within(b, t, opens=()):
     """The hollow a shell of thickness t leaves in the solid b. opens: [(point, outward normal)] of flat faces that go.
     -> solid that reaches a little way out of the open faces"""
