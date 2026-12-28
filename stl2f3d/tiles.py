@@ -15,6 +15,53 @@ STEP = 0.3                                        # points for a step, as in puz
 trace = lambda *a: None
 
 
+def slot_of(q):
+    """(centre, centre, radius) if the outline is a slot: two half circles of one size and two parallel sides; else None"""
+    arcs = [e for e in q.ents if e["t"] == "arc"]
+    if len(q.ents) != 4 or len(arcs) != 2 or sum(e["t"] == "line" for e in q.ents) != 2 or abs(arcs[0]["r"] - arcs[1]["r"]) > 0.02 * arcs[0]["r"]:
+        return None
+    c1, c2 = (np.asarray(e["c"], float) for e in arcs)
+    long, r = np.linalg.norm(c2 - c1), (arcs[0]["r"] + arcs[1]["r"]) / 2
+    if long < 1e-3 or abs(abs(q.area) - np.pi * r * r - 2 * r * long) > 0.02 * abs(q.area):
+        return None
+    return c1, c2, float(r)
+
+
+def slot(c1, c2, r, like):
+    """An exact slot: the sides are as long as the centres are apart, and touch both arcs. It runs the way the outline `like` does"""
+    d = (c2 - c1) / np.linalg.norm(c2 - c1)
+    n = np.array([d[1], -d[0]])                   # to the right of the way from one centre to the other
+    p = [c1 + r * n, c2 + r * n, c2 - r * n, c1 - r * n]
+    E = [dict(t="line", a=p[0], b=p[1]), dict(t="arc", a=p[1], b=p[2], c=c2, r=r, ccw=True),
+         dict(t="line", a=p[2], b=p[3]), dict(t="arc", a=p[3], b=p[0], c=c1, r=r, ccw=True)]
+    if like.area < 0:
+        E = [dict(e, a=e["b"], b=e["a"], **({"ccw": False} if e["t"] == "arc" else {})) for e in E[::-1]]
+    return type(like)([{k: np.array(v, float) if k in ("a", "b", "c") else v for k, v in e.items()} for e in E], like.raw)
+
+
+def slots(q, other, hair=0.02):
+    """Both ends of a loft between a circle and a slot, or between two slots, drawn alike. The circle becomes two half circles with
+    a hair of straight line in between: a loft joins curve to curve, and from one circle to four curves Fusion has to guess; the
+    walls come out bowed by a fifth of a millimetre (measured in Fusion; half circles alone do not help). Others stay as they are."""
+    A, B = slot_of(q), slot_of(other)
+    if A is None and B is None:
+        return q, other
+    if A is not None and B is not None:
+        d = B[1] - B[0]
+        if (A[1] - A[0]) @ d < 0:
+            A = A[1], A[0], A[2]
+        return slot(*A, q), slot(*B, other)
+    ring, S, full = (q, B, other) if A is None else (other, A, q)
+    if [e["t"] for e in ring.ents] != ["circle"]:
+        return q, other
+    c, r = np.asarray(ring.ents[0]["c"], float), float(ring.ents[0]["r"])
+    if abs(r - S[2]) > 0.05 * r + 0.05:
+        return q, other
+    d = (S[1] - S[0]) / np.linalg.norm(S[1] - S[0]) * hair / 2
+    thin, whole = slot(c - d, c + d, S[2] if abs(r - S[2]) < 0.02 else r, ring), slot(*S, full)
+    return (thin, whole) if A is None else (whole, thin)
+
+
 class Tiles:
     def tool_plane(self, s, z):
         """Recipe plane in the exact coordinate system of a Side."""
@@ -936,12 +983,23 @@ class Tiles:
             if not 0.1 < grown < 1.5 * long or np.abs(box[1] - (box[0] + box[2]) / 2).max() > 0.03 + 0.03 * grown:
                 continue                          # straight walls, or not even
             try:
-                A = curves.drawn(P[0], 1e-3, 0.06)
+                # drawn at a face, where the sketch was, unless its edge is rounded; between the faces there are only blends to see
+                h0, h1, A = hs[0], hs[2], None
+                for face, h, far in ((hi, hi - 0.01, hs[0]), (lo, lo + 0.01, hs[2])):
+                    p = outline(b, h)
+                    if p is None or np.abs(np.r_[p.min(axis=0), p.max(axis=0)] - box[0] - (box[2] - box[0]) * (h - hs[0]) / (hs[2] - hs[0])).max() > 0.05:
+                        continue
+                    A = curves.drawn(p, 1e-3, 0.06)
+                    if A is not None:
+                        h0, h1 = h, far
+                        break
+                if A is None:
+                    A = curves.drawn(P[0], 1e-3, 0.06)
                 if A is None or any(e["t"] not in ("line", "arc", "circle", "spline") for e in A.ents):
                     continue
-                B, ends = follow(A, P[2]), []
+                B, ends = follow(A, P[0] if h1 == hs[0] else P[2]), []
                 for h in (lo, hi):
-                    E = [between(x, y, (h - hs[0]) / (hs[2] - hs[0])) for x, y in zip(A.ents, B)]
+                    E = [between(x, y, (h - h0) / (h1 - h0)) for x, y in zip(A.ents, B)]
                     loop = type(A)(joined(E) if len(E) > 1 else E, None)
                     loop.raw = loop.polygon(0.02)
                     if loop.area * A.area <= 0:
@@ -954,6 +1012,7 @@ class Tiles:
                 if self.register_tool(f, deadline + 1):
                     made += 1
                     seen.append((s, lo, hi))
+                    self.bodies.append(len(self.ready) - 1)
             except (ValueError, RuntimeError, IndexError, TypeError, KeyError, np.linalg.LinAlgError) as exc:
                 trace("plate loft failed", str(exc))
         return made
@@ -1008,12 +1067,14 @@ class Tiles:
                         mid = None if straight else self.tool_loop(R, 0.02)
                         if a is None or e is None or not straight and mid is None:
                             continue
+                        a, e = slots(a, e)
                         f = dict(type="loft", plane=self.tool_plane(s, lo), plane2=self.tool_plane(s, hi), loops=[a], loops2=[e], mids=[], dir=1, distance=hi - lo, on_face=False)
                         if mid is not None:
                             f["mids"] = [dict(plane=self.tool_plane(s, 0.5 * (lo + hi)), loops=[mid])]
                         if self.register_tool(f, deadline):
                             made += 1
                             taken.append((c, lo, hi))
+                            self.bores.append(len(self.ready) - 1)
                     except (ValueError, RuntimeError, IndexError, TypeError, np.linalg.LinAlgError):
                         continue
 
@@ -1224,8 +1285,8 @@ class Tiles:
         end = min(self.until, begun + max(0.0, seconds))
 
         generators = [
-            ("bores", self.add_nozzle_bores, 0.22),
             ("plates", self.add_plate_lofts, 0.22),
+            ("bores", self.add_nozzle_bores, 0.22),
             ("webs", self.add_webs, 0.22),
             ("drafts", self.add_drafts, 0.10),
             ("revolves", self.add_local_revolves, 0.10),
@@ -1234,13 +1295,16 @@ class Tiles:
 
         counts = {}
         allocation = 0.0
+        self.bodies, self.bores = [], []          # what the search is given to start from
 
         try:
             for name, generate, fraction in generators:
                 allocation += fraction
                 deadline = begun + allocation * (end - begun)
+                if name in ("plates", "bores"):   # they make the body and its openings: they get their time even if others were slow
+                    deadline = max(deadline, min(time.time() + 4.0, self.until - 5.0))
 
-                if time.time() >= end:
+                if time.time() >= end and name not in ("plates", "bores"):
                     break
 
                 if time.time() >= deadline:
@@ -1265,4 +1329,10 @@ class Tiles:
             self.__dict__.pop("_native_index", None)
             self.__dict__.pop("_native_count", None)
 
+        first = lambda k: (("ready", k), True)
+        for k in self.bodies[:2]:
+            self.known.append([first(k)])
+            if self.bores:                        # a body between two sketches with the openings that go through it
+                span = lambda j: self.ready[j][3][0].get("distance", 0)
+                self.known.append([first(k)] + [(("ready", j), False) for j in self.bores if abs(span(j) - span(k)) < 0.05][:12])
         return counts

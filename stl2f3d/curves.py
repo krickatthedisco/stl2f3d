@@ -951,6 +951,105 @@ def rounded(E, near=0.03):
     return E
 
 
+def to_chain(Q, C):
+    """How far each point lies from an open run of short lines"""
+    a, b = C[:-1], C[1:]
+    d = b - a
+    t = np.clip(((Q[:, None] - a) * d).sum(2) / ((d ** 2).sum(1) + 1e-18), 0, 1)
+    return np.sqrt((((a + t[..., None] * d) - Q[:, None]) ** 2).sum(2).min(1))
+
+
+def bends(E, near=0.045):
+    """A bend from one straight side into another is a rounded corner, or two of them where it swings to and fro: arcs, tangent to
+    the sides and to each other, take the place of a spline that says no more than that"""
+    from scipy.optimize import least_squares
+    E = [dict(e) for e in E]
+    unit = lambda w: np.array([np.cos(w), np.sin(w)])
+
+    def corner(p, u, q, v):
+        """Where two lines meet, and by how much the way turns there"""
+        det = u[0] * v[1] - u[1] * v[0]
+        if abs(det) < 1e-6:
+            return None
+        w = q - p
+        return p + (w[0] * v[1] - w[1] * v[0]) / det * u, float(np.arctan2(det, u @ v))
+
+    def arc(X, u, v, turn, r):
+        m = r * np.tan(abs(turn) / 2)
+        a, b = X - m * u, X + m * v
+        return dict(t="arc", a=a, b=b, c=a + np.sign(turn) * r * rot(u), r=float(r), ccw=bool(turn > 0)), m
+
+    def run(e):
+        w0, sweep = L2.arc_angles(e)
+        w = w0 + sweep * np.linspace(0, 1, 15)
+        return e["c"] + e["r"] * np.c_[np.cos(w), np.sin(w)]
+
+    for i in range(len(E)):
+        e, A, B = E[i], E[i - 1], E[(i + 1) % len(E)]
+        if e["t"] != "spline" or A["t"] != "line" or B["t"] != "line" or A is B:
+            continue
+        a0, a1, b0, b1 = (np.asarray(x, float) for x in (A["a"], A["b"], B["a"], B["b"]))
+        if min(np.linalg.norm(a1 - a0), np.linalg.norm(b1 - b0)) < 0.05:
+            continue
+        u, v = (a1 - a0) / np.linalg.norm(a1 - a0), (b1 - b0) / np.linalg.norm(b1 - b0)
+        Q = spline_curve(np.asarray(e["pts"], float), 6)
+        d = np.diff(Q, axis=0)
+        w = np.unwrap(np.r_[np.arctan2(u[1], u[0]), np.arctan2(d[:, 1], d[:, 0])])
+        size = float(np.linalg.norm(np.ptp(Q, axis=0)))
+        found = None
+        X = corner(a0, u, b0, v)
+        if X is not None and 0.15 < abs(X[1]) < 2.9:                            # one corner
+            m = (np.linalg.norm(X[0] - Q[0]) + np.linalg.norm(X[0] - Q[-1])) / 2
+
+            def off(x):
+                g, k = arc(X[0], u, v, X[1], abs(x[0]) + 1e-3)
+                return to_chain(Q, np.vstack([a0, run(g), b1]))
+
+            x = least_squares(off, [m / np.tan(abs(X[1]) / 2)], x_scale=[size], max_nfev=30).x
+            g, k = arc(X[0], u, v, X[1], abs(x[0]) + 1e-3)
+            if off(x).max() < near and (g["a"] - a0) @ u > 0.01 and (b1 - g["b"]) @ v > 0.01:
+                found = [g]
+        if found is None:                                                       # two, one way and then the other
+            k = int(np.argmax(np.abs(w - np.linspace(w[0], w[-1], len(w)))))
+
+            def chain(x):
+                n = unit(x[0])
+                p = Q[min(k, len(Q) - 1)] + x[1] * rot(n)
+                X1, X2 = corner(a0, u, p, n), corner(p, n, b0, v)
+                if X1 is None or X2 is None:
+                    return None
+                (g, m1), (h, m2) = arc(X1[0], u, n, X1[1], abs(x[2]) + 1e-3), arc(X2[0], n, v, X2[1], abs(x[3]) + 1e-3)
+                return g, h, float((X2[0] - X1[0]) @ n) - m1 - m2, X1[1], X2[1]
+
+            def off2(x):
+                c = chain(x)
+                if c is None:
+                    return np.full(len(Q) + 1, size)
+                g, h, rest = c[:3]
+                return np.r_[to_chain(Q, np.vstack([a0, run(g), run(h), b1])), 3 * min(rest, 0)]
+
+            try:
+                n = unit(w[k])
+                X1, X2 = corner(a0, u, Q[min(k, len(Q) - 1)], n), corner(Q[min(k, len(Q) - 1)], n, b0, v)
+                r1, r2 = (np.linalg.norm(q - x[0]) / np.tan(abs(x[1]) / 2) for q, x in ((Q[0], X1), (Q[-1], X2)))
+                x = least_squares(off2, [w[k], 0.0, r1, r2], x_scale=[0.1, 0.1 * size, size, size], max_nfev=60).x
+                g, h, rest, t1, t2 = chain(x)
+            except (TypeError, ValueError, ZeroDivisionError):
+                continue
+            if t1 * t2 < 0 and off2(x)[:-1].max() < near and rest > -0.02 and min(abs(t1), abs(t2)) > 0.1 and \
+                    (g["a"] - a0) @ u > 0.01 and (b1 - h["b"]) @ v > 0.01:
+                if rest > 0.05:
+                    found = [g, dict(t="line", a=g["b"].copy(), b=h["a"].copy()), h]
+                else:                             # they touch
+                    p = (g["b"] + h["a"]) / 2
+                    g["b"], h["a"] = p.copy(), p.copy()
+                    found = [g, h]
+        if found:
+            E[i] = found
+            A["b"], B["a"] = found[0]["a"].copy(), found[-1]["b"].copy()
+    return [f for e in E for f in (e if isinstance(e, list) else [e])]
+
+
 def price(q):
     return sum(PRICE.get(e["t"], 2.6) for e in q.ents)
 
@@ -1019,6 +1118,13 @@ def drawn(P, tol, near=0.045):
     if best is None:
         return None
     q = best[1]
+    if any(e["t"] == "spline" for e in q.ents):
+        try:
+            q2 = Loop(bends(q.ents, near), A)
+            if two_way(q2, A) < near and abs(q2.area - area2(A)) < 0.02 * abs(area2(A)) + 0.02 * chord:
+                q = q2
+        except (ValueError, RuntimeError, IndexError, KeyError, TypeError, ZeroDivisionError, FloatingPointError, np.linalg.LinAlgError):
+            pass
     if not way:                                   # the way it was
         q = Loop([turned(e) for e in q.ents[::-1]], P)
     return Loop(q.ents, P)

@@ -666,7 +666,7 @@ def model(rec, m, tol, pick=0, patience=120, pool=()):
     for feats in pool:
         z.offer(feats, True)
     if patience > 25:
-        z.enrich(min(12.0, 0.12 * patience))
+        z.enrich(min(15.0, 0.16 * patience))
     trace("  %d ready steps, %.1f s" % (len(z.ready), time.time() - t0))
     if not z.sides and not z.ready:
         return None

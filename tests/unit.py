@@ -1,6 +1,6 @@
 """Quick checks of what needs neither CAD nor Fusion: reading files, meshes, handing meshes to workers, gears, the order
 in which histories are tried. Run: python tests/unit.py"""
-import argparse, io, os, pickle, subprocess, sys, tempfile, zipfile
+import argparse, io, os, pickle, subprocess, sys, tempfile, time, zipfile
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import numpy as np
 import manifold3d as md
@@ -561,6 +561,61 @@ def test_one_curve_for_many_facets():
             q = curves.drawn(Q, 1e-3)
             have = {k: sum(e["t"] == k for e in q.ents) for k in {e["t"] for e in q.ents}}
             assert have == kinds and curves.two_way(q, Q) < 0.045 and q.area * mesh.area2(Q) > 0, (have, kinds)
+
+
+def test_circle_to_slot():
+    """Both ends of such a loft are drawn alike, whichever comes first and whichever way they run; anything else is left alone"""
+    from stl2f3d import tiles
+    from stl2f3d.loops import Loop
+    ring = Loop([dict(t="circle", c=np.array([1.0, 2.0]), r=4.25, ccw=True)], None)
+    for way in (1, -1):
+        c1, c2 = np.array([-3.0, 2.0]), np.array([-3.0 + way * 8.0, 2.0])
+        long = tiles.slot(c1, c2, 4.25, ring)
+        assert abs(long.area - (np.pi * 4.25 ** 2 + 2 * 4.25 * 8)) < 0.1 and np.allclose(tiles.slot_of(long)[2], 4.25)
+        for a, b in ((ring, long), (long, ring)):
+            p, q = tiles.slots(a, b)
+            thin = p if a is ring else q
+            assert [e["t"] for e in p.ents] == [e["t"] for e in q.ents] and len(p.ents) == 4 and abs(thin.area - ring.area) < 0.2
+            for e, f in zip(p.ents, q.ents):      # every curve goes to its like
+                d, g = np.asarray(e["b"]) - e["a"], np.asarray(f["b"]) - f["a"]
+                assert d @ g > 0
+    box = Loop([dict(t="line", a=np.array(a, float), b=np.array(b, float)) for a, b in (((0, 0), (9, 0)), ((9, 0), (9, 9)), ((9, 9), (0, 9)), ((0, 9), (0, 0)))], None)
+    assert tiles.slots(ring, box) == (ring, box)
+
+
+def test_bends_are_arcs():
+    """A rounded corner, and a swing to and fro, between straight sides: arcs, not splines"""
+    from stl2f3d import curves
+    w = lambda a, b, n=14: np.radians(np.linspace(a, b, n))
+    path = [[0, 0], [20, 0]] + [[20 + 6 * np.cos(t), 6 + 6 * np.sin(t)] for t in w(-90, 0)] + [[30 - 4 * np.cos(t), 9 + 4 * np.sin(t)] for t in w(0, 90)] + \
+        [[45, 13], [45, 30], [0, 30]]
+    P = np.array(path, float)
+    mid = [dict(t="line", a=P[0], b=P[1]), dict(t="spline", pts=np.vstack([P[2:16], P[16:30]])), dict(t="line", a=P[29], b=P[30]),
+           dict(t="line", a=P[30], b=P[31]), dict(t="line", a=P[31], b=P[32]), dict(t="line", a=P[32], b=P[0])]
+    got = [e for e in curves.bends(mid) if e["t"] != "line"]
+    assert [e["t"] for e in got] == ["arc", "arc"] and abs(got[0]["r"] - 6) < 0.1 and abs(got[1]["r"] - 4) < 0.1, [(e["t"], e.get("r")) for e in got]
+
+
+def test_two_sketches_and_a_loft():
+    """A plate that widens evenly is found as one loft over its whole height, with the openings that widen too"""
+    import manifold3d as md
+    from stl2f3d import puzzle, verify
+    w = np.linspace(0, 2 * np.pi, 48, endpoint=False)
+    corner = lambda x, y, a: [[x + 3 * np.cos(t), y + 3 * np.sin(t)] for t in np.radians(np.linspace(a, a + 90, 9))]
+    plate = md.CrossSection([np.array(corner(17, 9, 0) + corner(-17, 9, 90) + corner(-17, -9, 180) + corner(17, -9, 270))])
+    hole = md.CrossSection([np.c_[4 * np.cos(w), 4 * np.sin(w)]])
+    solid = plate.extrude(5, scale_top=(1.1, 1.05)) - hole.extrude(5.002, scale_top=(1.6, 1.6)).translate((-6, 0, -0.001))
+    solid = solid + md.Manifold.cube((4, 30, 3), True).translate((12, 0, 6.4))       # a bar on top hides the upper face from a look at the ends
+    q = solid.to_mesh64()
+    m = mesh.Mesh(np.asarray(q.vert_properties)[:, :3], np.asarray(q.tri_verts).astype(int))
+    z = puzzle.Puzzle(m, time.time() + 60, 1e-3, 0)
+    z.library()
+    z.enrich(20)
+    assert len(z.bodies) >= 1 and z.known, "no body between two sketches"
+    f = z.ready[z.bodies[0]][3][0]
+    H = verify.simulate([dict(f, op="new", body=0)], 1)[0]
+    full = plate.extrude(5, scale_top=(1.1, 1.05)).volume()
+    assert f["type"] == "loft" and abs(f["distance"] - 5) < 0.05 and abs(H.volume() - full) < 0.006 * full, (f["distance"], H.volume(), full)
 
 
 def test_radius_from_the_corners():
