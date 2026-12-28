@@ -754,6 +754,14 @@ def pooled(args, results, picks, patience, log):
 PIECED = [("puzzle", 1), ("=puzzle", 1), ("puzzle", 2), ("puzzle", 3), ("=puzzle", 2), ("puzzle", 4)]
 
 
+def much_alike(a, b):
+    """Two histories Fusion would make the same of: as many steps of each kind, and as right"""
+    from collections import Counter
+    kinds = lambda r: Counter((f["type"], f.get("op")) for f in r["features"] if f["type"] not in ("fillet", "chamfer"))
+    off = lambda r: (r["deviation"] or dict(within=0))["within"]
+    return abs(off(a) - off(b)) < 0.004 and sum(((kinds(a) - kinds(b)) + (kinds(b) - kinds(a))).values()) <= 1
+
+
 def round_bar(r):
     """Does this history start with a circle led along a line, and is the part mostly that? (r: result of attempt())"""
     f = next((f for f in r[2] if f["type"] not in ("fillet", "chamfer")), None)
@@ -1003,7 +1011,10 @@ def _history(m, path, unit_name, max_angle, limit, R, warnings, log, budget, hin
     won = (start if not k else more[k - 1]) if k < 100 else (*way, k - 100)
     spare = found[1:3] + [x for x in found[3:] if x[1] == 0]        # the plain first one stays in reach
     spare += sorted((x for x in done if x[2][0]["deviation"] and not any(x[2] is q[2] for q in spare)), key=lambda x: x[0])[:3]
-    rec["alternatives"] = rec.get("alternatives", []) + [x[2][0] for x in spare]
+    rec["alternatives"] = rec.get("alternatives", [])
+    for x in spare:                               # the pieced ones often come to the same from several starts
+        if not any(much_alike(x[2][0], o) for o in [rec] + rec["alternatives"]):
+            rec["alternatives"].append(x[2][0])
     for o in rec["alternatives"]:
         o.pop("alternatives", None)
     return rec, m, feats, won

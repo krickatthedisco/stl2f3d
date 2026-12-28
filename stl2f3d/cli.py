@@ -561,7 +561,7 @@ class Ways:
             return None
         if self.tried >= 2 and self.best[0] < 0.8:    # nowhere near: another order will not save it, another history might
             left = [h for h in left if self.score[h] is None]
-            if not left:
+            if not left or sum(s is not None for s in self.score) > 2:       # three that are nowhere near: that is how it is
                 return None
         # give up when nothing has helped for a while, sooner the further off it is
         if self.idle >= (6 if self.best[0] > 0.995 else 4 if self.best[0] > 0.95 else 2) and all(s is not None for s in self.score[:3]):
