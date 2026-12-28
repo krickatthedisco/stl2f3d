@@ -321,6 +321,10 @@ The two halves talk through a job folder, `%USERPROFILE%\.stl2f3d`. Nothing is s
   opening is what it leaves: the walls of an opening are new and face each other.
 - Every outline is drawn by several curve fitters, and the plainest drawing that stays within 0.05 mm everywhere is taken. The rounded
   corners of an outline are arcs in its sketch; fillets are for edges.
+- A body whose outline grows evenly from one flat face to another is two sketches and a loft, and so is an opening that changes from
+  a circle to a slot. Both sketches are drawn with the same curves in the same order, and with few points: Fusion's lofts twist
+  or waver otherwise, even where the sketches look perfect.
+- Radii are measured on the corners of the mesh, which lie on the true surface; its triangles cut across.
 - Then the best of all of them is put together. Thousands of points are placed a hair inside and a hair outside the
   surface, and each asks only one question: is it in the part? To a step a designer could take (any outline seen at any
   height from any side, any step one of the other ways has found) that is a pattern of yes and no, and a history is a
@@ -389,7 +393,8 @@ The solid modelling outside Fusion is done by [Manifold](https://github.com/elal
 
 The program was written with Claude Code. OpenAI's Codex wrote most of `tube_hull.py`, `slits.py` and `tiles.py` and parts of `curves.py`, and audited
 all of it; searching a history backwards, over what still has to be explained, was its idea. Google's Gemini wrote part of `curves.py` and
-audited it as well, and ChatGPT reviewed it.
+audited it as well, looked up how experienced users build things in Fusion (the few points for lofted wing sections come from there), and
+ChatGPT reviewed it.
 
 ## Not affiliated
 
