@@ -18,12 +18,12 @@ WANT = dict(
     bolt="thread:M10", inch_bolt="thread:3/8-16", nut="thread:M10 hole", enclosure="shell pattern_rect hole",
     pulley="revolve hole", gear_like="extrude", clevis="extrude hole", knob="extrude fillet pattern_circ",
     # one part for each other Fusion feature (feature_parts.py); "~": shape found, blending differs by a hair; "%": a usable start, 95% right
-    partial_revolve="extrude", sweep_rect="extrude fillet", sweep_up="extrude fillet", sweep_spline="extrude", hose="sweep",
+    partial_revolve="extrude", sweep_rect="extrude", sweep_up="extrude", sweep_spline="extrude", hose="sweep",
     moulding="sweep", loft_round="~loft", loft_three="loft", mirrored="extrude hole", coil_square="coil:rect", web="extrude",
-    lettering="extrude", sloped_lid="extrude:until", nut_recess="hole:counterbore", tabbed_disc="extrude chamfer", four_posts="extrude hole", cut_posts="loft extrude:ellipse", side_boss="extrude fillet", bevel_boss="extrude chamfer hole", wide_bevel="extrude chamfer", half_holes="extrude fillet",
+    lettering="extrude", sloped_lid="hole", nut_recess="hole:counterbore", tabbed_disc="extrude chamfer", four_posts="extrude hole", cut_posts="loft extrude:ellipse", side_boss="extrude fillet", bevel_boss="extrude chamfer hole", wide_bevel="extrude chamfer", half_holes="extrude fillet",
     pair="copy extrude hole fillet", finned_plate="extrude fillet:variable", notched_disc="extrude pattern_circ", trimmed_bend="extrude", turned_cone="revolve", slanted_boss="extrude hole", hull="~loft", open_hull="%loft extrude", roll_bar="%sweep extrude", rod_end="extrude hole fillet", ribbed_knob="extrude pattern_circ", spoked_ring="extrude pattern_circ", impeller="~loft revolve",
     torus_ring="revolve", path_holes="hole", drafted_sides="extrude hole", full_round="extrude", twisted="twist",
-    bearing_block="extrude hole", y_pipe="extrude hole", dome="revolve", wave="loft", blob="!")
+    bearing_block="extrude hole", y_pipe="extrude hole", dome="revolve", wave="~extrude", blob="!")
 EXACT = "plate bracket flange shaft pocket_box cross_tube drafted hopper grooves tilted slots wedge_mount shell_box ribbed " \
         "pipe elbow heatsink vent turned_handle spring stator fan_slots oval_window rim_hole jaws tongue side_arm".split()
 

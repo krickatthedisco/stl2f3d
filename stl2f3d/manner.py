@@ -62,6 +62,8 @@ def chopped(feats, volume, bodies=1):
         for g in copy.values():
             if g.get("of"):
                 g["of"] = [copy.get(id(q), q) for q in g["of"]]
+        # a notch that goes all round a rim is a design of its own, however much of the rim it takes
+        repeated = {id(q) for g in copy.values() if g["type"].startswith("pattern") for q in g["of"]}
         H, before = None, []
         for f in copy.values():
             k = f["type"]
@@ -75,7 +77,7 @@ def chopped(feats, volume, bodies=1):
             if not G:
                 break
             G = G[0]
-            seeds = [q for q in f.get("of") or [f] if q.get("op") == "cut" and q["type"] not in ("hole", "shell")]
+            seeds = [q for q in f.get("of") or [f] if q.get("op") == "cut" and q["type"] not in ("hole", "shell") and id(q) not in repeated]
             if H is not None and seeds:
                 axes = [q["axis"] if q["type"] == "revolve" else q["plane"]["n"] for q in seeds if q["type"] == "revolve" or "plane" in q]
                 got = [removed(H, G, n, max(abs(volume), 1e-9)) for n in {tuple(np.round(np.abs(a), 4)): a for a in axes}.values()]
@@ -240,14 +242,19 @@ def into_sketch(feats, few=8, kinds=1):
     for (h, i), L in work.items():
         g = new[h]
         E = [dict(x) for x in g["loops"][i].ents]
-        for k, f, e in sorted(L, key=lambda x: -x[0]):      # from the back, so that the numbers of the others stay
+        done = {}
+        for k, f, e in sorted(L, key=lambda x: (-x[0], -x[1]["size"])):      # from the back, so that the numbers of the others stay
             if id(e) in gone:
+                continue
+            if k in done:                         # another mark on the same corner: of the same rounding, or it stays
+                if abs(done[k] - f["size"]) < 0.02 + 0.05 * f["size"]:
+                    gone.add(id(e))
                 continue
             F = [dict(x) for x in E]
             F = round_corner(F, k, f["size"]) if f["type"] == "fillet" else bevel_corner(F, k, f["size"], f["size2"]) if abs(f["size"] - f["size2"]) < 1e-6 else None
             if F is None:
                 continue
-            E = F
+            E, done[k] = F, f["size"]
             gone.add(id(e))
         q = Loop(E, None)
         q.raw = q.polygon(0.05)

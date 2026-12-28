@@ -762,6 +762,24 @@ def much_alike(a, b):
     return abs(off(a) - off(b)) < 0.004 and sum(((kinds(a) - kinds(b)) + (kinds(b) - kinds(a))).values()) <= 1
 
 
+def redrawn(feats, tol):
+    """Sketches that stray from the outline they were drawn after, or take many curves for it, are drawn once more"""
+    from . import curves
+    for f in feats:
+        if f["type"] != "extrude":
+            continue
+        for i, q in enumerate(f["loops"]):
+            if q.raw is None or len(q.raw) < 8 or len(q.ents) < 2 and q.ents[0]["t"] != "spline":
+                continue
+            P = np.asarray(q.raw, float)
+            off = curves.two_way(q, P)            # sharp corners that are rounded by a fillet later are meant to be off
+            if not 0.045 < off < 0.4 and len(q.ents) < 14 or any(b["type"] in ("fillet", "chamfer") and b.get("vertical") for b in feats) and off >= 0.045:
+                continue
+            new = curves.drawn(P, tol, 0.03)
+            if new is not None and curves.price(new) <= curves.price(q) + (1.5 if off > 0.045 else -2) and np.sign(new.area) == np.sign(q.area):
+                f["loops"][i] = new
+
+
 def round_bar(r):
     """Does this history start with a circle led along a line, and is the part mostly that? (r: result of attempt())"""
     f = next((f for f in r[2] if f["type"] not in ("fillet", "chamfer")), None)
@@ -1037,7 +1055,7 @@ def loss(within, steps, right, worst=9.0):
     (worst), nothing is missing either: then the way it is made counts for more."""
     if right:
         return min(17.9, 0.3 * min(steps, 55) + 0.02 * max(0, steps - 55))
-    return 100 * (1 - within) + 0.3 * steps + (4 if worst < 0.35 and within > 0.985 else 18)
+    return 100 * (1 - within) + 0.3 * steps + (8 if worst < 0.35 and within > 0.985 else 18)
 
 
 def rate(rec, limit):
@@ -1385,6 +1403,7 @@ def attempt(m, path, unit_name, max_angle, limit, R, warnings, mode, pick, tell,
         r.name()
     else:
         feats = dress_up_last(r.run())
+        redrawn(feats, r.tol)
     numbers.share(feats)
     if tell is not None:
         full, bodies = r.full, r.bodies
