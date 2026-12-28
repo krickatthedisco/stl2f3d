@@ -946,11 +946,11 @@ def _history(m, path, unit_name, max_angle, limit, R, warnings, log, budget, hin
                     ("=hand", 1), ("hull", 1), ("=story", 0), ("shell", 0)] + [("!first", 0)] * (len(m.F) > THIN)
             ways = [w for w in ways if w not in tried]
             tried |= set(ways)
-            both = [(rate(r[0], limit), k, r) for k, r in enumerate(search(args, ways, left((0.55 if len(m.F) > THIN else 0.5) * budget))) if r is not None]
+            both = [(rate(r[0], limit), k, r) for k, r in enumerate(search(args, ways, left((0.66 if len(m.F) > THIN else 0.6) * budget))) if r is not None]
             if not both:
                 raise RuntimeError("no history found in time; this looks like a sculpted shape")
             if min(x[0] for x in both)[1]:        # not there yet: put the best steps of all of them together
-                for w, r in pooled(args, [x[2] for x in both], PIECED, left(0.25 * budget), log):
+                for w, r in pooled(args, [x[2] for x in both], PIECED, left(0.22 * budget), log):
                     both.append((rate(r[0], limit), len(ways), r))
                     ways.append(w)
             both = bars_first(both)
@@ -1071,9 +1071,9 @@ def rate(rec, limit):
 
 
 BUDGET = int(os.environ.get("STL2F3D_THINK") or 400)          # seconds for one part, all attempts together
-SKINS = dict(wing=lambda r, m, tol, pick: wings.wing(r, m, tol, pick, min(300, 0.5 * BUDGET)), shell=lambda r, m, tol, pick: shells.shell(r, m, tol, pick, min(200, 0.33 * BUDGET)), blades=lambda r, m, tol, pick: blades.impeller(r, m, tol),
+SKINS = dict(wing=lambda r, m, tol, pick: wings.wing(r, m, tol, pick, min(300, 0.45 * BUDGET)), shell=lambda r, m, tol, pick: shells.shell(r, m, tol, pick, min(200, 0.33 * BUDGET)), blades=lambda r, m, tol, pick: blades.impeller(r, m, tol),
              rods=lambda r, m, tol, pick: rods.rods(r, m, tol), hand=lambda r, m, tol, pick: hand.model(r, m, tol, pick, min(300, 0.4 * BUDGET)),
-             hull=lambda r, m, tol, pick: tube_hull.tube_hull(r, m, tol, pick, min(400, 0.55 * BUDGET)), puzzle=lambda r, m, tol, pick: puzzle.model(r, m, tol, pick, min(300, 0.35 * BUDGET, r.end - time.time()), r.pool), story=retell.outright)
+             hull=lambda r, m, tol, pick: tube_hull.tube_hull(r, m, tol, pick, min(400, 0.48 * BUDGET)), puzzle=lambda r, m, tol, pick: puzzle.model(r, m, tol, pick, min(300, 0.35 * BUDGET, r.end - time.time()), r.pool), story=retell.outright)
 
 
 def quiet(*a):
