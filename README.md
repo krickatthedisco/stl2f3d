@@ -295,6 +295,8 @@ if you may share it.
 | `stl2f3d/twins.py` | Bodies that are mirror images or copies of each other |
 | `stl2f3d/hand.py` | Builds a history the way a person does: a first body, then whatever step mends most, and at the end every step that is not needed is dropped again |
 | `stl2f3d/puzzle.py`, `tiles.py` | Searches whole histories at once, with the steps of all the others to choose from (see below) |
+| `stl2f3d/manner.py` | Judges how a history is made: built up or chopped off, corners in the sketch, bosses before openings |
+| `stl2f3d/curves.py` | One arc or spline where the mesh has many short lines |
 | `stl2f3d/shells.py`, `skins.py`, `blades.py`, `rods.py`, `tube_hull.py` | Lofted skins and hollows; hubs with blades; round bars led along their centre line; hulls with flanges, decks and forks |
 | `stl2f3d/toothed.py`, `hardware.py`, `helix.py` | Gears, pulleys, sprockets and knobs; names of bought parts; threads and coils |
 | `stl2f3d/slits.py` | Hair-thin slits of parts made for vase mode |
@@ -313,6 +315,12 @@ The two halves talk through a job folder, `%USERPROFILE%\.stl2f3d`. Nothing is s
   program works out others side by side (another build direction, cutting the solid into
   blocks that are each drawn from their best side, treating leftovers differently), checks
   each against the mesh and keeps the simplest one that fits.
+- A part is built up, not chopped out of a block: outlines are sketched with their curves and extruded, one on top of or
+  beside the other; then come holes, pockets and slots, then the edges are rounded. A cut that trims the outside of what was
+  made before costs a history as much as two percent of the surface being wrong, and more the more it throws away. What tells it from an
+  opening is what it leaves: the walls of an opening are new and face each other.
+- Every outline is drawn by several curve fitters, and the plainest drawing that stays within 0.05 mm everywhere is taken. The rounded
+  corners of an outline are arcs in its sketch; fillets are for edges.
 - Then the best of all of them is put together. Thousands of points are placed a hair inside and a hair outside the
   surface, and each asks only one question: is it in the part? To a step a designer could take (any outline seen at any
   height from any side, any step one of the other ways has found) that is a pattern of yes and no, and a history is a
@@ -379,8 +387,9 @@ Much of this has been thought about before. These helped; only ideas were taken,
 
 The solid modelling outside Fusion is done by [Manifold](https://github.com/elalish/manifold).
 
-The program was written with Claude Code. OpenAI's Codex wrote most of `tube_hull.py` and `slits.py` and audited all of it; searching a history
-backwards, over what still has to be explained, was its idea. Gemini and ChatGPT reviewed it.
+The program was written with Claude Code. OpenAI's Codex wrote most of `tube_hull.py`, `slits.py` and `tiles.py` and parts of `curves.py`, and audited
+all of it; searching a history backwards, over what still has to be explained, was its idea. Google's Gemini wrote part of `curves.py` and
+audited it as well, and ChatGPT reviewed it.
 
 ## Not affiliated
 
