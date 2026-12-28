@@ -23,7 +23,10 @@ WANT = dict(
     lettering="extrude", sloped_lid="hole", nut_recess="hole:counterbore", tabbed_disc="extrude chamfer", four_posts="extrude hole", cut_posts="loft extrude:ellipse", side_boss="extrude fillet", bevel_boss="extrude chamfer hole", wide_bevel="extrude chamfer", half_holes="extrude fillet",
     pair="copy extrude hole fillet", finned_plate="extrude fillet:variable", notched_disc="extrude pattern_circ", trimmed_bend="extrude", turned_cone="revolve", slanted_boss="extrude hole", hull="~loft", open_hull="%loft extrude", roll_bar="%sweep extrude", rod_end="extrude hole fillet", ribbed_knob="extrude pattern_circ", spoked_ring="extrude pattern_circ", impeller="~loft revolve",
     torus_ring="revolve", path_holes="hole", drafted_sides="extrude hole", full_round="extrude", twisted="twist",
-    bearing_block="extrude hole", y_pipe="extrude hole", dome="revolve", wave="~extrude", blob="!")
+    bearing_block="extrude hole", y_pipe="extrude hole", dome="revolve", wave="~extrude", blob="!",
+    # what repeats all the way round (relief_parts.py)
+    knurl_straight="revolve pattern_circ", knurl_diamond="revolve twist pattern_circ", tyre_blocks="revolve extrude pattern_circ",
+    tyre_chevron="revolve extrude pattern_circ")
 EXACT = "plate bracket flange shaft pocket_box cross_tube drafted hopper grooves tilted slots wedge_mount shell_box ribbed " \
         "pipe elbow heatsink vent turned_handle spring stator fan_slots oval_window rim_hole jaws tongue side_arm".split()
 

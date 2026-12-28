@@ -205,7 +205,10 @@ def blocks(skin, row, core, hull, tol):
         lump = max(lump.decompose(), key=lambda q: q.volume(), default=None)
         if lump is None or lump.volume() < 0.01:
             continue
-        got = one_block(skin, lump, body, core, tol)
+        around = md.CrossSection([np.array([(0, 0)] + [(far * np.cos(mid + k * half), far * np.sin(mid + k * half)) for k in (-3, -1.5, 0, 1.5, 3)])]) \
+            if 3 * half < 1.3 else None           # only the piece of the body next to it matters
+        near = body if around is None else body ^ around.extrude(skin.z1 - skin.z0 + 2).translate((0, 0, skin.z0 - 1))
+        got = one_block(skin, lump, near, core, tol)
         if got is not None:
             out.append((got[0], got[1] * N, lump.volume() * N))
     return out
@@ -221,7 +224,11 @@ def one_block(skin, lump, body, core, tol):
     c = X.mean(axis=1)
     c = (c * a[:, None]).sum(axis=0) / a.sum()
     out = np.array([c[0], c[1], 0.0])
-    out /= np.linalg.norm(out)
+    far = np.linalg.norm(out)
+    out /= far
+    side = lambda r: within(core, np.array([[r, c[2]]]))[0]
+    if side(far + 0.8 * np.ptp(V @ out)) and not side(far - 0.8 * np.ptp(V @ out)):
+        out = -out                                # it stands on the inside of a ring, and points to the axis
     up = np.array([0.0, 0.0, 1.0])
     # its top looks outward: the biggest flat bit of it says how the block stands; else straight out, or as the skin lies there
     n = w / (a[:, None] + 1e-15)
@@ -338,13 +345,18 @@ def grooves(skin, row, core, hull, tol):
         P = notch(skin, row, t, z0, z1, r0, r1)
         if P is None:
             return []
-        o = np.array([0.0, 0.0, z0])
-        pl = dict(n=[0.0, 0.0, 1.0], u=[1.0, 0.0, 0.0], v=[0.0, 1.0, 0.0], o=o.tolist(), offset=z0)
+        # where the body ends, the groove runs out through its face: ending right on it, a skin would be left over
+        room = lambda z: not within(hull, np.array([[r0 + s * (r1 - r0), z] for s in (0.1, 0.5, 0.9)])).any()
+        low, high = 0.5 * room(z0 - 0.06), 0.5 * room(z1 + 0.06)
+        c, s = np.cos(-t * low), np.sin(-t * low)
+        P = P @ np.array([[c, s], [-s, c]])
+        a, b = z0 - low, z1 + high
+        pl = dict(n=[0.0, 0.0, 1.0], u=[1.0, 0.0, 0.0], v=[0.0, 1.0, 0.0], o=[0.0, 0.0, a], offset=a)
         q = Loop([dict(t="line", a=P[i], b=P[(i + 1) % len(P)]) for i in range(len(P))], P)
-        f = dict(op="cut", loops=[q], plane=pl, dir=1, distance=float(z1 - z0), on_face=False, body=0)
-        deg = float(np.degrees(t * (z1 - z0)))
+        f = dict(op="cut", loops=[q], plane=pl, dir=1, distance=float(b - a), on_face=False, body=0)
+        deg = float(np.degrees(t * (b - a)))
         if t:
-            f.update(type="twist", angle=round(deg, 2) if abs(deg - round(deg, 1)) < 0.03 else round(deg, 4), center=[0.0, 0.0, z0])
+            f.update(type="twist", angle=round(deg, 2) if abs(deg - round(deg, 1)) < 0.03 else round(deg, 4), center=[0.0, 0.0, a])
         else:
             f["type"] = "extrude"
         out.append(f)
@@ -394,11 +406,20 @@ def notch(skin, row, t, z0, z1, r0, r1):
 def how_wrong(skin, row, base, feats):
     """Volume that the features of a row get wrong within it"""
     from .verify import simulate
-    ring = row["area"].offset(0.02, md.JoinType.Miter, 4.0).revolve(max(180, 6 * row["n"]))
+    # asked at points spread over the row: whole volumes taken from each other take a hundred times as long
+    rng = np.random.default_rng(7)
+    lo, hi = row["lo"], row["hi"]
+    P = lo + rng.random((60000, 2)) * (hi - lo)
+    P = P[(rng.random(len(P)) * hi[0] < P[:, 0]) & within(row["area"], P)][:6000]
+    if not len(P):
+        return 0.0
+    w = rng.random(len(P)) * 2 * np.pi
+    P = np.c_[P[:, 0] * np.cos(w), P[:, 0] * np.sin(w), P[:, 1]]
     whole = [f for g in feats for f in (g, dict(type="pattern_circ", of=[g], axis=[0.0, 0.0, 1.0], point=[0.0, 0.0, 0.0], count=row["n"], body=0))]
     H = simulate(whole, 1, start=[base.revolve(max(180, 6 * row["n"]))])[0]
-    A, B = skin.own ^ ring, H ^ ring
-    return (A - B).volume() + (B - A).volume()
+    full = lambda s: np.abs(np.asarray(s.winding_number(P))) > 0.5
+    middle = float(np.hypot(P[:, 0], P[:, 1]).mean())
+    return float((full(skin.own) != full(H)).mean() * row["area"].area() * 2 * np.pi * middle)
 
 
 def relief(r, m, tol, pick=0, patience=60.0):
@@ -434,7 +455,7 @@ def relief(r, m, tol, pick=0, patience=60.0):
         # blocks that stand on the core, or grooves in the hull? Both are drawn, and the one that comes closer is taken
         full = core + (q["area"].offset(1.5 * film, md.JoinType.Miter, 4.0) ^ hull)
         nothing = min(how_wrong(skin, q, core, []), how_wrong(skin, q, full, []))
-        up = [f for f, wrong, all_of in blocks(skin, q, core, hull, tol) if wrong < 0.45 * all_of] if q["fill"] < 0.85 else []
+        up = [f for f, wrong, all_of in blocks(skin, q, core, hull, tol) if wrong < 0.3 * all_of] if q["fill"] < 0.85 else []
         with_blocks = how_wrong(skin, q, core, up) if up else 1e9
         down = grooves(skin, q, core, hull, tol) if q["fill"] > 0.12 and with_blocks > 0.03 * nothing else []
         with_grooves = how_wrong(skin, q, full, down) if down else 1e9
@@ -465,14 +486,19 @@ def relief(r, m, tol, pick=0, patience=60.0):
                   axis2d=[[0.0, skin.z0 + float(c @ a)], [0.0, skin.z1 + float(c @ a)]],
                   plane=dict(n=n.tolist(), u=skin.e.tolist(), v=a.tolist(), o=origin.tolist(), offset=float(origin @ n)))]
     for q, fs in stands + cuts:
+        # what it is, for the timeline
+        inner = not within(core, np.array([[max(q["lo"][0] - 0.3, 1e-3), (q["lo"][1] + q["hi"][1]) / 2]]))[0]
+        what = ("Knurl Groove", "Knurl") if fs[0]["op"] == "cut" and (q["n"] >= 20 or "angle" in fs[0]) else ("Groove", "Grooves") if fs[0]["op"] == "cut" else \
+            ("Key", "Keys") if inner else ("Tread Block", "Tread") if q["n"] >= 12 and skin.R >= 12 else ("Block", "Blocks")
         for f in fs:
+            f["title"] = what[0]
             pl = f["plane"]
             o = back(pl["o"]) + c
             nn, u, v = back(pl["n"]), back(pl["u"]), back(pl["v"])
             f["plane"] = dict(n=nn.tolist(), u=u.tolist(), v=v.tolist(), o=o.tolist(), offset=float(o @ nn))
             if "center" in f:
                 f["center"] = (back(f["center"]) + c).tolist()
-            feats += [f, dict(type="pattern_circ", op="pattern", of=[f], axis=a.tolist(), point=c.tolist(), count=int(q["n"]), body=0)]
+            feats += [f, dict(type="pattern_circ", op="pattern", of=[f], axis=a.tolist(), point=c.tolist(), count=int(q["n"]), body=0, title=what[1])]
     trace("relief: %d rows, %d features, %.1f s" % (len(rows), len(feats), time.time() - begun))
     return feats
 

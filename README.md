@@ -21,7 +21,8 @@ faces.
 | Hubs, bobbins, shafts, gears, belt pulleys, sprockets | 3D scans and photogrammetry |
 | Jigs, frames, rails, adapters | Sculpted, organic or AI-generated shapes |
 | Threaded parts and springs | Lithophanes, relief art, textured surfaces |
-| Frames and roll cages made of round bars | Knurling and tread patterns as a whole |
+| Frames and roll cages made of round bars | Knurls and patterns on flat or freely curved faces |
+| Tyres with tread, knurled knobs and grips | |
 
 A rule of thumb: *if you could describe the part to a machinist with a handful of dimensions, it has a good
 chance. If you would have to describe it to a sculptor, it does not.* Boat hulls, wings and impellers are in between: it
@@ -221,6 +222,7 @@ points and near every corner. In the table and the summary:
 | Gears | spur and helical, outside and inside teeth. The feature is named after module, teeth and pressure angle; one tooth space is cut and patterned |
 | Belt pulleys, sprockets | GT2, HTD, T, AT, XL, L and MXL belts; ISO and ANSI roller chains; built like the gears, bevelled tooth ends as a chamfer |
 | Knobs, splines, notched rims | the blank first, with its own fillets, then one flute and a pattern, as it would be made |
+| Knurls and treads | straight, slanted and diamond knurls; tyres with rows of blocks or V-shaped lugs, keys inside a ring. The smooth body is turned, one groove or block is drawn, and a circular pattern repeats it; every row has a count of its own |
 | Holes for bought parts | a hole, counterbore or pocket that fits a metric screw, a nut, a heat-set insert, a ball bearing or a NEMA motor is named after it, e.g. *M3 Counterbore*, *608 Bearing Seat* |
 | Parts for vase mode | the hair-thin slits that lead the nozzle inside are closed, the plain body is recognised, and the slits are cut again at the end |
 | Coil | round and rectangular wire |
@@ -295,6 +297,7 @@ if you may share it.
 | `stl2f3d/twins.py` | Bodies that are mirror images or copies of each other |
 | `stl2f3d/hand.py` | Builds a history the way a person does: a first body, then whatever step mends most, and at the end every step that is not needed is dropped again |
 | `stl2f3d/puzzle.py`, `tiles.py` | Searches whole histories at once, with the steps of all the others to choose from (see below) |
+| `stl2f3d/relief.py` | Knurls and treads: unrolls the skin of a turned part and finds what repeats |
 | `stl2f3d/manner.py` | Judges how a history is made: built up or chopped off, corners in the sketch, bosses before openings |
 | `stl2f3d/curves.py` | One arc or spline where the mesh has many short lines |
 | `stl2f3d/shells.py`, `skins.py`, `blades.py`, `rods.py`, `tube_hull.py` | Lofted skins and hollows; hubs with blades; round bars led along their centre line; hulls with flanges, decks and forks |
@@ -359,6 +362,7 @@ Tests need [build123d](https://github.com/gumyr/build123d) in addition:
     python tests/make_parts.py
     python tests/unseen_parts.py
     python tests/feature_parts.py
+    python tests/relief_parts.py
     python tests/run_tests.py
 
 The first takes seconds and needs neither CAD nor Fusion. The next three make the test parts, at least one for every feature in

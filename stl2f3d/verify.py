@@ -504,8 +504,10 @@ def simulate(features, bodies, raw=False, start=None):
                     mv.append(np.c_[R, c - R @ c])
             for s in f["of"]:
                 t = piece(s, B[b])
-                for M in mv:
-                    B[b] = B[b] - t.transform(M) if s.get("op", "cut") == "cut" else B[b] + t.transform(M)
+                if not mv or t is None or t.is_empty():
+                    continue
+                t = md.Manifold.batch_boolean([t.transform(M) for M in mv], md.OpType.Add)      # all copies at once: much quicker
+                B[b] = B[b] - t if s.get("op", "cut") == "cut" else B[b] + t
         else:
             t = tool(f)
             if t is None or t.is_empty():         # manifold3d 4.0.0 can crash later on after joining nothing
