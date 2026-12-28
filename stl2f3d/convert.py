@@ -7,7 +7,7 @@ import sys
 import tempfile
 import time
 import numpy as np
-from . import __version__, air, blades, constrain, curves, hand, hardware, manner, numbers, puzzle, retell, rings, rods, semantics, sharpen, shells, toothed, tube_hull, twins, unrounded, verify, wings
+from . import __version__, air, blades, constrain, curves, hand, hardware, manner, numbers, puzzle, relief, retell, rings, rods, semantics, sharpen, shells, toothed, tube_hull, twins, unrounded, verify, wings
 from .mesh import Mesh, load
 from .flush import flush
 from .recognize import SLACK, Recognizer
@@ -942,7 +942,7 @@ def _history(m, path, unit_name, max_angle, limit, R, warnings, log, budget, hin
     try:
         if len(m.F) > 400:                        # many small faces: mostly roundings, or a skin that no sketch explains
             # those that see at once whether they are any use come early
-            ways = [("first", 0), ("blades", 0), ("rods", 0), ("puzzle", 0), ("=puzzle", 0), ("hand", 3), ("hand", 4), ("hull", 0), ("wing", 0), ("wing", 2), ("hand", 0), ("=first", 0), ("hand", 1), ("=hand", 0), ("hand", 2),
+            ways = [("first", 0), ("relief", 0), ("blades", 0), ("rods", 0), ("puzzle", 0), ("=puzzle", 0), ("hand", 3), ("hand", 4), ("hull", 0), ("wing", 0), ("wing", 2), ("hand", 0), ("=first", 0), ("hand", 1), ("=hand", 0), ("hand", 2),
                     ("=hand", 1), ("hull", 1), ("=story", 0), ("shell", 0)] + [("!first", 0)] * (len(m.F) > THIN)
             ways = [w for w in ways if w not in tried]
             tried |= set(ways)
@@ -1073,7 +1073,7 @@ def rate(rec, limit):
 
 
 BUDGET = int(os.environ.get("STL2F3D_THINK") or 400)          # seconds for one part, all attempts together
-SKINS = dict(wing=lambda r, m, tol, pick: wings.wing(r, m, tol, pick, min(300, 0.45 * BUDGET)), shell=lambda r, m, tol, pick: shells.shell(r, m, tol, pick, min(200, 0.33 * BUDGET)), blades=lambda r, m, tol, pick: blades.impeller(r, m, tol),
+SKINS = dict(relief=lambda r, m, tol, pick: relief.relief(r, m, tol, pick, min(90, 0.35 * BUDGET)), wing=lambda r, m, tol, pick: wings.wing(r, m, tol, pick, min(300, 0.45 * BUDGET)), shell=lambda r, m, tol, pick: shells.shell(r, m, tol, pick, min(200, 0.33 * BUDGET)), blades=lambda r, m, tol, pick: blades.impeller(r, m, tol),
              rods=lambda r, m, tol, pick: rods.rods(r, m, tol), hand=lambda r, m, tol, pick: hand.model(r, m, tol, pick, min(300, 0.4 * BUDGET)),
              hull=lambda r, m, tol, pick: tube_hull.tube_hull(r, m, tol, pick, min(400, 0.48 * BUDGET)), puzzle=lambda r, m, tol, pick: puzzle.model(r, m, tol, pick, min(300, 0.35 * BUDGET, r.end - time.time()), r.pool), story=retell.outright)
 
