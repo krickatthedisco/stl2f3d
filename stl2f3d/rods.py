@@ -1,0 +1,398 @@
+"""Bars, handles and frames: round rods, straight or bent, led along their centre lines.
+
+Move every point of a round rod inwards by its radius and all of them end up on its centre line, however the rod
+runs. So the centre lines are traced through the crowd of such points; what is added to the rods or cut out of
+them comes after."""
+import time
+import numpy as np
+from . import air, skins
+from .retell import Teller, ways
+from .segment import unit
+from .shells import details, weed
+
+trace = lambda *a: None
+
+
+class Run:
+    """A straight stretch of centre line from a to b."""
+
+    def __init__(self, a, b, faces):
+        self.a, self.b, self.faces = a, b, faces
+
+    @property
+    def d(self):
+        return unit(self.b - self.a)
+
+    @property
+    def long(self):
+        return float(np.linalg.norm(self.b - self.a))
+
+
+def rims(m):
+    """Points along the gently bent edges: (point, outward normal between its two faces, share of the length, radius
+    the bend suggests)"""
+    tw = m.twin
+    h = np.nonzero((tw >= 0) & (np.arange(len(tw)) < tw))[0]
+    f, g = h // 3, tw[h] // 3
+    a, b = m.V[m.F.reshape(-1)[h]], m.V[m.F[:, [1, 2, 0]].reshape(-1)[h]]
+    c = np.clip((m.N[f] * m.N[g]).sum(1), -1, 1)
+    e = b - a
+    L = np.linalg.norm(e, axis=1)
+    X = m.V[m.F].mean(1)
+    out = ((X[g] - X[f]) * m.N[f]).sum(1) < 0     # only where the solid bulges
+    keep = out & (c < np.cos(np.radians(1.5))) & (c > np.cos(np.radians(46))) & (L > 1e-6)
+    a, e, L, f, g, c = a[keep], e[keep], L[keep], f[keep], g[keep], c[keep]
+    n = unit_rows(m.N[f] + m.N[g])
+    d = e / L[:, None]
+    # how wide the two faces are across the edge: the middle of a strip is half its width away
+    wide = lambda k: 2 * m.area[k] / L
+    half = np.arccos(c) / 2
+    return a, e, L, n, np.minimum(wide(f), wide(g)) / 2 / np.tan(half), d
+
+
+def radius(m, R, L):
+    """The radii most of the bent edges agree on, best first"""
+    ok = (R > 0.004 * m.diag) & (R < 0.12 * m.diag)
+    if ok.sum() < 20:
+        return []
+    x = np.log(R[ok])
+    H, at = np.histogram(x, np.arange(x.min(), x.max() + 0.03, 0.02), weights=L[ok])
+    S = np.convolve(H, [1, 1, 1], "same")
+    out = []
+    for k in np.argsort(-S):
+        if S[k] < 0.06 * S.sum() / 3 or len(out) > 3:
+            break
+        r = float(np.exp(at[min(k, len(at) - 1)] + 0.01))
+        if all(abs(r - q) > 0.06 * q for q in out):
+            out.append(r)
+    return out
+
+
+def middles(rim, r):
+    """The points of the rims moved inwards by r, where they gather from all around -> points, directions, how many"""
+    from scipy.spatial import cKDTree
+    a, e, L, n, _, _ = rim
+    k = np.maximum(1, np.ceil(L / (0.35 * r)).astype(int))
+    if k.sum() > 60000:
+        return None
+    i = np.repeat(np.arange(len(L)), k)
+    t = (np.concatenate([np.arange(q) for q in k]) + 0.5) / k[i]
+    Q, N = a[i] + t[:, None] * e[i] - r * n[i], n[i]
+    if len(Q) > 60000:
+        return None
+    tree, P, D, W = cKDTree(Q), [], [], []
+    for q, near in zip(Q, tree.query_ball_point(Q, 0.4 * r)):
+        if len(near) < 8:
+            continue
+        M = N[near]
+        w, U = np.linalg.eigh(M.T @ M)
+        x = Q[near]
+        off = np.linalg.norm(np.cross(x - x.mean(0), U[:, 0]), axis=1)
+        tight = off < 0.1 * r
+        if w[0] < 0.08 * w.sum() and w[1] > 0.2 * w.sum() and np.linalg.norm(M.mean(0)) < 0.55 and tight.mean() > 0.6:
+            P.append(x[tight].mean(0))
+            D.append(U[:, 0])
+            W.append(tight.sum())
+    return (np.array(P), np.array(D), np.array(W)) if len(P) > 5 else None
+
+
+def trace_lines(C, r):
+    """Follow the centre lines -> [points along each]"""
+    from scipy.spatial import cKDTree
+    P, D, W = C
+    tree, used, out, step = cKDTree(P), np.zeros(len(P), bool), [], 0.3 * r
+
+    def follow(p, d):
+        way, start = [], p
+        for _ in range(4000):
+            if len(way) > 20 and np.linalg.norm(p - start) < 0.6 * step:
+                return way                        # once round
+            hit = None
+            for jump in (1, 2, 3, 5, 7, 10):      # past a hole or a joint
+                q = p + jump * step * d
+                near = [i for i in tree.query_ball_point(q, 0.35 * r) if not used[i] and abs(D[i] @ d) > (0.8 if jump < 3 else 0.97)]
+                if near:
+                    hit = near
+                    break
+            if hit is None:
+                return way
+            c = np.average(P[hit], axis=0, weights=W[hit])
+            v = (D[hit] * np.sign(D[hit] @ d)[:, None] * W[hit][:, None]).sum(0)
+            d2 = unit(v)
+            c = c + ((q - c) @ d2) * d2           # beside where we are, not ahead or behind
+            if (c - p) @ d < 0.2 * step:
+                return way
+            p, d = c, d2
+            way.append(p)
+        return way
+    for s in np.argsort(-W):
+        if used[s]:
+            continue
+        ahead, back = follow(P[s], D[s]), follow(P[s], -D[s])
+        Q = np.array(back[::-1] + [P[s]] + ahead)
+        for i in tree.query_ball_point(Q, 0.6 * r):
+            used[i] = True
+        if len(Q) > 3 and np.linalg.norm(np.diff(Q, axis=0), axis=1).sum() > 0.8 * r:
+            out.append(Q)
+    return out
+
+
+def smooth(Q):
+    """Each point on the parabola through its neighbours, without the scatter of the facets"""
+    if len(Q) < 7:
+        return Q
+    out = Q.copy()
+    for i in range(len(Q)):
+        k = slice(max(0, i - 3), min(len(Q), i + 4))
+        t = np.arange(k.start, k.stop) - i
+        out[i] = np.array([np.polyval(np.polyfit(t, Q[k, c], 2), 0.0) for c in range(3)])
+    return out
+
+
+def centred(rim, Q, r):
+    """Each point moved to where the wall around it is r away on all sides"""
+    from scipy.spatial import cKDTree
+    a, e, L = rim[0], rim[1], rim[2]
+    D = np.gradient(Q, axis=0)
+    D = unit_rows(D)
+    k = np.maximum(1, np.ceil(L / (0.25 * r)).astype(int))
+    i = np.repeat(np.arange(len(L)), k + 1)
+    t = np.concatenate([np.linspace(0, 1, q + 1) for q in k])
+    X, run, end = a[i] + t[:, None] * e[i], rim[5][i], (t == 0) | (t == 1)
+    tree, out = cKDTree(X), Q.copy()
+    for j, (q, d) in enumerate(zip(Q, D)):
+        near = np.array(tree.query_ball_point(q, 1.2 * r), int)
+        if len(near) < 6:
+            continue
+        near = near[end[near] | (np.abs(run[near] @ d) > 0.95)]      # an edge across the rod cuts its corners
+        c = q
+        for _ in range(3):
+            w = X[near] - c
+            along = w @ d
+            w = w - along[:, None] * d
+            o = np.linalg.norm(w, axis=1)
+            ok = (np.abs(o - r) < 0.05 * r) & (np.abs(along) < 0.45 * r)
+            n = w[ok] / o[ok][:, None]
+            if ok.sum() < 6 or np.linalg.norm(n.mean(0)) > 0.75:
+                break
+            move = np.linalg.lstsq(np.vstack([n, 10 * d]), np.r_[o[ok] - r, 0.0], rcond=None)[0]
+            if np.linalg.norm(move) > 0.1 * r:
+                break
+            c = c + move
+        out[j] = c
+    return out
+
+
+def wall(rim, lines, r):
+    """The radius: how far the corners of the facets really are from the centre lines"""
+    from scipy.spatial import cKDTree
+    A = np.vstack(lines)
+    D = np.vstack([np.gradient(Q, axis=0) for Q in lines])
+    X = rim[0]
+    _, k = cKDTree(A).query(X)
+    w = X - A[k]
+    d = unit_rows(D[k])
+    o = np.linalg.norm(w - (w * d).sum(1)[:, None] * d, axis=1)
+    o = o[(o > 0.95 * r) & (o < 1.06 * r) & (np.abs((w * d).sum(1)) < 0.3 * r)]
+    if len(o) < 20:
+        return r
+    H, at = np.histogram(o / r, np.arange(0.95, 1.061, 0.002))
+    k = int(np.argmax(np.convolve(H, np.ones(5), "same")))         # where most of them are, not their middle
+    near = o[np.abs(o / r - at[k] - 0.001) < 0.006]
+    return float(np.median(near)) if len(near) else r
+
+
+def longer(m, p, d, r):
+    """How far beyond p, in the direction d, the round wall goes on"""
+    X = m.V - p
+    t = X @ d
+    off = np.linalg.norm(X - t[:, None] * d, axis=1)
+    ok = np.sort(t[(np.abs(off - r) < 0.05 * r) & (t > -0.5 * r) & (t < 8 * r)])
+    far = 0.0
+    for x in ok:
+        if x > far + 2.0 * r:
+            break
+        far = max(far, float(x))
+    return p + far * d
+
+
+def unit_rows(X):
+    return X / np.maximum(np.linalg.norm(X, axis=1), 1e-12)[:, None]
+
+
+def bend(x, y, r):
+    """Do two stretches meet in a bend? -> (which end of x, which of y, corner, how far the arc begins from it) or None"""
+    best = None
+    for i, p in enumerate((x.a, x.b)):
+        for j, q in enumerate((y.a, y.b)):
+            dx, dy = (x.b - x.a) if i else (x.a - x.b), (y.b - y.a) if j else (y.a - y.b)
+            dx, dy = unit(dx), unit(dy)           # both point at the bend
+            c = float(dx @ dy)
+            if c > 0.98 or c < -0.9998:           # hairpin, or one line
+                continue
+            A = np.c_[dx, -dy]
+            t, _, _, _ = np.linalg.lstsq(A, q - p, rcond=None)
+            X, Y = p + t[0] * dx, q + t[1] * dy
+            if np.linalg.norm(X - Y) > 0.12 * r + 0.02 or min(t) < -1.5 * r or max(t) > 25 * r or abs(t[0] - t[1]) > 1.5 * r + 0.2 * max(t):
+                continue
+            g = float(max(t))
+            if best is None or g < best[0]:
+                best = g, i, j, (X + Y) / 2, max(0.0, float(t.mean()))
+    return best
+
+
+def beside(p, x):
+    """Distance of a point from a stretch, away from its two ends"""
+    t = (p - x.a) @ x.d
+    return float(np.linalg.norm(p - x.a - t * x.d)) if 0.1 * x.long < t < 0.9 * x.long else 9e9
+
+
+def chains(R, r):
+    """Stretches joined end to end -> [[(corner, arc length to its start)]] as paths of points"""
+    pairs = sorted(((q[0], a, b, q) for a in range(len(R)) for b in range(a + 1, len(R)) for q in [bend(R[a], R[b], r)] if q), key=lambda x: x[0])
+    at = [{} for _ in R]                          # run -> end -> (other run, its end, corner, start)
+    ends = [(k, p) for k, x in enumerate(R) for p in (x.a, x.b)]
+    for _, a, b, (_, i, j, X, g) in pairs:
+        # three or more that meet are a joint of a frame: each stays a rod of its own
+        if sum(np.linalg.norm(p - X) < max(2.5 * r, 1.2 * g) or R[k].long > 1 and beside(X, R[k]) < 0.7 * r for k, p in ends) > 2:
+            continue
+        root = lambda k: next(n for n, c in enumerate(groups) if k in c)
+        groups = linked(at)
+        if i in at[a] or j in at[b] or root(a) == root(b):
+            continue
+        at[a][i], at[b][j] = (b, j, X, g), (a, i, X, g)
+    out, seen = [], set()
+    for k in sorted(range(len(R)), key=lambda k: len(at[k])):
+        if k in seen:
+            continue
+        end = next((e for e in (0, 1) if e not in at[k]), 0)      # start at a free end
+        path, x, e = [((R[x_].a, R[x_].b)[end], None) for x_ in (k,)], k, end
+        while True:
+            seen.add(x)
+            far = 1 - e
+            if far not in at[x] or at[x][far][0] in seen:
+                path.append(((R[x].a, R[x].b)[far], None))
+                break
+            y, j, X, g = at[x][far]
+            path.append((X, g))
+            x, e = y, j
+        out.append(path)
+    return out
+
+
+def linked(at):
+    groups = [{k} for k in range(len(at))]
+    for k, q in enumerate(at):
+        for o in q.values():
+            a, b = next(g for g in groups if k in g), next(g for g in groups if o[0] in g)
+            if a is not b:
+                a |= b
+                groups.remove(b)
+    return groups
+
+
+def drawn(path, r):
+    """A path of corners as lines and arcs, or None when the bends leave no room"""
+    P, out = [p for p, _ in path], []
+    last = P[0]
+    for k in range(1, len(P) - 1):
+        g, X = path[k][1], P[k]
+        u, w = unit(P[k - 1] - X), unit(P[k + 1] - X)
+        half = np.arccos(np.clip(u @ w, -1, 1)) / 2
+        R = g * np.tan(half)
+        room = min(np.linalg.norm(X - last), np.linalg.norm(P[k + 1] - X))
+        if g < 0.05 * r or R < 1.02 * r and g > 0.3 * r or g > room + 1e-6:
+            g = 0.0
+        a, b = X + g * u, X + g * w
+        if np.linalg.norm(a - last) > 1e-3:
+            out.append(dict(t="line", a=last.tolist(), b=a.tolist()))
+        if g:
+            m = unit(u + w)
+            c = X + m * (R / np.sin(half))
+            out.append(dict(t="arc", a=a.tolist(), b=b.tolist(), mid=(c - R * m).tolist(), c=c.tolist(), r=float(R)))
+        last = b
+    out.append(dict(t="line", a=last.tolist(), b=P[-1].tolist()))
+    return out
+
+
+def likely(m):
+    """Is this part made of round bars? Volume and surface say how thick and how long a bar would have to be; the
+    curvature of the surface has to agree."""
+    thick = 2 * abs(m.volume) / m.area.sum()
+    if abs(m.volume) / np.pi / max(thick, 1e-9) ** 3 < 18:
+        return False
+    try:
+        rim = rims(m)
+        r = next(iter(radius(m, rim[4], rim[2])), None)
+    except (IndexError, ValueError):
+        return False
+    return r is not None and 0.72 * r < thick < 1.02 * r
+
+
+def rods(rec, m, tol, patience=120, bare=False):
+    """A complete history for a part made of round rods, or None."""
+    until, best = time.time() + patience, None
+    rim = rims(m)
+    b = air.solid_of(m)
+    for r in radius(m, rim[4], rim[2]):
+        lines = None
+        for turn in range(3):                     # a better radius gives better lines, and the other way round
+            C = middles(rim, r) if time.time() < until - 0.5 * patience else None
+            got = [smooth(Q) for Q in trace_lines(C, r)] if C is not None else []
+            if not got or len(got) > 60:
+                break
+            lines, before = got, r
+            r = neat(wall(rim, lines, r)) if turn < 2 else r
+            if abs(r - before) < 5e-4 * r:
+                break
+        if not lines:
+            continue
+        lines = [centred(rim, Q, r) for Q in lines]
+        straight, feats = [], []
+        sweep = lambda path: feats.append(dict(type="sweep", op="join", diameter=round(2 * r, 4), path=path, body=0))
+        for Q in lines:
+            Q = np.vstack([longer(m, Q[0], unit(Q[0] - Q[min(3, len(Q) - 1)]), r), Q, longer(m, Q[-1], unit(Q[-1] - Q[-min(4, len(Q))]), r)])
+            o = Q.mean(0)
+            _, _, Vt = np.linalg.svd(Q - o, full_matrices=False)
+            side, up = np.abs((Q - o) @ Vt[1]).max(), np.abs((Q - o) @ Vt[2]).max()
+            if max(side, up) < 0.03:
+                t = (Q - o) @ Vt[0]
+                straight.append(Run(o + t.min() * Vt[0], o + t.max() * Vt[0], []))
+                continue
+            Q = Q[np.r_[True, np.linalg.norm(np.diff(Q, axis=0), axis=1) > 0.05 * r]]
+            if up < 0.04 + 0.04 * r:              # nobody bends a bar out of its plane by a hair
+                sweep(skins.flat_path(Q, Vt[2], 0.02, r))
+            else:
+                sweep([dict(t="spline", pts=skins.few_points(Q, 0.03 + 0.005 * r).tolist())])
+        for p in chains(straight, r):
+            sweep(drawn(p, r))
+        for f in feats:
+            trace("  rod", round(r, 3), [(q["t"], round(q.get("r", 0), 2)) for q in f["path"]])
+        feats, H, miss = weed(sorted(feats, key=lambda f: -reach(f)), b, until)
+        trace("  misses", round(miss, 1), "of", round(m.volume, 1))
+        if feats and (best is None or miss < best[2]):
+            best = feats, H, miss, straight
+        if best and best[2] < 0.3 * m.volume:
+            break
+    if best is None or best[2] > 0.6 * m.volume:
+        return None
+    feats, H, miss, straight = best
+    if bare:                                      # only the rods themselves
+        return feats, H
+    teller, ds = Teller(rec, m, tol), list(np.eye(3))
+    ds += [d for d in [x.d for x in sorted(straight, key=lambda x: -x.long)[:4]] + ways(m, 5) if not any(abs(d @ q) > 0.999 for q in ds)]
+    feats[0]["op"] = "new"
+    feats += details(teller, H - b, "cut", ds, until)
+    feats += details(teller, b - H, "join", ds, until + 30)
+    for q in feats:
+        q["body"] = 0
+    return feats
+
+
+def reach(f):
+    P = np.array([p for e in f["path"] for p in (e["pts"] if e["t"] == "spline" else [e["a"], e["b"]])])
+    return float(np.linalg.norm(np.diff(P, axis=0), axis=1).sum())
+
+
+def neat(r):
+    return next((round(r, k) for k, e in ((1, 0.008 * r), (2, 0.006)) if abs(round(r, k) - r) < e), r)

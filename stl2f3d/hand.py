@@ -1,0 +1,653 @@
+"""The way a person would model it: the plainest body first, then one step at a time.
+
+Each step is the one that puts most of the surface right for the least to draw: a straight cut or boss along some
+face, a hole, or a Shell. When the best one left is not worth its trouble, that is the end. Few plain steps that are
+nearly right are worth more than many that chase the last tenth."""
+import time
+import numpy as np
+from . import air, hollow, rods, shells, turned, unrounded
+from .mesh import Mesh, area2, frame
+from .overshoot import overshoot
+from .retell import Teller, cost, parts, shadow, ways
+
+NEAR = 0.08                                       # mm; a point this close to the model counts as right
+POINT = 0.3                                       # points for one unit of cost, as in convert.loss
+trace = lambda *a: None
+
+
+def mesh(b):
+    g = b.to_mesh64()
+    return Mesh(np.asarray(g.vert_properties)[:, :3], np.asarray(g.tri_verts).astype(int))
+
+
+def light(b):
+    """The same body with fewer triangles, where it has a great many: a difference of 0.004 mm at most"""
+    if b.num_tri() < 5000:
+        return b
+    q = b.simplify(0.004)
+    return b if q.is_empty() or abs(q.volume() - b.volume()) > 1e-3 * abs(b.volume()) else q
+
+
+class Hand:
+    def __init__(self, rec, m, tol, until):
+        self.m, self.tol, self.until, self.nets, self.rims, self.keep = m, tol, until, {}, None, None
+        self.turn = None                          # the axis a turned part was made about
+        self.solid = False                        # no Shell, whatever it looks like
+        self.edges = {}                           # what the part has along the edges of the bodies made so far
+        self.most = 0.6 * float(np.ptp(m.V, axis=0).min()) + 0.1               # no fillet or chamfer is larger than this
+        self.b, self.volume = light(air.solid_of(m)), abs(m.volume)
+        self.teller = Teller(rec, m, tol)
+        rng = np.random.default_rng(1)
+        f = np.sort(rng.choice(len(m.F), 5000, p=m.area / m.area.sum()))
+        r = np.sort(rng.random((len(f), 2)), axis=1)
+        w = np.c_[r[:, 0], r[:, 1] - r[:, 0], 1 - r[:, 1]]
+        self.P = (m.V[m.F[f]] * w[:, :, None]).sum(1)
+        self.ds = [d for d in np.eye(3)]
+        self.ds += [d for d in ways(m, 9) if not any(abs(d @ q) > 0.9999 for q in self.ds)]
+
+    def won(self, X, b):
+        """How many of these points a new piece puts right"""
+        lo, hi = np.array(b.bounding_box()).reshape(2, 3)
+        return int((self.far(X[((X > lo - NEAR) & (X < hi + NEAR)).all(1)], b) < NEAR).sum())
+
+    def far(self, X, b, cap=None):
+        from .verify import closest
+        if b.is_empty() or not len(X):
+            return np.full(len(X), 9e9)
+        k = id(b)
+        if k not in self.nets or self.nets[k][0] is not b:
+            if len(self.nets) > 400:
+                self.nets.clear()
+            self.nets[k] = b, mesh(b)
+        return closest(X, self.nets[k][1], cap)[0]
+
+    # ------------------------------------------------------------- the first body
+    def base(self, kind):
+        """The best body of this kind to start from: (features, solid, points that are right) or None"""
+        out = []
+        if kind == "outline":                     # its outline from one side, pulled straight
+            out = [(s, d, l0, l1) for d in self.ds[:7] for s, l0, l1 in [shadow(self.b, d)]]
+        elif kind == "stretch":                   # only the part of the length over which its section stays the same
+            out = [q for q in map(self.stretch, self.ds[:7]) if q]
+        drawn = {}
+        if kind in ("outline", "stretch"):
+            bars, out = out, []
+            # drawing one properly takes long: only those that put the most right (and few corners, where two are equal)
+            solids = [air.prism(*q) for q in bars]
+            worth = [100 * (self.far(self.P, b, NEAR) < NEAR).mean() - 0.02 * sum(len(shells.straight(np.asarray(p, float), 0.06)) for p in q[0].to_polygons())
+                     for q, b in zip(bars, solids)]
+            order = np.argsort(worth)[::-1]
+            for q in [bars[k] for k in order[:3] if worth[k] > worth[order[0]] - 8]:
+                fs = self.teller.draw(*q, "join")
+                if fs:
+                    out.append((fs, air.prism(*q)))
+                    drawn[id(fs)] = q
+        elif kind == "rods":
+            got = rods.rods(self.teller.rec, self.m, self.tol, 40, True)
+            out = [got] if got else []
+        elif kind == "turned":                    # one profile, revolved
+            got = turned.body(self.m)
+            out = [got] if got else []
+            self.turn = (np.array(got[0][0]["axis"]), np.array(got[0][0]["point"])) if got else None
+            self.solid = bool(got)                # what is hollow in it is in the profile
+        elif kind == "loft":                      # through a few outlines
+            for a in sorted(self.ds[:7], key=lambda a: shells.change(self.b, a))[:2]:
+                for gap in (shells.TAUT, 0.0):
+                    q = self.lofted(a, gap) if time.time() < self.until else None
+                    out += [q] if q else []
+        rows = []
+        for fs, H in out:
+            hit = self.far(self.P, H, NEAR) < NEAR
+            rows.append((100 * hit.mean() - POINT * cost(fs, self.volume), fs, H, hit))
+            trace("  base", kind, round(rows[-1][0], 1), "right %.1f%%" % (100 * hit.mean()), [f["type"] for f in fs], "sections", sum(1 + len(f.get("mids", [])) for f in fs))
+        if not rows:
+            return None
+        _, fs, H, hit = max(rows, key=lambda r: r[0])
+        if id(fs) in drawn:                       # its rounded corners as fillets
+            fs = self.teller.draw(*drawn[id(fs)], "join", "all") or fs
+        return fs, H, hit
+
+    def stretch(self, d):
+        """The longest run along d with one and the same section, if it is not all of it -> (section, d, from, to)"""
+        u, v = frame(d)
+        t = self.b.transform(np.c_[np.array([u, v, d]), np.zeros(3)].astype(float))
+        box = t.bounding_box()
+        lo, hi = box[2], box[5]
+        zs = lo + (hi - lo) * (np.arange(60) + 0.5) / 60
+        S = [t.slice(float(z)) for z in zs]
+        # a hole across it or a bore from one end does not matter: only the outside counts
+        outer = lambda c: c if c.is_empty() else type(c)([p for p in c.to_polygons() if area2(np.asarray(p)) > 0])
+        S = [outer(c) for c in S]
+
+        def same(a, b):
+            if a.is_empty() or b.is_empty():
+                return False
+            rim = sum(np.hypot(*(np.roll(p, -1, 0) - p).T).sum() for p in map(np.asarray, a.to_polygons()))
+            return (a - b).area() + (b - a).area() < 0.012 * a.area() + 0.01 * rim
+        best, most, i = (0, 0), 0.0, 0
+        while i < len(S):
+            j = i
+            while j + 1 < len(S) and same(S[(i + j) // 2], S[j + 1]):
+                j += 1
+            size = (j - i) * S[(i + j) // 2].area()             # the bulk of it: a long bar, or a plate that is not high at all
+            if j - i > 1 and size > most:
+                best, most = (i, j), size
+            i = j + 1
+        i, j = best
+        if not most or i == 0 and j == len(S) - 1:
+            return None
+        c = S[(i + j) // 2]
+        z = np.array([self.m.V[f[0]] @ d for f in self.m.F[(np.abs(self.m.N @ d) > 0.9999) & (self.m.area > 0)]])
+        w = self.m.area[(np.abs(self.m.N @ d) > 0.9999) & (self.m.area > 0)]
+
+        def end(z0, z1):
+            """Where it stops, between a height inside and one outside; a flat face close by settles it"""
+            for _ in range(12):
+                mid = (z0 + z1) / 2
+                z0, z1 = (mid, z1) if same(c, outer(t.slice(float(mid)))) else (z0, mid)
+            near = (np.abs(z - z0) < max(0.5, 0.06 * (hi - lo))) & (w > 0)
+            lv = np.unique(np.round(z[near], 2))
+            size = [(w[near & (np.abs(z - q) < 0.02)].sum(), q) for q in lv]
+            return max(size)[1] if size and max(size)[0] > 0.04 * c.area() else z0
+        a = lo if i == 0 else end(zs[i], zs[i - 1])
+        b = hi if j == len(S) - 1 else end(zs[j], zs[j + 1])
+
+        def rim(z0, way, far):
+            """A plate that gets smaller only towards its face has a bevelled or rounded rim: it is drawn as thick as it
+            is, and the rim cut back afterwards. -> the height of that face, or z0"""
+            lv = np.unique(np.round(z[(way * (z - z0) > 0.05) & (np.abs(z - z0) < far)], 2))
+            for q in sorted(lv, key=lambda q: -w[np.abs(z - q) < 0.02].sum()):
+                if w[np.abs(z - q) < 0.02].sum() < 0.35 * c.area():
+                    break
+                C = [outer(t.slice(float(z0 + (q - way * 0.01 - z0) * f))) for f in (0.3, 0.6, 1.0)]
+                big = [max(x.decompose(), key=lambda y: y.area()) if not x.is_empty() else x for x in C]
+                if all(not x.is_empty() and (x - c).area() < 0.02 * c.area() and x.area() > 0.55 * c.area() for x in big) and \
+                        big[0].area() >= big[1].area() >= big[2].area():
+                    return float(q)
+            return z0
+        far = 1.5 * (b - a) + 0.5
+        a, b = rim(a, -1, far) if i else a, rim(b, 1, far) if j < len(S) - 1 else b
+        return (c, d, float(a), float(b)) if (b - a) * c.area() > 0.3 * self.volume else None
+
+    def lofted(self, a, gap, b=None):
+        """The outer skin along a (of the part, or of a leftover b) as one loft of few sections"""
+        S = shells.Stack(self.b if b is None else b, a, 41 if b is None else 25, gap)
+        t = [t for t in S.tracks if area2(t[len(t) // 2][1]) > 0]
+        if not t:
+            return None
+        t = max(t, key=lambda t: len(t) * area2(t[len(t) // 2][1]))
+        if len(t) < 0.5 * len(S.zs):
+            return None
+        i0, i1 = t[0][0], t[-1][0]
+        z0 = S.lo if i0 == 0 else S.end(S.zs[i0], S.zs[i0 - 1], t[0][1])
+        z1 = S.hi if i1 == len(S.zs) - 1 else S.end(S.zs[i1], S.zs[i1 + 1], t[-1][1])
+        got = S.stretches(z0, z1, dict(t), 0.08, self.until, False, 0)
+        if not got:
+            return None
+        f = max(got, key=lambda g: g[0]["distance"])[0]
+        for key, z in (("plane", z0), ("plane2", z1)):       # right to the ends, if it nearly gets there
+            if abs(f[key]["offset"] - z) < 0.06 * (z1 - z0):
+                S.move(f, key, z)
+        f.update(body=0, op="join")
+        from .verify import simulate
+        try:
+            return [f], simulate([dict(f, op="new")], 1)[0]
+        except (ValueError, RuntimeError, IndexError):
+            return None
+
+    # ------------------------------------------------------------- steps
+    def outlines(self, q, ds, best):
+        """Outlines to try as straight bars: (outline, direction, from, to). First what a leftover looks like from each
+        side. If none of that is most of it, it hangs together through some thin scrap: then what stays the same over
+        a stretch of its slices, which is how the ribs and knuckles on a plate show."""
+        for d in ds:
+            for w in (q, shells.bulk(q, d)):
+                if w is not None:
+                    s, l0, l1 = shadow(w, d)
+                    yield s, d, l0, l1
+        if best() > 0.6 or q.volume() < 0.01 * self.volume:
+            return
+        rows, plain = [], q.simplify(0.01)
+        for d in ds[:7]:
+            u, v = frame(d)
+            t = plain.transform(np.c_[np.array([u, v, d]), np.zeros(3)].astype(float))
+            lo, hi = t.bounding_box()[2], t.bounding_box()[5]
+            zs = lo + (hi - lo) * (np.arange(26) + 0.5) / 26
+            live = []                             # [outline, first slice, last slice]
+            for i, z in enumerate(zs):
+                for c in parts(t.slice(float(z)), 0.08):
+                    if c.area() < 0.3:
+                        continue
+                    rim = sum(np.hypot(*(np.roll(p, -1, 0) - p).T).sum() for p in map(np.asarray, c.to_polygons()))
+                    k = next((k for k in live if k[2] == i - 1 and (k[0] - c).area() + (c - k[0]).area() < 0.03 * c.area() + 0.03 * rim), None)
+                    if k:
+                        k[2] = i
+                    else:
+                        live.append([c, i, i])
+            for c, i, j in live:
+                if j - i < 2 and not (i == 0 and j == len(zs) - 1):
+                    continue
+
+                def end(a, b):
+                    for _ in range(7):
+                        z = (a + b) / 2
+                        a, b = (z, b) if (t.slice(float(z)) ^ c).area() > 0.93 * c.area() else (a, z)
+                    return a
+                l0 = lo if i == 0 else end(zs[i], zs[i - 1])
+                l1 = hi if j == len(zs) - 1 else end(zs[j], zs[j + 1])
+                rows.append((c.area() * (l1 - l0), len(rows), (c, d, l0, l1)))
+        for _, _, r in sorted(rows, reverse=True)[:12]:
+            yield r
+
+    def bars(self, q, op):
+        """Straight bars that mend this leftover: [(outline, direction, from, to, bar)]"""
+        ds = list(self.ds)
+        try:
+            ds += [d for d in ways(mesh(q), 6, 0.05) if not any(abs(d @ e) > 0.9999 for e in ds)]
+        except (ValueError, FloatingPointError):
+            pass
+        import manifold3d as md
+        box = np.array(q.bounding_box()).reshape(2, 3)          # only the part round about matters here
+        size = box[1] - box[0]
+        reach = float(np.linalg.norm(size)) - size + 2
+        near = self.b ^ md.Manifold.cube((size + reach).tolist()).translate((box[0] - reach / 2).tolist())
+        best = 0.0
+        for s, d, l0, l1 in self.outlines(q, ds, lambda: best):
+            if time.time() > self.until:
+                return
+            e = min(0.08, 0.1 * (l1 - l0))
+            if l1 - l0 < 0.02 or s.is_empty():
+                continue
+            s = s.simplify(4e-3)
+            bar = air.prism(s, d, l0 + e, l1 - e)
+            wrong = (bar ^ near) if op == "cut" else (bar - near)
+            if not wrong.is_empty():
+                s = s - shadow(wrong, d)[0].simplify(1e-3)
+            for c in parts(s, 0.05):
+                bar = air.prism(c, d, l0, l1)
+                best = max(best, (bar ^ q).volume() / q.volume())
+                yield c, d, l0, l1, bar
+
+    def outside(self, H, opens):
+        """What is to be cut away from the outside of a body, not out of its hollow"""
+        out = []
+        for q in (H - self.b).decompose():
+            if q.volume() < 2e-3 * self.volume:
+                continue
+            m = mesh(q)
+            X = m.V[m.F].mean(1)
+            ends = np.zeros(len(X), bool)
+            for p, n in opens:
+                ends |= np.abs((X - p) @ n) < 0.05
+            on = (self.far(X, H) < 0.05) & ~ends
+            if m.area[on].sum() > 0.1 * m.area.sum():
+                out.append(q)
+        return out
+
+    def bevels(self, H):
+        """Edges of this body that the part has rounded or bevelled: [(points along it, how far it reaches)]. They
+        become fillets and chamfers at the end, so no step has to cut them away."""
+        import manifold3d as md
+        if self.rims is None or self.rims[0] is not H and (self.rims[0] - H).volume() + (H - self.rims[0]).volume() > 1e-9:
+            found, waste = [], {1: [], -1: []}
+            N = mesh(H.simplify(0.004))
+            if len(N.F) < 60000:
+                for run, got in self.measured(unrounded.unbroken(unrounded.chains(N))):
+                    if got and got[0] < 0.06 and got[1] < 0.12 and np.min(got[3]) > 0.1 and np.max(got[3]) < self.most:
+                        found.append((run[0], 1.15 * float(np.max(got[3])) + 0.05))
+                        self.wedges(run, got[2], got[3], waste)
+            join = lambda q: md.Manifold.batch_boolean(q, md.OpType.Add) if q else None
+            self.rims = H, found, join(waste[1]), join(waste[-1])
+        return self.rims[1]
+
+    def measured(self, runs):
+        """[(edge, what the part has along it)]. From one step to the next most edges stay as they are, so what has been
+        measured is kept, and there is a limit to the time this may take."""
+        runs = [x for x in runs if unrounded.length(x) >= unrounded.SHORT]
+        return list(zip(runs, unrounded.measured(runs, self.m, self.tol, self.edges, max(3.0, 0.06 * (self.until - time.time())))))
+
+    @staticmethod
+    def wedges(run, kind, z, waste):
+        """What a fillet or chamfer takes off an edge (or fills into a hollow one), step by step along it"""
+        import manifold3d as md
+        P, n1, n2, _ = run
+        for p, q, a, b in zip(P, P[1:], n1, n2):
+            e = q - p
+            if np.linalg.norm(e) < 1e-6:
+                continue
+            e = e / np.linalg.norm(e)
+            out = float(np.cross(a, b) @ e)
+            convex = 1 if out > 0 else -1
+            half = np.arccos(np.clip(a @ b, -1, 1)) / 2
+            legs = tuple(z) if np.ndim(z) else (float(z) * (np.tan(half) if kind == "fillet" else 1),) * 2
+            pts = [p, q]
+            for n, o, leg in ((a, b, legs[0]), (b, a, legs[1])):
+                w = np.cross(e, n)
+                w = w * np.sign(-(w @ o) * convex)
+                pts += [p + w * leg * 1.02, q + w * leg * 1.02]
+            pts = np.array(pts)
+            off = (a + b) / max(np.linalg.norm(a + b), 1e-9) * convex
+            solid = md.Manifold.hull_points(np.vstack([pts - 0.03 * e, pts + 0.03 * e, pts[:2] + 0.03 * off, pts - 0.02 * off]))
+            if solid.status() == md.Error.NoError and not solid.is_empty():
+                waste[convex].append(solid)
+
+    def is_rim(self, q, rims):
+        """Is this leftover nothing but what a bevel or rounding takes off?"""
+        if not rims:
+            return False
+        X = mesh(q).V
+        ok = np.zeros(len(X), bool)
+        for P, reach in rims:
+            j = np.nonzero(~ok & ((X > P.min(0) - reach) & (X < P.max(0) + reach)).all(1))[0]
+            if len(j):
+                A, d = P[:-1], np.diff(P, axis=0)
+                w = X[j][:, None] - A[None]
+                t = np.clip((w * d[None]).sum(2) / np.maximum((d * d).sum(1), 1e-18), 0, 1)
+                ok[j] = np.linalg.norm(w - t[..., None] * d[None], axis=2).min(1) < reach
+        return ok.mean() > 0.97
+
+    def steps(self, H, hit, only=None):
+        """The best next step: (points, features, how, bar) or None"""
+        H = light(H)
+        rims = self.bevels(H)
+        less = lambda q, waste: q if waste is None else q - waste            # bevels and roundings are made at the end
+        todo = [("cut", less(q, self.rims[2])) for q in only] if only is not None else \
+            [("cut", q) for q in less(H - self.b, self.rims[2]).decompose()] + [("join", q) for q in less(self.b - H, self.rims[3]).decompose()]
+        todo = [(op, q) for op, q in todo if q.volume() > 1e-5 * self.volume and 2 * q.volume() > 0.06 * q.surface_area()]
+        todo = [(op, q) for op, q in todo if not self.is_rim(q, rims)]
+        todo.sort(key=lambda x: -x[1].volume())
+        X, n, rows = self.P[~hit], len(self.P), []
+        for op, q in todo[:8]:
+            key = (op, *np.round(q.bounding_box(), 2), round(q.volume(), 1))
+            if key not in self.seen:
+                got = list(self.bars(q, op))      # the bigger ones; the rest may come up once those are done
+                size = [min((x[4] ^ q).volume() / max(q.volume(), 1e-9), 1) for x in got]
+                self.seen[key] = [got[i] for i in np.argsort([-s for s in size])[:14] if size[i] > 0.02]
+            for c, d, l0, l1, bar in self.seen[key]:
+                corners = sum(len(shells.straight(np.asarray(p, float), 0.06)) for p in c.to_polygons())
+                gain = 100 * self.won(X, bar) / n
+                rows.append((gain - POINT * (1 + 0.08 * min(corners, 30)), gain, op, c, d, l0, l1, bar))
+            if q.volume() > 0.004 * self.volume and op == "cut":     # one that widens or leans on its way: a loft
+                if (key, "loft") not in self.seen:
+                    self.seen[key, "loft"] = []
+                    for a in sorted(self.ds[:7], key=lambda a: shells.change(q, a))[:1]:
+                        got = self.lofted(a, 0.0, q)
+                        if got:
+                            self.seen[key, "loft"].append(got)
+                for fs, bar in self.seen[key, "loft"]:
+                    if (bar ^ self.b).volume() < 0.03 * bar.volume():
+                        fs = [dict(f, op=op) for f in fs]
+                        gain = 100 * self.won(X, bar) / n
+                        rows.append((gain - POINT * cost(fs, self.volume), gain, op, fs, "ready", 0, 0, bar))
+            # perhaps the leftover is a shape of its own, a drilled hole say; not if a straight bar is nearly all of it
+            if any(b[4].volume() < 1.03 * q.volume() and (b[4] ^ q).volume() > 0.97 * q.volume() for b in self.seen[key]):
+                continue
+            if (key, "own") not in self.seen:
+                whole = air.mesh_of(q, self.tol) if q.num_tri() < 2500 else None
+                self.seen[key, "own"] = whole if whole is not None and len(whole.F) < 400 else None
+            if self.seen[key, "own"] is not None:
+                rows.append((100 * self.won(X, q) / n - POINT, None, op, key, None, 0, 0, q))
+        rows.sort(key=lambda r: -r[0])
+        best = None
+        for v, gain, op, c, d, l0, l1, bar in rows[:7]:
+            if best and best[0] >= v or v < 0.08 or time.time() > self.until:
+                break
+            if d is None:                         # looked at once: it stays the same until something cuts into it
+                own = self.seen[c, "own"]
+                fs = own if isinstance(own, list) else self.teller.solve(own, op) or []
+                if any(f["type"] == "sweep" and "path_loops" in f for f in fs):       # a profile led round a rim: that is a fillet at best
+                    fs = []
+                self.seen[c, "own"] = fs
+            else:
+                fs = c if isinstance(d, str) else self.teller.draw(c, d, l0, l1, op)
+            if fs:
+                v = (v + POINT if d is None else gain) - POINT * cost(fs, self.volume)
+                if v > 0.05 and (best is None or v > best[0]):
+                    best = v, fs, op, bar
+        return best
+
+    def shell(self, H, hit, base):
+        """A Shell, if what is not right yet lies at one depth under the surface -> (points, feature, solid, hits)"""
+        X = self.P[~hit]
+        if len(X) < 0.08 * len(self.P):
+            return None
+        g = self.far(X, H)
+        g = g[(g > 0.35) & (g < 0.2 * self.m.diag)]
+        h, e = np.histogram(g, np.arange(0.35, max(1.0, g.max() + 0.1) if len(g) else 1, 0.04))
+        k = int(np.argmax(h)) if len(h) else 0
+        if not len(h) or h[k] < 0.05 * len(self.P):
+            return None
+        t = float(np.median(g[np.abs(g - e[k] - 0.02) < 0.05]))
+        t = next((round(t, d) for d, w in ((1, 0.03), (2, 0.006)) if abs(round(t, d) - t) < w), t)
+        opens, best = self.open_ends(H, base, t), None
+        try:
+            hole = hollow.within(H, t, opens)
+        except RuntimeError:
+            return None
+        G = H - hole
+        now = self.far(self.P, G, NEAR) < NEAR
+        v = 100 * (now.mean() - hit.mean()) - POINT
+        trace("   shell", t, "open", len(opens), "worth", round(v, 1))
+        if v > 1 and opens:
+            n = np.asarray(opens[0][1], float)
+            if all(abs(abs(q @ n) - 1) < 1e-9 for _, q in opens):
+                best = v, dict(type="shell", op="shell", thickness=round(t, 4), open_faces=[p.tolist() for p, _ in opens], normal=n.tolist(),
+                               general=[int(round(q @ n)) for _, q in opens], body=0), G, now
+        return best
+
+    def open_ends(self, H, base, t):
+        """Flat ends of the first body where the part shows its hollow: [(a point on the rim, outward normal)]"""
+        out = []
+        f = base[0]
+        if "plane" not in f:
+            return out
+        n = np.asarray(f["plane"]["n"], float)
+        z = [f["plane"]["offset"], f["plane2"]["offset"] if "plane2" in f else f["plane"]["offset"] + f["dir"] * f["distance"]]
+        u, v = frame(n)
+        turn = np.c_[np.array([u, v, n]), np.zeros(3)].astype(float)
+        T, B = H.transform(turn), self.b.transform(turn)
+        for o, s in ((min(z), -1), (max(z), 1)):
+            face = T.slice(float(o - s * 1e-3))
+            inner = face.offset(-1.5 * t)
+            if inner.is_empty():
+                continue
+            seen = B.slice(float(o - s * 0.02)) ^ inner
+            if seen.area() < 0.5 * inner.area():
+                rim = max((np.asarray(p, float) for p in face.to_polygons()), key=area2)
+                a, b = rim[0], rim[1]
+                w = (a + b) / 2 + 0.3 * t * np.array([-(b - a)[1], (b - a)[0]]) / np.hypot(*(b - a))
+                out.append((w[0] * u + w[1] * v + o * n, s * n))
+        return out
+
+    def grow(self, fs, H, hit):
+        """Step after step -> (points lost, features, share that is right)"""
+        self.seen, line, first = {}, [("base", fs, H)], fs
+        total = lambda: 100 * (1 - hit.mean()) + POINT * sum(cost(x[1], self.volume) for x in line)
+        shelled, start, end = False, H, self.until
+        self.until = end - 0.15 * max(0.0, end - time.time())       # some time to go over it all again at the end
+        while time.time() < self.until and len(line) < 45:
+            sh = None if shelled or self.solid else self.shell(H, hit, first)
+            if sh:                                # a bore in a round bar leaves an even wall as well: a hole is plainer
+                one = self.steps(H, hit, list((H - self.b).decompose()))
+                if one and one[0] > 0.6 * sh[0] and all(
+                        f["type"] == "hole" or f["type"] == "extrude" and f["loops"][0].ents[0]["t"] == "circle" for f in one[1]):
+                    sh = None
+            if sh and sh[0] > 6:                  # openings in the skin first: the wall of a Shell then follows them
+                f = sh[1]
+                ends = [(np.array(p), np.array(f["normal"]) * s) for p, s in zip(f["open_faces"], f["general"])]
+                for _ in range(3):
+                    best = self.steps(H, hit, self.outside(H, ends))
+                    if best is None or best[0] < 0.3 and best[3].volume() < 0.01 * self.volume:
+                        break
+                    v, fs, op, bar = best
+                    trace("    opening", [f["type"] for f in fs], "worth", round(v, 2))
+                    line.append((op, fs, bar))
+                    H = H - bar
+                    hit = self.far(self.P, H, NEAR) < NEAR
+                sh = self.shell(H, hit, first) or sh
+            best = self.steps(H, hit) if not sh or sh[0] < 6 else None     # hollow, no doubt: that comes before all details
+            if sh and (best is None or sh[0] > best[0]):
+                _, f, H, hit = sh
+                line.append(("shell", [f], None))
+                shelled = True
+                self.seen = {}
+                continue
+            if best is None:
+                break
+            v, fs, op, bar = best
+            trace("   ", op, [f["type"] for f in fs], "worth", round(v, 2))
+            if self.turn is not None and v > 0.05:
+                repeated, ring = self.all_round(fs, bar, hit)
+                if ring is not bar:               # repeating it has to earn its keep, and must not spoil what was right
+                    alone, group = ((H - b if op == "cut" else H + b) for b in (bar, ring))
+                    alone, group = (self.far(self.P, b, NEAR) < NEAR for b in (alone, group))
+                    extra = int(group.sum() - alone.sum())
+                    if extra >= 2 and (hit & ~group).sum() <= (hit & ~alone).sum() + max(1, extra // 10):
+                        fs, bar = repeated, ring
+            new = (op, fs, bar)
+            G = H - bar if op == "cut" else H + bar
+            now = self.far(self.P, G, NEAR) < NEAR      # what was right before may not be any more
+            if shelled and v > 0.6:               # would it be better done before the Shell?
+                k = next(i for i, x in enumerate(line) if x[0] == "shell")
+                other = self.play(line[:k] + [new] + line[k:])
+                if other and other[1].mean() > now.mean() + 0.002:
+                    trace("     before the shell: %.1f%% instead of %.1f%%" % (100 * other[1].mean(), 100 * now.mean()))
+                    line, (G, now) = line[:k] + [new] + line[k:], other
+                    self.seen = {}
+                    H, hit = G, now
+                    continue
+            line.append(new)
+            H, hit = G, now
+            if self.keep:                         # should the time run out, this much is safe
+                self.keep([f for x in line for f in x[1]])
+        self.until = end
+        line, hit = self.pruned(line, hit)
+        return total(), [f for x in line for f in x[1]], float(hit.mean())
+
+    def all_round(self, fs, bar, hit):
+        """A step on a turned part that is needed several times, evenly spaced about its axis: once, and a pattern"""
+        import manifold3d as md
+        if any(f["type"] not in ("extrude", "hole") or f["type"] == "hole" and len(f["points"]) > 1 for f in fs):
+            return fs, bar
+        if len({f.get("op", "cut") for f in fs}) != 1:        # an outer cut with an island put back: not to be taken apart
+            return fs, bar
+        a, c = self.turn
+        K = np.array([[0, -a[2], a[1]], [a[2], 0, -a[0]], [-a[1], a[0], 0]])
+
+        def turned(t):
+            R = np.eye(3) + np.sin(t) * K + (1 - np.cos(t)) * K @ K
+            return bar.transform(np.c_[R, c - R @ c])
+        X = self.P[~hit]
+        gain = self.won(X, bar)
+        if gain < 2 or (bar - turned(1.0)).volume() < 0.02 * bar.volume():      # round about the axis itself
+            return fs, bar
+        for n in range(48, 1, -1):
+            if time.time() > self.until:
+                break
+            step, copies = 2 * np.pi / n, []
+            for k in sorted(range(1, n), key=lambda k: min(k, n - k)):
+                b = turned(k * step)
+                if self.won(X, b) < 0.6 * gain - 1 or not copies and (b ^ bar).volume() > 0.05 * bar.volume():
+                    break
+                copies.append(b)
+            if len(copies) == n - 1:
+                trace("     and", n, "times round the axis")
+                ring = dict(type="pattern_circ", axis=np.round(a, 7).tolist(), point=np.round(c, 6).tolist(), count=n, op="pattern", of=list(fs))
+                return fs + [ring], md.Manifold.batch_boolean([bar, *copies], md.OpType.Add)
+        return fs, bar
+
+    def pruned(self, line, hit):
+        """The history without the steps it can do without, and with the ends of the others where the part has a face.
+        A step that looked good early on is often covered by later ones. (Going backwards like this is described for CADFit
+        by Nehme et al. and, with adjusting the dimensions, for ICAD; see the README.)"""
+        lost = lambda line, hit: 100 * (1 - hit.mean()) + POINT * sum(cost(x[1], self.volume) for x in line)
+        now = lost(line, hit)
+        for x in sorted(line[1:], key=lambda x: x[2].volume() if x[2] is not None else 9e9):
+            if time.time() > self.until:
+                return line, hit
+            if x[2] is None:                      # the Shell stays
+                continue
+            rest = [y for y in line if y is not x]
+            got = self.play(rest)
+            # only what adds nothing at all: a small hole is next to nothing of the surface, but no less part of the design
+            if got and got[1].mean() >= hit.mean() - 2e-4 and lost(rest, got[1]) < now - 0.01:
+                trace("    not needed:", x[0], [f["type"] for f in x[1]], "gain", round(now - lost(rest, got[1]), 2))
+                line, hit = rest, got[1]
+                now = lost(line, hit)
+        N, C = self.m.N, self.m.V[self.m.F].mean(1)
+        for k in range(len(line)):                # does an end lie a little beside a flat face of the part?
+            kind, fs, bar = line[k]
+            if bar is None or len(fs) != 1 or fs[0]["type"] != "extrude" or "taper" in fs[0]:
+                continue
+            for which in (0, 1):
+                if time.time() > self.until:
+                    return line, hit
+                f = line[k][1][0]
+                n = np.asarray(f["plane"]["n"], float)
+                a = f["plane"]["offset"]
+                ends = [a, a + f["dir"] * f["distance"]]
+                flat = np.abs(N @ n) > 0.9999
+                z = C[flat] @ n
+                near = (np.abs(z - ends[which]) < 0.8) & (np.abs(z - ends[which]) > 0.004)
+                if not near.any():
+                    continue
+                lv = np.round(z[near], 3)
+                q = max(np.unique(lv), key=lambda v: self.m.area[flat][near][np.abs(lv - v) < 0.002].sum())
+                if self.m.area[flat][near][np.abs(lv - q) < 0.002].sum() < 0.05 * abs(f["loops"][0].area):
+                    continue
+                new = list(ends)
+                new[which] = float(q)
+                if (new[1] - new[0]) * f["dir"] < 0.02:
+                    continue
+                g = dict(f, plane=dict(f["plane"], o=(np.asarray(f["plane"]["o"], float) + (new[0] - a) * n).tolist(), offset=round(new[0], 10)),
+                         distance=float(abs(new[1] - new[0])))
+                from .verify import simulate
+                try:
+                    b = simulate([dict(g, op="new", body=0)], 1)[0]
+                except (ValueError, RuntimeError, IndexError):
+                    continue
+                other = line[:k] + [(kind, [g], b)] + line[k + 1:]
+                got = self.play(other)
+                if got and lost(other, got[1]) < now - 0.02:
+                    trace("    end moved from", round(ends[which], 3), "to", q, "gain", round(now - lost(other, got[1]), 2))
+                    line, hit = other, got[1]
+                    now = lost(line, hit)
+        return line, hit
+
+    def play(self, line):
+        """The solid a line of steps leads to, and which points are right on it"""
+        H = line[0][2]
+        for kind, fs, bar in line[1:]:
+            if kind == "shell":
+                f = fs[0]
+                try:
+                    H = H - hollow.within(H, f["thickness"], [(np.array(p), np.array(f["normal"]) * s) for p, s in zip(f["open_faces"], f["general"])])
+                except RuntimeError:
+                    return None
+            else:
+                H = H - bar if kind == "cut" else H + bar
+        return H, self.far(self.P, H, NEAR) < NEAR
+
+
+KINDS = "outline", "loft", "stretch", "rods", "turned"
+
+
+def model(rec, m, tol, pick=0, patience=120):
+    """A complete history, or None. pick: the kind of body to start from."""
+    if pick >= len(KINDS):
+        return None
+    h = Hand(rec, m, tol, time.time() + patience)
+    h.teller.rounds, h.teller.rough = True, 0.02
+    got = h.base(KINDS[pick])
+    if got is None:
+        return None
+    lost, feats, right = h.grow(*got)
+    trace("  from", KINDS[pick], "lost", round(lost, 1), "right %.1f%%" % (100 * right), "steps", len(feats))
+    if right < 0.4:
+        return None
+    feats[0]["op"] = "new"
+    overshoot([f for f in feats[1:] if f["type"] == "extrude"], m)
+    for f in feats:
+        f["body"] = 0
+        f.setdefault("piece", 0)
+    return feats

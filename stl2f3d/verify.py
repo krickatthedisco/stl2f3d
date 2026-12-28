@@ -1,0 +1,573 @@
+"""Closed-loop check: rebuild the recipe and measure it against the STL."""
+import numpy as np
+from .mesh import Mesh
+from .segment import basis, unit
+
+
+def _exact(P, A, AB, AC):
+    """Point-triangle distances for matching rows."""
+    d11, d12, d22 = (AB * AB).sum(-1), (AB * AC).sum(-1), (AC * AC).sum(-1)
+    det = np.maximum(d11 * d22 - d12 ** 2, 1e-300)
+
+    def edge(W, E, L):
+        t = np.clip((W * E).sum(-1) / np.maximum(L, 1e-300), 0, 1)
+        return ((W - t[..., None] * E) ** 2).sum(-1)
+    W = P - A
+    b1, b2 = (W * AB).sum(-1), (W * AC).sum(-1)
+    s, t = (d22 * b1 - d12 * b2) / det, (d11 * b2 - d12 * b1) / det
+    s, t = np.clip(s, -9, 9), np.clip(t, -9, 9)
+    q = ((W - s[..., None] * AB - t[..., None] * AC) ** 2).sum(-1)
+    e = np.minimum(np.minimum(edge(W, AB, d11), edge(W, AC, d22)), edge(W - AB, AC - AB, ((AC - AB) ** 2).sum(-1)))
+    inside = (s >= 0) & (t >= 0) & (s + t <= 1)
+    thin = det < 1e-11 * d11 * d22                # a needle: the digits do not suffice for that, but they do for its normal
+    if np.any(thin):
+        w, x, y = (np.broadcast_to(v, W.shape)[thin] for v in (W, AB, AC))
+        n = np.cross(x, y)
+        a2, k, l = (n * n).sum(-1), (np.cross(w, y) * n).sum(-1), (np.cross(x, w) * n).sum(-1)
+        inside[thin] = (a2 > 1e-300) & (k >= 0) & (l >= 0) & (k + l <= a2)
+        q[thin] = (w * n).sum(-1) ** 2 / np.maximum(a2, 1e-300)
+    return np.sqrt(np.where(inside, q, e))
+
+
+def pieces(T, size, most=400000):
+    """Triangles cut in halves until none is longer than `size` -> pieces, the triangle each belongs to"""
+    own, done, ids = np.arange(len(T)), [], []
+    while True:
+        e = np.linalg.norm(np.roll(T, -1, 1) - T, axis=2)
+        k, big = e.argmax(1), e.max(1) > size
+        if sum(map(len, done)) + len(T) + big.sum() > most:
+            big[:] = False
+        done.append(T[~big])
+        ids.append(own[~big])
+        T, k, own = T[big], k[big], own[big]
+        if not len(T):
+            return np.concatenate(done), np.concatenate(ids)
+        r = np.arange(len(T))
+        a, b, c = T[r, k], T[r, (k + 1) % 3], T[r, (k + 2) % 3]
+        h = (a + b) / 2
+        T, own = np.concatenate([np.stack([a, h, c], 1), np.stack([h, b, c], 1)]), np.r_[own, own]
+
+
+def _net(T):
+    """The triangles in trees by size, so that a few large ones do not widen the search for all"""
+    from scipy.spatial import cKDTree
+    C = T.mean(1)
+    R = np.linalg.norm(T - C[:, None], axis=2).max(1)
+    size = np.floor(np.log(np.maximum(R, 1e-9)) / np.log(2.5)).astype(int)
+    trees = []
+    for k in np.unique(size):
+        i = np.nonzero(size == k)[0]
+        trees.append((i, R[i].max(), cKDTree(C[i])))
+    return C, R, T[:, 0], T[:, 1] - T[:, 0], T[:, 2] - T[:, 0], cKDTree(C), trees
+
+
+def closest(P, m, cap=None):
+    """Exact distance from each point to the mesh, and the triangle it belongs to. Long thin triangles, which files from
+    CAD are full of, make the search near the surface slow; so there they are looked up in short pieces.
+    cap: distances beyond this need not be exact, only not too small; that is much quicker for points far away"""
+    if getattr(m, "_near", None) is None:
+        m._near, m._fine, m._asked = _net(m.V[m.F]), None, 0
+    P = np.asarray(P, float)
+    if not len(P):
+        return np.zeros(0), np.zeros(0, int)
+    m._asked += len(P)
+    if m._fine is None and (m._asked > 1500 or cap) and len(m.F) > 300:
+        step = float(np.linalg.norm(np.ptp(m.V, axis=0))) / 50
+        T, own = pieces(m.V[m.F], step)
+        m._fine = (step, own, _net(T))
+    if m._fine is None:
+        return _search(P, m._near, cap=cap)
+    step, own, net = m._fine
+    if cap:
+        out, who = _search(P, net, cap=cap)
+        return out, own[who]
+    who = net[5].query(P)[1]
+    out = _exact(P, net[2][who], net[3][who], net[4][who])
+    close = out < step
+    if close.any():
+        out[close], who[close] = _search(P[close], net, who[close], out[close])
+    who = own[who]
+    if not close.all():
+        out[~close], who[~close] = _search(P[~close], m._near)
+    return out, who
+
+
+def _search(P, net, who=None, out=None, cap=None):
+    C, R, A, AB, AC, whole, trees = net
+    if who is None:
+        who = whole.query(P)[1]
+        out = _exact(P, A[who], AB[who], AC[who])     # something to beat
+    for idx, most, tree in trees:
+        reach = (out if cap is None else np.minimum(out, cap)) + most + 1e-9
+        i = 0
+        while i < len(P):                         # all candidate pairs at once, in handy portions
+            j = min(i + 2000, len(P))
+            near = tree.query_ball_point(P[i:j], reach[i:j])
+            many = np.array([len(k) for k in near])
+            if many.sum():
+                own = np.repeat(np.arange(i, j), many)
+                k = idx[np.concatenate([q for q in near if q]).astype(int)]
+                ok = np.linalg.norm(P[own] - C[k], axis=1) <= R[k] + out[own] + 1e-9
+                own, k = own[ok], k[ok]
+                for a in range(0, len(own), 200000):
+                    x, y = own[a:a + 200000], k[a:a + 200000]
+                    D = _exact(P[x], A[y], AB[y], AC[y])
+                    at = np.r_[0, np.nonzero(np.diff(x))[0] + 1]
+                    low = np.minimum.reduceat(D, at)
+                    hit = np.nonzero(D == np.repeat(low, np.diff(np.r_[at, len(x)])))[0]
+                    first = hit[np.searchsorted(hit, at)]
+                    better = low < out[x[at]]
+                    out[x[at][better]], who[x[at][better]] = low[better], y[first[better]]
+            i = j
+    return out, who
+
+
+def chord_error(m):
+    """How far each flat facet can sit inside the curved surface it approximates.
+    For a smooth surface the gap under an edge E is E.(n2 - n1) / 8."""
+    order = np.argsort(m.F.reshape(-1), kind="stable")
+    v = m.F.reshape(-1)[order]
+    first = np.r_[0, np.nonzero(np.diff(v))[0] + 1]
+    count = np.diff(np.r_[first, len(v)])
+    cn = np.zeros((len(order), 3))                       # smooth normal at every triangle corner
+    cos = np.cos(np.radians(31))
+    for k in np.unique(count):
+        c = order[first[count == k][:, None] + np.arange(k)]
+        n, w = m.N[c // 3], m.area[c // 3]
+        use = (np.einsum("aik,ajk->aij", n, n) > cos) * w[:, None, :]
+        q = np.einsum("aij,ajk->aik", use, n)
+        cn[c] = q / np.maximum(np.linalg.norm(q, axis=2), 1e-300)[..., None]
+    cn = cn.reshape(-1, 3, 3)
+    T = m.V[m.F]
+    gap = np.abs(np.einsum("ijk,ijk->ij", np.roll(T, -1, 1) - T, np.roll(cn, -1, 1) - cn)) / 8
+    return 1.3 * gap.max(1)
+
+
+def sample(m, n, rng):
+    p = m.area / m.area.sum()
+    f = rng.choice(len(p), n, p=p)
+    r = np.sqrt(rng.random(n))
+    s = rng.random(n)
+    T = m.V[m.F[f]]
+    return (1 - r)[:, None] * T[:, 0] + (r * (1 - s))[:, None] * T[:, 1] + (r * s)[:, None] * T[:, 2], f
+
+
+def simulate(features, bodies, raw=False, start=None):
+    """Mesh rebuild of everything except edge blends and thread grooves.
+    raw: use the original facet outlines, so unchanged walls cancel exactly in a difference.
+    start: solids the bodies begin with, instead of nothing."""
+    import manifold3d as md
+    A3 = lambda x: np.asarray(x, float)
+
+    def add(a, b):
+        # manifold3d 4.0.0: a solid once added to an *empty* Manifold no longer merges
+        # with later ones, so never start a sum from Manifold()
+        return b if a is None else a + b
+
+    def prism(loops, pl, d, taper=0.0, op="new"):
+        """A hair of overlap (more at the sketch plane) so touching solids merge without a skin."""
+        side, lead, tail = dict(new=(0, 0, 0), join=(2e-3, .01, 0), cut=(1e-3, .01, 1e-3))[op]
+        if raw:
+            side, lead, tail = side / 10, lead / 40, tail / 10
+        ex = None
+        for q in loops:
+            P = np.asarray(q.raw) if raw and not taper and q.raw is not None else q.polygon(0.05)
+            P = P if Mesh2(P) > 0 else P[::-1]
+            if taper:
+                c = md.CrossSection([P]).offset(-d * np.tan(np.radians(taper)), md.JoinType.Miter, 10.0)
+                R = max(c.to_polygons(), key=len)
+                k = np.argmin(np.linalg.norm(R[None] - P[:, None], axis=2), axis=1)
+                ex = add(ex, skin(P, R[k], d))
+            else:
+                ex = add(ex, md.Manifold.extrude(md.CrossSection([P]).offset(side, md.JoinType.Miter, 4.0), d + lead + tail)
+                         .translate([0, 0, -lead]))
+        return ex
+
+    def skin(P, R, d):
+        n = len(P)
+        V = np.vstack([np.c_[P, np.zeros(n)], np.c_[R, np.full(n, d)], [[*P.mean(0), 0], [*R.mean(0), d]]])
+        F = []
+        for i in range(n):
+            j = (i + 1) % n
+            F += [(i, j, n + j), (i, n + j, n + i), (2 * n, j, i), (2 * n + 1, n + i, n + j)]
+        return md.Manifold(md.Mesh64(vert_properties=V, tri_verts=np.array(F, np.uint64)))
+
+    def curve3(P):
+        from scipy.interpolate import CubicSpline
+        s = np.r_[0, np.cumsum(np.sqrt(np.linalg.norm(np.diff(P, axis=0), axis=1)))]
+        return CubicSpline(s, P)(np.linspace(0, s[-1], 10 * len(P)))
+
+    def solid(V, F):
+        m = Mesh(V, np.array(F))
+        m = m if m.volume > 0 else m.flipped()
+        return md.Manifold(md.Mesh64(vert_properties=m.V, tri_verts=m.F.astype(np.uint64)))
+
+    def bar(C, S, frames):
+        """Any section along a path, with flat ends."""
+        n, k = len(C), len(S)
+        V = np.vstack([c + S[:, :1] * u + S[:, 1:] * v for c, (u, v) in zip(C, frames)])
+        F = [t for i in range(n - 1) for j in range(k) for t in
+             ((i * k + j, i * k + (j + 1) % k, (i + 1) * k + (j + 1) % k), (i * k + j, (i + 1) * k + (j + 1) % k, (i + 1) * k + j))]
+        T = np.asarray(md.triangulate([S]))
+        F += [tuple(t[::-1]) for t in T] + [tuple(t + (n - 1) * k) for t in T]
+        return solid(V, F)
+
+    def blended(f):
+        """Loft through sections of any shape, matched by direction from their centres."""
+        from .skins import blend, in_step
+        S = [(f["plane"], f["loops"][0])] + [(q["plane"], q["loops"][0]) for q in f.get("mids", [])] + [(f["plane2"], f["loops2"][0])]
+        if "swing" in f:                          # sections in planes through an axis
+            from scipy.interpolate import CubicSpline
+            M = in_step([q for _, q in S])
+            X = np.array([A3(p["o"]) + q @ np.array([p["u"], p["v"]], float) for (p, _), q in zip(S, M)])
+            k = np.r_[0, np.cumsum(np.linalg.norm(np.diff(X, axis=0), axis=2).mean(1))]
+            Q = CubicSpline(k, X, axis=0)(np.linspace(0, k[-1], 8 * len(S)))
+            n, k = Q.shape[:2]
+            F = [w for i in range(n - 1) for j in range(k) for w in
+                 ((i * k + j, i * k + (j + 1) % k, (i + 1) * k + (j + 1) % k), (i * k + j, (i + 1) * k + (j + 1) % k, (i + 1) * k + j))]
+            for i, flip in ((0, True), (n - 1, False)):
+                T = np.asarray(md.triangulate([M[0] if i == 0 else M[-1]])) + i * k
+                F += [tuple(w[::-1]) if flip else tuple(w) for w in T]
+            return solid(Q.reshape(-1, 3), F)
+        z = np.array([p["offset"] for p, _ in S])
+        M = in_step([q for _, q in S])
+        t = np.linspace(z[0], z[-1], 40 if len(S) > 2 else 2)
+        Q = blend(z, M, t) if len(S) > 2 else M
+        pl, k = f["plane"], M.shape[1]
+        V = np.vstack([np.c_[q, np.full(k, h)] for q, h in zip(Q, t)]) @ np.array([pl["u"], pl["v"], pl["n"]], float)
+        F = [w for i in range(len(t) - 1) for j in range(k) for w in
+             ((i * k + j, i * k + (j + 1) % k, (i + 1) * k + (j + 1) % k), (i * k + j, (i + 1) * k + (j + 1) % k, (i + 1) * k + j))]
+        for i, flip in ((0, True), (len(t) - 1, False)):
+            T = np.asarray(md.triangulate([Q[i]])) + i * k
+            F += [tuple(w[::-1]) if flip else tuple(w) for w in T]
+        return solid(V, F)
+
+    def tube(C, r, frames):
+        k = 40
+        a = np.arange(k) * 2 * np.pi / k
+        V = np.vstack([c + r * (np.cos(a)[:, None] * u + np.sin(a)[:, None] * v) for c, (u, v) in zip(C, frames)]
+                      + [C[0], C[-1]])
+        F, n = [], len(C)
+        for i in range(n - 1):
+            for j in range(k):
+                p, q = i * k + j, i * k + (j + 1) % k
+                F += [(p, q, q + k), (p, q + k, p + k)]
+        for j in range(k):
+            F += [(n * k, (j + 1) % k, j), (n * k + 1, (n - 1) * k + j, (n - 1) * k + (j + 1) % k)]
+        m = Mesh(V, F)
+        return md.Manifold(md.Mesh64(vert_properties=V, tri_verts=(m if m.volume > 0 else m.flipped()).F.astype(np.uint64)))
+
+    def path_points(path):
+        C, D = [], []
+        for e in path:
+            a, b = (A3(e["a"]), A3(e["b"])) if "a" in e else (None, None)
+            if e["t"] == "spline":
+                Q = curve3(A3(e["pts"]))
+                C += list(Q)
+                T = np.gradient(Q, axis=0)
+                D += list(T / np.linalg.norm(T, axis=1)[:, None])
+                continue
+            if e["t"] == "line":
+                C += [a, b]
+                D += [unit(b - a)] * 2
+            else:
+                c = A3(e["c"])
+                x, mid = a - c, A3(e["mid"]) - c
+                ang = 2 * np.arccos(np.clip(unit(x) @ unit(mid), -1, 1))
+                nrm = unit(np.cross(x, mid))
+                for t in np.linspace(0, ang, 25):
+                    p = np.cos(t) * x + np.sin(t) * np.cross(nrm, x)
+                    C.append(c + p)
+                    D.append(unit(np.cross(nrm, p)))
+        keep = [0] + [i for i in range(1, len(C)) if np.linalg.norm(C[i] - C[i - 1]) > 1e-6]
+        return np.array(C)[keep], np.array(D)[keep]
+
+    def around(f):
+        """Section led round a closed outline, mitred at its corners."""
+        P = f["path_loops"][0].polygon(0.15)
+        P = P[np.hypot(*(P - np.roll(P, 1, 0)).T) > 1e-6]
+        S = f["loops"][0].polygon(0.05)
+        S = S if Mesh2(S) > 0 else S[::-1]
+        pl, sp = f["path_plane"], f["plane"]
+        d = np.roll(P, -1, 0) - P
+        d /= np.hypot(*d.T)[:, None]
+        q = np.c_[d[:, 1], -d[:, 0]]
+        m = q + np.roll(q, 1, 0)
+        m = m / np.maximum((m * m).sum(1) / 2, 0.3)[:, None]
+        U, V_, N = A3(pl["u"]), A3(pl["v"]), A3(pl["n"])
+        C = A3(pl["o"]) + P[:, :1] * U + P[:, 1:] * V_
+        W = m[:, :1] * U + m[:, 1:] * V_
+        k0 = int(np.argmin(np.linalg.norm(C - A3(sp["o"]) - ((A3(pl["o"]) - A3(sp["o"])) @ N) * N, axis=1)))
+        sg = np.sign(W[k0] @ A3(sp["u"])) or 1
+        base = C - ((C[0] - A3(sp["o"])) @ N) * N
+        up = A3(sp["v"])
+        X = base[:, None] + sg * S[None, :, :1] * W[:, None] + S[None, :, 1:] * up
+        n, k = len(P), len(S)
+        idx = lambda i, j: (i % n) * k + j % k
+        F = [t for i in range(n) for j in range(k) for t in ((idx(i, j), idx(i, j + 1), idx(i + 1, j + 1)), (idx(i, j), idx(i + 1, j + 1), idx(i + 1, j)))]
+        g = Mesh(X.reshape(-1, 3), np.array(F))
+        g = g if g.volume > 0 else g.flipped()
+        return md.Manifold(md.Mesh64(vert_properties=g.V, tri_verts=g.F.astype(np.uint64)))
+
+    def tool(f):
+        k = f["type"]
+        if k == "sweep" and "path_loops" in f:
+            return around(f)
+        if k == "sweep" and "loops" in f:
+            C, D = path_points(f["path"])
+            pl, S = f["plane"], f["loops"][0].polygon(0.05)
+            S = S if Mesh2(S) > 0 else S[::-1]
+            c0 = A3(C[0])
+            S = S - [c0 @ A3(pl["u"]), c0 @ A3(pl["v"])]
+            u, v, fr = A3(pl["u"]), A3(pl["v"]), []
+            for d in D:                           # carried along without twisting
+                v = unit(v - d * (v @ d))
+                fr.append((np.cross(v, d), v))
+            return bar(C, S, fr)
+        if k == "twist":
+            pl = f["plane"]
+            c = np.array([A3(f["center"]) @ A3(pl["u"]), A3(f["center"]) @ A3(pl["v"])])
+            P = f["loops"][0].polygon(0.1) - c
+            P = P if Mesh2(P) > 0 else P[::-1]
+            n = max(8, int(abs(f["angle"]) / 2))
+            ex = md.Manifold.extrude(md.CrossSection([P]), f["distance"], n, f["angle"])
+            return ex.transform(np.c_[A3(pl["u"]), A3(pl["v"]), A3(pl["n"]), A3(pl["o"]) + c[0] * A3(pl["u"]) + c[1] * A3(pl["v"])])
+        if k == "sweep":
+            C, D = path_points(f["path"])
+            u = basis(D[0])[0]
+            fr = []
+            for d in D:
+                u = unit(u - d * (u @ d))
+                fr.append((u, np.cross(d, u)))
+            return tube(C, f["diameter"] / 2, fr)
+        if k == "coil":
+            from .mesh import frame
+            a, c = A3(f["axis"]), A3(f["point"])
+            u, v = frame(a)
+            sg = -1 if f["left_hand"] else 1
+            t = np.linspace(0, 2 * np.pi * f["turns"], int(60 * f["turns"]) + 2)
+            th = np.radians(f["start_angle"]) + sg * t
+            R = f["diameter"] / 2
+            er = np.cos(th)[:, None] * u + np.sin(th)[:, None] * v
+            C = c - a * (c @ a) + R * er + (f["start_height"] + f["pitch"] * t / (2 * np.pi))[:, None] * a
+            tg = R * sg * (-np.sin(th)[:, None] * u + np.cos(th)[:, None] * v) + f["pitch"] / (2 * np.pi) * a
+            fr = [(e, np.cross(unit(g), e)) for e, g in zip(er, tg)]
+            s = f["section"]
+            if s["shape"] == "rect":
+                w, h = s["width"] / 2, s["height"] / 2
+                return bar(C, np.array([[-w, -h], [w, -h], [w, h], [-w, h]]), [(e, np.cross(unit(g), e)) for e, g in zip(er, tg)])
+            return tube(C, s.get("diameter", s.get("width", 0)) / 2, fr)
+        pl = f["plane"]
+        M = np.c_[pl["u"], pl["v"], pl["n"], pl["o"]].astype(float)
+        if k == "extrude":
+            ex = prism(f["loops"], pl, f["distance"], f.get("taper", 0), f["op"])
+            if f["dir"] < 0:
+                ex = ex.mirror([0, 0, 1])
+            ex = ex.transform(M)
+            if "until" in f:                      # stops at a sloping face
+                n, d = A3(f["until"]["n"]), f["until"]["offset"]
+                side = np.sign(n @ A3(pl["n"])) * f["dir"]
+                ex = ex.trim_by_plane((-side * n).tolist(), -side * d)
+            return ex
+        if k == "loft":
+            ex = None
+            if len(f["loops"]) == 1 and ("mids" in f or len(f["loops"][0].ents) != len(f["loops2"][0].ents)):
+                return blended(f)
+            for p, q in zip(f["loops"], f["loops2"]):
+                P, Q = p.polygon(0.05), q.polygon(0.05)
+                if len(P) != len(Q):              # arcs of different size get different numbers of points
+                    from .skins import in_step
+                    PQ = in_step([p, q])
+                    if PQ is None:
+                        raise ValueError("the two ends of %s do not match" % f.get("name", "a tapered block"))
+                    P, Q = PQ
+                ex = add(ex, skin(P, Q, f["distance"]))
+            return ex.transform(M)
+        if k == "revolve":
+            x0 = f["axis2d"][0][0]
+            P = [q.polygon(0.05) - [x0, 0] for q in f["loops"]]
+            P = [np.c_[np.maximum(p[:, 0], 0), p[:, 1]] for p in P]
+            ex = md.Manifold.revolve(md.CrossSection([p if Mesh2(p) > 0 else p[::-1] for p in P]), 96)
+            # manifold revolves (x, y) -> (x, z); map z onto the axis
+            a = A3(pl["v"])
+            e = A3(pl["u"])
+            pt = A3(f["point"])
+            o = pt - a * (pt @ a)
+            return ex.transform(np.c_[e, np.cross(a, e), a, o])
+
+    def hole(f, p):
+        d = A3(f["dir"])
+        u, v = basis(d)
+        r = f["diameter"] / 2
+        # an opening on a curved face needs some extra length, but not where a wall stands behind it
+        L = f["depth"] + (0 if not f["through"] or f.get("through_all") is False else 2 * r)
+        c = lambda r0, r1, h, z=0.0: md.Manifold.cylinder(h, r0, r1, 72).translate([0, 0, z])
+        t = c(r, r, L + .01, -.01)               # start a hair above the face
+        if f["kind"] == "counterbore":
+            t += c(f["cb_diameter"] / 2, f["cb_diameter"] / 2, f["cb_depth"] + .01, -.01)
+        if f["kind"] == "countersink":
+            R = f["cs_diameter"] / 2
+            t += c(R, R, .01, -.01)
+            t += c(R, r, (R - r) / np.tan(np.radians(f["cs_angle"] / 2)))
+        if f["tip_angle"] < 179.9:
+            t += c(r, 0, r / np.tan(np.radians(f["tip_angle"] / 2)), L)
+        return t.transform(np.c_[u, v, d, A3(p)])
+
+    B = list(start) if start else [None] * bodies
+    for f in features:
+        b, k = f["body"], f["type"]
+        if k in ("fillet", "chamfer", "thread") or (B[b] is None and k not in ("extrude", "loft", "revolve", "sweep", "coil", "twist")):
+            continue
+        if k == "hole":
+            for p in f["points"]:
+                B[b] -= hole(f, p)
+        elif k == "shell" and "general" in f:
+            from .hollow import within
+            B[b] -= within(B[b], f["thickness"], [(q, A3(f["normal"]) * s) for q, s in zip(f["open_faces"], f["general"])])
+        elif k == "shell":
+            base = next(q for q in features if q["body"] == b and q["type"] == "extrude")
+            pl, t = base["plane"], f["thickness"]
+            P = base["loops"][0].polygon(0.05)
+            P = md.CrossSection([P if Mesh2(P) > 0 else P[::-1]]).offset(-t, md.JoinType.Miter, 10.0)
+            if f.get("corner"):                   # the corners outside are rounded, so those inside are as well
+                P = P.offset(-f["corner"], md.JoinType.Miter, 10.0).offset(f["corner"], md.JoinType.Round, 2.0, 128)
+            s = [A3(q) @ A3(pl["n"]) - pl["offset"] for q in f["open_faces"]]
+            z = sorted([0.0, base["dir"] * base["distance"]])
+            lo = z[0] - 1 if any(abs(q - z[0]) < .01 for q in s) else z[0] + t
+            hi = z[1] + 1 if any(abs(q - z[1]) < .01 for q in s) else z[1] - t
+            c = md.Manifold.extrude(P, hi - lo).translate([0, 0, lo])
+            B[b] -= c.transform(np.c_[pl["u"], pl["v"], pl["n"], pl["o"]].astype(float))
+        elif k == "mirror":
+            n, off = A3(f["plane"]["n"]), f["plane"]["offset"]
+            for s in f["of"]:
+                t = tool(s).mirror(list(map(float, n))).translate(list(map(float, 2 * off * n)))
+                B[b] = B[b] - t if s["op"] == "cut" else B[b] + t
+        elif k in ("pattern_rect", "pattern_circ"):
+            if k == "pattern_rect":
+                D = [(A3(d["dir"]) * d["spacing"], d["count"]) for d in f["directions"]] + [(np.zeros(3), 1)]
+                mv = [np.c_[np.eye(3), i * D[0][0] + j * D[1][0]] for i in range(D[0][1]) for j in range(D[1][1]) if i or j]
+            else:
+                a, c, mv = A3(f["axis"]), A3(f["point"]), []
+                K = np.array([[0, -a[2], a[1]], [a[2], 0, -a[0]], [-a[1], a[0], 0]])
+                step = np.radians(f["angle"]) / (f["count"] - 1) if "angle" in f else 2 * np.pi / f["count"]
+                for i in range(1, f["count"]):
+                    g = step * i
+                    R = np.eye(3) + np.sin(g) * K + (1 - np.cos(g)) * K @ K
+                    mv.append(np.c_[R, c - R @ c])
+            for s in f["of"]:
+                t = hole(s, s["points"][0]) if s["type"] == "hole" else tool(s)
+                for M in mv:
+                    B[b] = B[b] - t.transform(M) if s["op"] == "cut" else B[b] + t.transform(M)
+        else:
+            t = tool(f)
+            if t is None or t.is_empty():         # manifold3d 4.0.0 can crash later on after joining nothing
+                continue
+            B[b] = add(B[b], t) if f["op"] != "cut" or B[b] is None else B[b] - t
+    B = [b for b in B if b is not None]
+    for b in B:                                   # work it out now: done later, the library can crash
+        b.num_tri()
+    return B
+
+
+def Mesh2(P):
+    from .mesh import area2
+    return area2(P)
+
+
+def film(Q, n, m, thick=0.02, own=None):
+    """Points on a skin or gap thinner than `thick`: an artefact of simulated overlaps. With `own`,
+    the face each point lies on, a skin of no thickness at all (two faces back to back) counts too."""
+    out = np.zeros(len(Q), bool)
+    if not len(Q):
+        return out
+    closest(Q[:1], m)                             # makes the trees
+    _, _, A, AB, AC, _, trees = m._near
+    for i in range(0, len(Q), 500):               # only triangles within reach of a point can be behind it
+        P = Q[i:i + 500]
+        pairs = [np.zeros((0, 2), int)]
+        for idx, most, tree in trees:
+            near = tree.query_ball_point(P, most + thick)
+            many = [len(k) for k in near]
+            if sum(many):
+                pairs.append(np.c_[np.repeat(np.arange(len(P)), many), idx[np.concatenate([k for k in near if k]).astype(int)]])
+        for j in range(0, len(X := np.vstack(pairs)), 400000):
+            p, f = X[j:j + 400000].T
+            d, w = n[i + p], P[p] - A[f]
+            h = np.cross(d, AC[f])
+            det = (AB[f] * h).sum(1)
+            ok = np.abs(det) > 1e-12
+            inv = 1 / np.where(ok, det, 1)
+            u = (w * h).sum(1) * inv
+            g = np.cross(w, AB[f])
+            v, t = (g * d).sum(1) * inv, (AC[f] * g).sum(1) * inv
+            apart = np.abs(t) > 1e-6 if own is None else (f != own[i + p]) & ((m.N[f] * d).sum(1) < -0.99)
+            hit = ok & (u > -1e-9) & (v > -1e-9) & (u + v < 1 + 1e-9) & apart & (np.abs(t) < thick)
+            out[i + p[hit]] = True
+    return out
+
+
+def thread_zone(rec):
+    """Where a thread starts on its turn is Fusion's choice: leave threaded walls out of the comparison."""
+    T = [f for f in rec["features"] if f["type"] == "thread"]
+    if not T:
+        return None
+
+    def skip(P):
+        ok = np.zeros(len(P), bool)
+        for f in T:
+            a, c = np.array(f["axis"]), np.array(f["point"])
+            z, rho = P @ a, np.linalg.norm(np.cross(P - c, a), axis=1)
+            s = 0.1 + 0.15 * f["pitch"]
+            ok |= (z > f["z0"] - 1.1 * f["pitch"]) & (z < f["z1"] + 1.1 * f["pitch"]) & \
+                (rho > f["minor"] / 2 - s) & (rho < f["major"] / 2 + s)
+        return ok
+    return skip
+
+
+def compare(orig, new, skip=None, rounded=None, n=700, limit=0.1, dense=False):
+    """Two-way surface deviation. skip(points)->mask drops points explained elsewhere. dense: the final
+    measurement; so many points on both parts that a strip a few tenths wide cannot slip through."""
+    n = 20000 if dense else n
+    rng = np.random.default_rng(1)
+    (P, fp), (Q, fnew) = sample(orig, n, rng), sample(new, n, rng)
+    # and once on every face of the original (or the largest of a great many): small details
+    # such as a side hole must not slip through a random sample
+    every = np.argsort(-orig.area)[:5000]
+    T = orig.V[orig.F[every]]                            # a needle says nothing its neighbours do not
+    tall = 2 * orig.area[every] / np.linalg.norm(np.roll(T, -1, 1) - T, axis=2).max(1)
+    every = every[tall > 0.005]
+    P, fp = np.vstack([P, orig.V[orig.F[every]].mean(1)]), np.r_[fp, every]
+    if dense:                                            # places where edges meet, just inside every corner
+        for m, big in ((orig, 20000), (new, 20000)):
+            T = m.V[m.F]
+            tall = 2 * m.area / np.maximum(np.linalg.norm(np.roll(T, -1, 1) - T, axis=2).max(1), 1e-12)
+            i = np.nonzero(tall > 0.02)[0]
+            i = i if len(i) * 3 <= big else rng.choice(i, big // 3, replace=False)
+            C = (0.94 * T[i] + 0.06 * T[i].mean(1, keepdims=True)).reshape(-1, 3)
+            if m is orig:
+                P, fp = np.vstack([P, C]), np.r_[fp, np.repeat(i, 3)]
+            else:
+                Q, fnew = np.vstack([Q, C]), np.r_[fnew, np.repeat(i, 3)]
+    d1, (d2, fq) = closest(P, new)[0], closest(Q, orig)
+    slack = chord_error(orig)
+    raw, raw1 = d2, d1
+    d1, d2 = np.maximum(d1 - slack[fp], 0), np.maximum(d2 - slack[fq], 0)
+    if skip is not None:
+        d1 = np.where(skip(P), 0, d1)
+        d2 = np.where(skip(Q), 0, d2)
+    if rounded is not None:                              # floor that a rounded corner will uncover
+        e1, e2 = rounded(P, raw1, False, orig.N[fp]), rounded(Q, raw, True, new.N[fnew])
+        d1, d2 = np.where(e1 != raw1, np.maximum(e1 - slack[fp], 0), d1), np.where(e2 != raw, np.maximum(e2 - slack[fq], 0), d2)
+    floor = 0.2 * limit if dense else limit
+    far = np.nonzero(d2 > floor)[0]
+    if len(far) and len(far) < (3000 if dense else 400):
+        d2[far[film(Q[far], new.N[fnew[far]], new)]] = 0
+    far = np.nonzero(d1 > floor)[0]
+    if len(far) and len(far) < 3000:                     # a skin without thickness that the mesh itself carries
+        d1[far[film(P[far], orig.N[fp[far]], orig, own=fp[far])]] = 0
+    bad = np.vstack([P[d1 > limit], Q[d2 > limit]])
+    worst = np.argsort(-np.r_[d1[d1 > limit], d2[d2 > limit]], kind="stable") if dense else slice(None)
+    bad = bad[worst]
+    return dict(max=round(float(max(d1.max(), d2.max())), 4), mean=round(float((d1[:n].mean() + d2[:n].mean()) / 2), 5),
+                within=round(float((np.r_[d1[:n], d2[:n]] <= limit).mean()), 4), limit=limit,
+                spots=[[round(float(v), 2) for v in q] for q in bad[:8]])

@@ -1,0 +1,11 @@
+{
+	"autodeskProduct": "Fusion360",
+	"type": "addin",
+	"id": "6f0f3c0e-6d0b-4c55-9a27-0f3d5b1c7e21",
+	"author": "stl2f3d",
+	"description": {"": "Rebuild an STL or 3MF as a parametric design with sketches and a feature timeline."},
+	"version": "0.1.0",
+	"runOnStartup": true,
+	"supportedOS": "windows|mac",
+	"editEnabled": true
+}

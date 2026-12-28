@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "stl2f3d"
+description = "Turn STL and 3MF files into parametric Fusion designs with sketches, features and a timeline"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE"]
+dynamic = ["version"]
+dependencies = ["manifold3d==4.0.0", "numpy>=2.3", "scipy>=1.16"]
+keywords = ["stl", "3mf", "fusion", "f3d", "cad", "reverse-engineering", "parametric"]
+classifiers = ["Operating System :: Microsoft :: Windows", "Topic :: Scientific/Engineering"]
+
+[project.scripts]
+stl2f3d = "stl2f3d.cli:main"
+
+[tool.setuptools]
+packages = ["stl2f3d"]
+
+[tool.setuptools.dynamic]
+version = { attr = "stl2f3d.__version__" }
