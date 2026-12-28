@@ -215,6 +215,52 @@ def measured(runs, m, tol, known, seconds=PATIENCE):
     return [known.get(k) for k in names]
 
 
+def fits(got, run, least=0.12):
+    """Is what was measured along this edge a rounding or a bevel? A few percent off are allowed; on a long edge a little more, as
+    long as it is less than a tenth of a millimetre: the roundings of other programs are not always parts of a circle"""
+    if not got or got[1] >= 0.12 or np.min(got[3]) <= least:
+        return False
+    z = float(np.max(got[3]))
+    return got[0] < 0.06 or got[2] == "fillet" and got[0] < 0.1 and got[0] * z < 0.08 and length(run) > 15 * z
+
+
+def one_radius(rows):
+    """Stretches of one edge were rounded in one go: those that run on into each other, and long ones round the same flat face where
+    something stands in between. Where they measure nearly the same, they get the same radius. Fusion refuses one of them otherwise."""
+    ends = lambda run: (run[0][0], run[0][-1])
+
+    def lids(run):
+        """The flat faces this edge goes round: (normal, height)"""
+        out = []
+        for n in (np.asarray(run[1], float), np.asarray(run[2], float)):
+            n = n.reshape(-1, 3)
+            if np.ptp(n, axis=0).max() < 1e-3:
+                out.append(np.r_[n[0], n[0] @ run[0][0]])
+        return out
+    flat = lambda a, b: length(a) > 8 and length(b) > 8 and any(np.abs(p - q).max() < 0.01 for p in lids(a) for q in lids(b))
+    ok = [i for i, (run, got) in enumerate(rows) if fits(got, run) and got[2] == "fillet" and np.ndim(got[3]) == 0]
+    group = {i: i for i in ok}
+
+    def root(i):
+        while group[i] != i:
+            i = group[i]
+        return i
+    for a in ok:
+        for b in ok:
+            if a < b and root(a) != root(b) and max(rows[a][1][3], rows[b][1][3]) < 1.2 * min(rows[a][1][3], rows[b][1][3]) and \
+                    (min(np.linalg.norm(p - q) for p in ends(rows[a][0]) for q in ends(rows[b][0])) < 0.05 or
+                     flat(rows[a][0], rows[b][0]) and abs(rows[a][1][3] - rows[b][1][3]) < 0.1):
+                group[root(b)] = root(a)
+    out = list(rows)
+    for i in ok:
+        mates = [j for j in ok if root(j) == root(i)]
+        if len(mates) > 1:
+            L = np.array([length(rows[j][0]) for j in mates])
+            z = float((L * [rows[j][1][3] for j in mates]).sum() / L.sum())
+            out[i] = rows[i][0], (*rows[i][1][:3], z, *rows[i][1][4:])
+    return out
+
+
 def missing(m, runs, feats, tol):
     """Edges no blend is named for -> [(kind, size, point, other points on the same edge)]"""
     have = {runs[k][3] for _, _, k in named(runs, feats) if k is not None}
@@ -225,8 +271,8 @@ def missing(m, runs, feats, tol):
     if getattr(m, "_edges", None) is None:
         m._edges = {}
     ends = {}                                     # where a chamfer or fillet was found to end: what lies between two is part of it
-    for run, got in zip(todo, measured(todo, m, tol, m._edges)):
-        if got and got[0] < 0.06 and got[1] < 0.12 and np.min(got[3]) > 0.12:
+    for run, got in one_radius(list(zip(todo, measured(todo, m, tol, m._edges)))):
+        if fits(got, run):
             _, _, kind, z, X, on, _ = got
             k = [i for i in np.argsort(np.abs(np.arange(len(X)) - (len(X) - 1) / 2)) if on[i]]
             out.append((kind, z, X[k[0]], [X[i] for i in k[1:][:: max(1, len(k) // 4)][:4]]) + ((run, k[0]) if np.ndim(z) else ()))

@@ -485,7 +485,7 @@ class Hand:
             N = mesh(H.simplify(0.004))
             if len(N.F) < 60000:
                 for run, got in self.measured(unrounded.unbroken(unrounded.chains(N))):
-                    if got and got[0] < 0.06 and got[1] < 0.12 and np.min(got[3]) > 0.1 and np.max(got[3]) < self.most:
+                    if unrounded.fits(got, run, 0.1) and np.max(got[3]) < self.most:
                         found.append((run[0], 1.15 * float(np.max(got[3])) + 0.05))
                         self.wedges(run, got[2], got[3], waste)
             join = lambda q: md.Manifold.batch_boolean(q, md.OpType.Add) if q else None

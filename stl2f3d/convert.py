@@ -1433,7 +1433,12 @@ def attempt(m, path, unit_name, max_angle, limit, R, warnings, mode, pick, tell,
         feats = merged
     if not any(f.get("op") in ("new", "join") for f in feats):
         return None                               # nothing but cuts: no body to begin with
-    feats = manner.as_holes(manner.in_order(manner.from_above(from_a_body(feats), abs(m.volume), r.bodies), r.bodies), r.bodies)
+    feats = from_a_body(feats)
+    if r.bodies == 1:
+        solid = air.solid_of(m)
+        if solid is not None and not solid.is_empty():
+            feats = manner.bare(manner.halfway(feats, solid, r.tol), abs(m.volume), solid)
+    feats = manner.as_holes(manner.in_order(manner.from_above(feats, abs(m.volume), r.bodies), r.bodies), r.bodies)
     curves.lighter(feats)
     real_openings(feats, r.bodies)
     plain_feats, half = feats, semantics.mirrors(feats)

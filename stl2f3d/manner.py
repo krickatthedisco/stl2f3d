@@ -340,6 +340,125 @@ def from_above(feats, volume, bodies=1):
     return feats
 
 
+def apart(H, A):
+    """How much two bodies differ"""
+    return (H - A).volume() + (A - H).volume()
+
+
+def halfway(feats, solid, tol=1e-3):
+    """Every outline as the part itself has it halfway up the step. Near the ends of a wall its rim may be rounded, or another wall
+    comes in; an outline taken there is frayed into bits of a few hundredths, and Fusion then has no clean edge to round."""
+    import manifold3d as md
+
+    from . import curves
+    from .mesh import area2
+    own = {}
+    for f in feats:
+        if f["type"] != "extrude" or "until" in f or f.get("taper"):
+            continue
+        pl, d = f["plane"], float(f.get("dir", 1))
+        u, v, n, o = (np.asarray(pl[k], float) for k in "uvno")
+        key = tuple(np.round(np.r_[u, v, n], 9))
+        if key not in own:
+            own[key] = solid.transform(np.c_[np.array([u, v, n]), np.zeros(3)])
+        box = own[key].bounding_box()
+        z = sorted((o @ n, o @ n + d * f["distance"]))
+        z = max(z[0], box[2]), min(z[1], box[5])
+        if z[1] - z[0] < 0.3:
+            continue
+        at = np.array([o @ u, o @ v])             # the sketch counts from its own origin
+        cuts = None
+        for i, q in enumerate(f["loops"]):
+            if len(q.ents) <= 4 and not any(e["t"] == "spline" for e in q.ents) and len({e["t"] for e in q.ents}) < 2:
+                continue
+            P = q.polygon(0.02)
+            A = area2(P)
+            if abs(A) < 0.05:
+                continue
+            if cuts is None:
+                cuts = [[np.asarray(p, float) - at for p in own[key].slice(float(z[0] + k * (z[1] - z[0]))).to_polygons()] for k in (0.2, 0.35, 0.5, 0.65, 0.8)]
+            R = md.CrossSection([P if A > 0 else P[::-1]])
+            found = []
+            for rows in cuts:
+                for Q in rows:
+                    B = area2(Q)
+                    if not 0.8 < abs(B / A) < 1.25 or np.linalg.norm(Q.mean(axis=0) - P.mean(axis=0)) > 0.5 * np.sqrt(abs(A)):
+                        continue
+                    T = md.CrossSection([Q if B > 0 else Q[::-1]])
+                    if (R ^ T).area() > 0.88 * (R + T).area():
+                        found.append((abs(B), Q))
+            if len(found) < 3:
+                continue
+            found.sort(key=lambda q: q[0])
+            size, Q = found[len(found) // 2]
+            if sum(abs(a - size) < 0.004 * size for a, _ in found) < 3:          # not the same all along: a slope
+                continue
+            Q = Q if (area2(Q) > 0) == (A > 0) else Q[::-1]
+            new = curves.drawn(Q, tol, 0.045)
+            if new is not None and curves.price(new) < curves.price(q) - 0.5:
+                f["loops"][i] = new
+    return feats
+
+
+def bare(feats, volume, solid, bodies=1):
+    """What a boss adds is drawn, not what the others have already: a side view that takes in half of the plate it stands on leaves
+    hairs and small steps where its edges and those of the plate almost meet. If less of it has a plainer outline, that is drawn,
+    and the body it stands on comes first."""
+    import manifold3d as md
+
+    from . import curves
+    from .mesh import area2
+    from .verify import simulate
+    blends = ("fillet", "chamfer", "thread")
+    if bodies != 1 or any(f["type"] in ("shell", "copy") for f in feats) or sum(f.get("op") in ("new", "join") for f in feats) < 2:
+        return feats
+    used = {id(q) for f in feats for q in f.get("of") or ()}
+    try:
+        body = [f for f in feats if f["type"] not in blends]
+        whole = simulate(body, 1)[0]
+        wrong = apart(whole, solid)
+        tool = {id(f): simulate([dict(f, op="new")], 1)[0] for f in body if f.get("op") in ("new", "join") and not f.get("of")}
+        for i, f in enumerate(feats):
+            if f["type"] != "extrude" or id(f) not in tool or id(f) in used or "until" in f or f.get("taper") or len(f["loops"]) != 1 or len(f["loops"][0].ents) < 6:
+                continue
+            others = [q for q in feats if id(q) in tool and q is not f]
+            rest = md.Manifold.batch_boolean([tool[id(q)] for q in others], md.OpType.Add)
+            pl, d = f["plane"], float(f.get("dir", 1))
+            u, v, n, o = (np.asarray(pl[k], float) for k in "uvno")
+            T = np.c_[np.array([u, v, n]), -np.array([u @ o, v @ o, n @ o])]
+            shows = ((tool[id(f)] ^ solid) - rest).transform(T).project()             # seen along the way it was drawn
+            shows = shows.offset(-0.15, md.JoinType.Miter, 4.0).offset(0.15, md.JoinType.Miter, 4.0)
+            old = md.CrossSection([f["loops"][0].polygon(0.02)[::1 if f["loops"][0].area > 0 else -1]])
+            if shows.is_empty() or shows.area() > 0.8 * old.area():
+                continue
+            loops = [curves.drawn(np.asarray(p, float), 1e-3, 0.03) for p in shows.simplify(0.01).to_polygons()]
+            if any(q is None or q.area <= 0 for q in loops) or sum(map(curves.price, loops)) > curves.price(f["loops"][0]) - 1.5:
+                continue
+            g = dict(f, loops=loops, op="join")
+            base = max(others, key=lambda q: tool[id(q)].volume())
+            order = [base] + [q for q in feats if q is not base and q is not f and q.get("op") in ("new", "join") and id(q) in tool] + [g] + \
+                    [q for q in feats if q is not f and q is not base and id(q) not in tool]
+            if any(q.get("of") and any(x is f for x in q["of"]) for q in feats):
+                continue
+            new = [dict(q, op="new") if k == 0 else dict(q, op="join") if q.get("op") == "new" else q for k, q in enumerate(order)]
+            for q in new[1:]:
+                if q.get("name", "").split(" (")[0] == "Base":
+                    q["name"] = "Boss"
+            if "name" in new[0]:
+                new[0]["name"] = "Base"
+            swap = {id(a): b for a, b in zip(order, new)}
+            for q in new:
+                if q.get("of"):
+                    q["of"] = [swap.get(id(x), x) for x in q["of"]]
+            H = simulate([q for q in new if q["type"] not in blends], 1)
+            if len(H) == 1 and apart(H[0], solid) <= wrong + 1e-3 * abs(volume) and len(H[0].decompose()) <= len(whole.decompose()) and \
+                    fine(*chopped(new, volume)) <= fine(*chopped(feats, volume)) + 0.05:
+                return bare(new, volume, solid, bodies)
+    except (ValueError, RuntimeError, KeyError, IndexError, AttributeError, TypeError):
+        return feats
+    return feats
+
+
 def as_holes(feats, bodies=1, most=30.0):
     """A round cut that goes in from an open side, with material all around, is a Hole: with a flat bottom, or right through"""
     from .verify import simulate
