@@ -62,6 +62,10 @@ class Puzzle:
         loose = rng.uniform(lo - more, hi + more, (count * 2 // 3, 3))
         self.P = np.ascontiguousarray(np.vstack([X - off, X + off, loose]))
         self.T = self.inside(self.b)
+        thin = np.r_[~self.T[:count], self.T[count:2 * count], np.zeros(len(loose), bool)]      # out on the other side of a wall or a gap
+        if thin.any():
+            self.P[:2 * count][thin[:2 * count]] = (0.75 * np.r_[X, X] + 0.25 * self.P[:2 * count])[thin[:2 * count]]
+            self.T = self.inside(self.b)
         self.w = np.r_[np.full(2 * count, 50.0 / count), np.full(len(loose), 40.0 / len(loose))]
         self.lo, self.hi = lo, hi
         self.sides, self.ready, self.known = [], [], []
@@ -87,19 +91,52 @@ class Puzzle:
             levels = self.heights(z[flat], m.area[flat], ends)
             s = Side(d, levels, self.P)
             t = self.b.transform(np.c_[np.array([s.u, s.v, s.d]), np.zeros(3)].astype(float))
-            seen, small = {}, max(0.3, 2e-5 * m.area.sum())
+            seen, small, late, begun = {}, max(0.3, 2e-5 * m.area.sum()), [], time.time()
 
             def keep(cs):
                 a = cs.area()
                 if a < small or len(s.cs) >= most:
                     return
                 x0, y0, x1, y1 = cs.bounds()
-                key = (round(a / max(0.02 * a ** 0.5, 0.02)), round(x0, 1), round(y0, 1), round(x1, 1), round(y1, 1))
+                middle = max((np.asarray(p, float) for p in cs.to_polygons()), key=lambda p: abs(area2(p))).mean(0)
+                size = lambda v: round(v / max(0.02 * a ** 0.5, 0.02))
+                key = (size(a), *(round(float(v), 1) for v in (x0, y0, x1, y1, *middle)))
                 if key in seen:
                     return
                 seen[key] = True
                 s.cs.append(cs)
-            keep(shadow(self.b, d)[0])
+            outline = shadow(self.b, d)[0]
+            keep(outline)
+            J, last = md.JoinType.Miter, None
+
+            def pieces(cs, most=14):
+                """What a difference between two outlines consists of, without the hairs along their common edges"""
+                if cs.is_empty():
+                    return
+                core = cs.offset(-0.04, J, 2.0)
+                for q in sorted(core.decompose() if not core.is_empty() else [], key=lambda q: -q.area())[:most]:
+                    q = q.offset(0.06, J, 2.0) ^ cs
+                    if not q.is_empty() and q.area() > small:
+                        keep(max(q.decompose(), key=lambda w: w.area()))
+
+            def apart(cs, r):
+                """A section taken to pieces: the blocks thicker than 2r, and the webs between them, led on into the blocks"""
+                core = cs.offset(-r, md.JoinType.Round, 2.0, 96)
+                if core.is_empty():
+                    return
+                core = core.offset(r, md.JoinType.Round, 2.0, 96)
+                rest = cs - core
+                if rest.is_empty() or rest.area() < 0.02 * cs.area():
+                    return
+                pieces(core)
+                for w in sorted(rest.offset(-0.05, J, 2.0).decompose(), key=lambda w: -w.area())[:10]:
+                    if w.area() < max(small, r * r):
+                        continue
+                    q = w.offset(0.05 + 0.5 * r, J, 2.0).hull()       # straight on into what it holds together
+                    if (q - cs).area() < 0.02 * q.area():
+                        keep(q)
+                    elif not (q ^ cs).is_empty():
+                        keep(max((q ^ cs).decompose(), key=lambda t: t.area()))
             cuts = [(a + b) / 2 for a, b in zip(s.levels[:-1], s.levels[1:]) if b - a > 0.02]
             for a, b in zip(s.levels[:-1], s.levels[1:]):             # where it changes on the way: also near the ends
                 if b - a > 2:
@@ -108,6 +145,9 @@ class Puzzle:
                 sec = t.slice(float(h)).simplify(3e-4)        # no more: an ellipse is known by its evenly spaced points
                 if sec.is_empty():
                     continue
+                late.append((lambda sec=sec, last=last: (pieces(outline - sec), pieces(sec - last) if last else None, pieces(last - sec) if last else None,
+                                                         [apart(sec, r) for r in (1.0, 2.0, 4.0, 8.0)])))
+                last = sec
                 for c in sec.decompose():
                     rings = [np.asarray(p, float) for p in c.to_polygons()]
                     rings = [p for p in rings if abs(area2(p)) > small]
@@ -122,6 +162,9 @@ class Puzzle:
                             keep(q)
                 if time.time() > self.until:
                     break
+            for more in late:                     # what lies between two sections, notches, webs and what they join: if there is room
+                if time.time() < begun + 6 and len(s.cs) < most:
+                    more()
             if s.cs:
                 self.finish(s)
                 self.sides.append(s)
@@ -241,7 +284,7 @@ class Puzzle:
             key = np.packbits(k).tobytes()
             if key not in have:
                 have[key] = len(self.ready)
-                self.ready.append((np.packbits(k), k, float(STEP * cost(group, abs(self.m.volume))), group))
+                self.ready.append((np.packbits(k), k, float(STEP * cost(group, abs(self.m.volume))), group, any(q["type"] == "hole" for q in group)))
             line.append((("ready", have[key]), add))
         if whole and line and line[0][1]:
             self.known.append(line)
@@ -268,6 +311,7 @@ class Puzzle:
             s.pack(one)
         self.R = np.array([q[1][one] for q in self.ready], np.float32).reshape(-1, len(one))
         self.p = np.array([q[2] for q in self.ready])
+        self.holes = np.array([q[4] for q in self.ready], bool)
 
     def bits(self, t):
         """The points a step fills or clears"""
@@ -305,8 +349,9 @@ class Puzzle:
             S = self.done(S, q)
         return float(self.v[S != self.t].sum())
 
-    def best_new(self, S, C, add, wild=0.0):
-        """The best tool to put in where the body is S and only the points C still count: (gain, tool)"""
+    def best_new(self, S, C, add, wild=0.0, there=()):
+        """The best tool to put in where the body is S and only the points C still count: (gain, tool). there: the sketches
+        that are in the history already; one more outline in those is no step of its own"""
         g = np.where(C & (~S if add else S), np.where(self.t == add, self.v, -self.v), 0.0).astype(np.float32)
         top = (0.0, None)
         noise = lambda n: 1 + wild * self.rng.random(n)
@@ -319,23 +364,29 @@ class Puzzle:
             v = c - low
             j = v.argmax(1)
             r = np.arange(len(s.cs))
+            for a, b in there.get((i, add), ()) if there else ():
+                gain = c[:, b] - c[:, a] - s.price + STEP
+                q = int(gain.argmax())
+                if gain[q] > top[0]:
+                    top = float(gain[q]), (i, q, a, b)
             gain = (v[r, j] - s.price) * noise(len(s.cs))
             q = int(gain.argmax())
             if gain[q] > top[0]:
                 hi = int(j[q])
-                lo = int(np.nonzero(c[q, :hi + 1] <= low[q, hi] + 1e-9)[0][-1])
+                lo = int(np.nonzero(c[q, :hi + 1] <= low[q, hi] + 2e-5)[0][-1])
                 if hi > lo:
                     top = float(gain[q]), (i, q, lo, hi)
         if self.ready:
             gain = (self.R @ g - self.p) * noise(len(self.ready))
+            gain = np.where(self.holes, -1.0, gain) if add else gain
             q = int(gain.argmax())
             if gain[q] > top[0]:
                 top = float(gain[q]), ("ready", q)
         return top
 
-    def settle(self, line, wild=0.0):
-        """Put steps in, take them out and stretch them until nothing helps any more"""
-        N = len(self.t)
+    def settle(self, line, wild=0.0, deep=False):
+        """Put steps in, take them out and stretch them until nothing helps any more. deep: look twice before giving up"""
+        N, stuck = len(self.t), False
         now = self.lost(line)
         for turn in range(80):
             if time.time() > self.until:
@@ -348,34 +399,46 @@ class Puzzle:
             for q in line[::-1]:
                 C.append(C[-1] & ~q[2])
             C = C[::-1]
+            there = {}
+            for q in line:
+                if q[0][0] != "ready":
+                    there.setdefault((q[0][0], q[1]), set()).add(q[0][2:])
             cuts = [i for i, q in enumerate(line) if not q[1]]
             spots = {(0, True), (n, True), (n, False)} | ({(cuts[0], True), (cuts[0], False)} if cuts else set())
             spots |= {(int(self.rng.integers(n + 1)), bool(self.rng.random() < 0.5))} if n > 2 else set()
+            if stuck:                             # everywhere, before giving up
+                spots |= {(i, add) for i in range(n + 1) for add in (True, False)}
             ideas = []
             for i, add in spots:
                 if not add and i == 0:
                     continue
-                v, t = self.best_new(S[i], C[i], add, wild if turn < 3 else 0)
+                v, t = self.best_new(S[i], C[i], add, wild if turn < 3 else 0, there)
                 if t is not None:
                     ideas.append((v, line[:i] + [(t, add, self.bits(t))] + line[i:]))
             tries = [q for v, q in sorted(ideas, key=lambda x: -x[0])[:3]]
             tries += [line[:i] + line[i + 1:] for i in range(n)]
+            if stuck:                             # two that change places, or one instead of two
+                tries += [line[:i] + [line[i + 1], line[i]] + line[i + 2:] for i in range(n - 1) if line[i][1] != line[i + 1][1] and (i or line[1][1])]
+                for i in range(n - 1):
+                    t = self.best_new(S[i], C[i + 2], line[i][1], 0.0, there)[1] if line[i][1] == line[i + 1][1] else None
+                    if t is not None:
+                        tries.append(line[:i] + [(t, line[i][1], self.bits(t))] + line[i + 2:])
             score = [self.lost(q) for q in tries]
             if not score or min(score) > now - 0.02:
                 # nothing to put in or take out: a step with another outline or other ends in the place of an old one?
                 better = None
                 for i in range(n):
-                    t = self.best_new(S[i], C[i + 1], line[i][1])[1]
+                    t = self.best_new(S[i], C[i + 1], line[i][1], 0.0, there)[1]
                     if t is not None and t != line[i][0]:
                         q = line[:i] + [(t, line[i][1], self.bits(t))] + line[i + 1:]
                         v = self.lost(q)
                         if v < now - 0.02:
                             better, now = q, v
-                if better is None:
+                if better is None and (stuck or not deep):
                     break
-                line = better
+                stuck, line = better is None, better or line
                 continue
-            line, now = tries[int(np.argmin(score))], min(score)
+            line, now, stuck = tries[int(np.argmin(score))], min(score), False
         return now, line
 
     def solve(self, patience):
@@ -405,11 +468,14 @@ class Puzzle:
                     stale = 0
                     trace("  better", round(got[0], 2), len(got[1]))
                 if not any(abs(got[0] - v) < 1e-6 for v, _ in seen):
-                    seen = sorted(seen + [got], key=lambda q: q[0])[:8]
+                    seen = sorted(seen + [got], key=lambda q: q[0])
+                    # the best ones, and the best of every length: a short one may only lack one good step
+                    short = {len(line): (v, line) for v, line in seen[::-1]}
+                    seen = seen[:6] + [q for q in sorted(short.values(), key=lambda q: q[0]) if not any(q[1] is w[1] for w in seen[:6])][:5]
             trace("  %d starts" % tries)
         lines = [q for _, q in seen[:5]]
         self.pack()
-        seen = [self.settle(again(q)) for q in lines or [[]]]
+        seen = [self.settle(again(q), deep=True) for q in lines or [[]]]
         for _ in range(30):                       # and once more with all of them
             if time.time() > end:
                 break
@@ -427,6 +493,8 @@ class Puzzle:
         out = []
         for key, c, add in rows:
             op = "join" if add else "cut"
+            if not out and not add:               # the body this was to be cut from could not be drawn
+                return None
             if key == "ready":
                 new = {id(q): dict(q, body=0) for q in c}
                 for f in new.values():
@@ -450,12 +518,14 @@ class Puzzle:
     @staticmethod
     def nested(fs):
         """An outline and the openings in it as one sketch: cuts of their own would go through whatever is there already"""
+        blends = [f for f in fs if f["type"] in ("fillet", "chamfer")]
+        fs = [f for f in fs if f["type"] not in ("fillet", "chamfer")]
         a = fs[0]
         if len(fs) < 2 or any(f["type"] != "extrude" or "taper" in f or "until" in f or len(f["loops"]) != 1 or abs(f["distance"] - a["distance"]) > 1e-6 or
                               f["dir"] != a["dir"] or np.abs(np.asarray(f["plane"]["o"], float) - np.asarray(a["plane"]["o"], float)).max() > 1e-6 or
                               np.abs(np.asarray(f["plane"]["u"], float) - np.asarray(a["plane"]["u"], float)).max() > 1e-9 for f in fs):
-            return fs
-        return [dict(a, loops=[q for f in fs for q in f["loops"]])]
+            return fs + blends
+        return [dict(a, loops=[q for f in fs for q in f["loops"]])] + blends
 
     def sketch(self, teller, c, d, lo, hi, op):
         """A straight step with this outline, drawn as plainly as it can be without covering other points than it should"""
@@ -565,7 +635,7 @@ def model(rec, m, tol, pick=0, patience=120, pool=()):
         new = [f for f in got[1] if id(f) not in old]
         if not new:
             break
-        z.offer([dict(f) for f in new])           # and with those the puzzle is another one
+        z.offer(new)                              # and with those the puzzle is another one
     if best is None or best[2] < 0.4:
         return None
     lost, feats, right = best

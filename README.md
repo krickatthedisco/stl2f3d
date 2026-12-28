@@ -294,6 +294,7 @@ if you may share it.
 | `stl2f3d/sharpen.py` | Takes all fillets off the mesh, so that a part with every edge rounded can be explained like a sharp one |
 | `stl2f3d/twins.py` | Bodies that are mirror images or copies of each other |
 | `stl2f3d/hand.py` | Builds a history the way a person does: a first body, then whatever step mends most, and at the end every step that is not needed is dropped again |
+| `stl2f3d/puzzle.py` | Searches whole histories at once, with the steps of all the others to choose from (see below) |
 | `stl2f3d/shells.py`, `skins.py`, `blades.py`, `rods.py`, `tube_hull.py` | Lofted skins and hollows; hubs with blades; round bars led along their centre line; hulls with flanges, decks and forks |
 | `stl2f3d/toothed.py`, `hardware.py`, `helix.py` | Gears, pulleys, sprockets and knobs; names of bought parts; threads and coils |
 | `stl2f3d/slits.py` | Hair-thin slits of parts made for vase mode |
@@ -312,6 +313,12 @@ The two halves talk through a job folder, `%USERPROFILE%\.stl2f3d`. Nothing is s
   program works out others side by side (another build direction, cutting the solid into
   blocks that are each drawn from their best side, treating leftovers differently), checks
   each against the mesh and keeps the simplest one that fits.
+- Then the best of all of them is put together. Thousands of points are placed a hair inside and a hair outside the
+  surface, and each asks only one question: is it in the part? To a step a designer could take (any outline seen at any
+  height from any side, any step one of the other ways has found) that is a pattern of yes and no, and a history is a
+  short list of such patterns, where the last one that touches a point decides. Which outline is best, and from where to
+  where, follows from one sum for any place in the list. So hundreds of complete histories are tried in seconds, and
+  a swept bar found by one way ends up beside the bosses and pockets found by another.
 - Sketches of one part share their numbers: a height that is a flat face somewhere is used
   everywhere, and near-equal values snap to it.
 - A file whose points are slightly off, saved on a coarse grid for example, is noticed, and its surfaces are then
@@ -362,6 +369,8 @@ Much of this has been thought about before. These helped; only ideas were taken,
   every step it can do without.
 - **ICAD** (Garifullin et al., [arXiv 2611.37246](https://arxiv.org/abs/2611.37246)): moving the ends of finished steps to where the part has a face, and outlines
   with the fewest curves by dynamic programming.
+- **ABRA-CAD** ([arXiv 2611.37420](https://arxiv.org/abs/2611.37420)): trying steps on sample points instead of solids, which makes it cheap to
+  search for whole histories.
 - **DeFillet** (Jiang et al., [SIGGRAPH 2025](https://xiaowuga.github.io/pub/DeFillet.html)): a fillet as the track of a rolling ball.
 - Benkő, Kós, Várady, Andor and Martin, [*Constrained fitting in reverse engineering*](https://orca.cardiff.ac.uk/1812/1/ConstrainedFitting.pdf) (2002): sizes and directions a designer
   would have chosen.
@@ -370,7 +379,8 @@ Much of this has been thought about before. These helped; only ideas were taken,
 
 The solid modelling outside Fusion is done by [Manifold](https://github.com/elalish/manifold).
 
-The program was written with Claude Code. OpenAI's Codex wrote most of `tube_hull.py` and `slits.py`, and Gemini and ChatGPT reviewed it.
+The program was written with Claude Code. OpenAI's Codex wrote most of `tube_hull.py` and `slits.py` and audited all of it; searching a history
+backwards, over what still has to be explained, was its idea. Gemini and ChatGPT reviewed it.
 
 ## Not affiliated
 
