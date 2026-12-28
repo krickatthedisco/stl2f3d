@@ -519,6 +519,27 @@ def test_corners_go_into_the_sketch():
     assert manner.into_sketch([plate, four]) is None
 
 
+def test_small_roundings_are_arcs():
+    """A corner of 0.4 mm that the mesh has in three facets"""
+    from stl2f3d import curves
+    P = []
+    for x, y, a in ((29.6, 19.6, 0), (0.4, 19.6, 90), (0.4, 0.4, 180), (29.6, 0.4, 270)):
+        P += [[x + 0.4 * np.cos(w), y + 0.4 * np.sin(w)] for w in np.radians(np.linspace(a, a + 90, 4))]
+    q = curves.drawn(np.array(P), 1e-3)
+    assert sorted(e["t"] for e in q.ents) == ["arc"] * 4 + ["line"] * 4 and all(abs(e["r"] - 0.4) < 0.02 for e in q.ents if e["t"] == "arc")
+
+
+def test_no_spline_round_a_corner():
+    """Straight, round a tight corner, straight on: lines and an arc, never one spline through all of it"""
+    from stl2f3d import curves
+    w = np.radians(np.linspace(-90, 0, 9))
+    P = np.vstack([[[0, 0]], np.c_[48 + 2 * np.cos(w), 2 + 2 * np.sin(w)], [[50, 40], [0, 40]]])
+    q = curves.drawn(P, 1e-3)
+    assert sorted(e["t"] for e in q.ents) == ["arc", "line", "line", "line", "line"], [e["t"] for e in q.ents]
+    bad = dict(t="spline", pts=[[0, 0], [0.1, 2], [0.4, 2.6], [40, 41], [41, 41.3]])
+    assert not curves.even(bad)
+
+
 def test_bosses_before_openings():
     from stl2f3d import manner
     a, b, c, d = step("new", box(0, 0, 80, 50), 0, 6, "plate"), step("cut", box(35, 5, 45, 15), 3, 3, "pocket"), step("join", circle(9, 20, 25), 6, 14, "boss"), step("cut", circle(4, 20, 25), 0, 20, "bore")

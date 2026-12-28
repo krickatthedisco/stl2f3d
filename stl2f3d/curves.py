@@ -864,7 +864,7 @@ def sure(P, err, until):
         j = bends.get(i)
         if j and j - i > 4 and time.time() < until:
             got = smooth_run(Q[i:j + 1], err)
-            if len(got) == 1 and got[0]["t"] == "spline":
+            if len(got) == 1 and got[0]["t"] == "spline" and even(got[0]):
                 offer(i, j, 2.6, ("spline", got[0]))
     E, j = [], n
     while j:
@@ -880,6 +880,75 @@ def two_way(q, P):
     k = np.maximum(1, np.ceil(np.hypot(*(np.roll(P, -1, 0) - P).T) / 0.4).astype(int))
     D = np.vstack([a + (b - a) * np.arange(n)[:, None] / n for a, b, n in zip(P, np.roll(P, -1, 0), k)])
     return max(outline_distance(D, C), outline_distance(C, P))
+
+
+def even(e):
+    """A spline may only go where its points follow each other evenly. One that takes a tight corner and a long straight stretch
+    in one go looks right here, and shoots far out in Fusion, which lays it through its points a little differently"""
+    if e["t"] != "spline":
+        return True
+    P = np.asarray(e["pts"], float)
+    if len(P) < 3:
+        return False
+    d = np.diff(np.vstack([P, P[:1]]) if e.get("closed") and np.hypot(*(P[0] - P[-1])) > 1e-9 else P, axis=0)
+    g = np.hypot(*d.T)
+    if g.min() < 1e-6 or (np.maximum(g[1:], g[:-1]) / np.minimum(g[1:], g[:-1])).max() > 4 or g.max() > 6 * np.median(g):
+        return False
+    u = d / g[:, None]
+    return bool((u[1:] * u[:-1]).sum(1).min() > 0.5)         # nor does it turn by more than sixty degrees from one point to the next
+
+
+def rounded(E, near=0.03):
+    """Two or three short lines that take the outline round a corner were an arc: a small rounding has no more facets than that"""
+    E = [dict(e) for e in E]
+    size = lambda e: float(np.hypot(*(np.asarray(e["b"]) - e["a"]))) if e["t"] == "line" else 0.0
+    i, tries = 0, 0
+    while i < len(E) and tries < 4 * len(E) + 8 and len(E) > 4:
+        tries += 1
+        A = E[i]
+        if A["t"] != "line":
+            i += 1
+            continue
+        done = False
+        for n in (6, 5, 4, 3, 2):
+            if n + 2 > len(E):
+                continue
+            run = [E[(i + 1 + k) % len(E)] for k in range(n)]
+            B = E[(i + 1 + n) % len(E)]
+            if B is A or B["t"] != "line" or any(e["t"] != "line" for e in run):
+                continue
+            s = [size(e) for e in run]
+            if max(s) > 0.6 * min(size(A), size(B)) or max(s) > 2.6 * min(s):
+                continue
+            u, v = (A["b"] - A["a"]) / size(A), (B["b"] - B["a"]) / size(B)
+            det = u[0] * v[1] - u[1] * v[0]
+            turn = np.arctan2(det, u @ v)
+            if abs(turn) < 0.25 or abs(turn) > 2.8:
+                continue
+            w = np.asarray(B["a"]) - A["b"]
+            t = (w[0] * v[1] - w[1] * v[0]) / det
+            X = A["b"] + t * u
+            back = float((B["a"] - X) @ v)
+            if t <= 0 or back <= 0 or abs(t - back) > 0.25 * max(t, back) + 0.02:
+                continue
+            m = (t + back) / 2                    # as far from the corner on both sides
+            a, b = X - m * u, X + m * v
+            r = m / np.tan(abs(turn) / 2)
+            c = a + np.sign(turn) * r * rot(u)
+            Q = np.array([e["a"] for e in run] + [run[-1]["b"]], float)
+            Q = np.vstack([Q, (Q[1:] + Q[:-1]) / 2])
+            if np.abs(np.hypot(*(Q - c).T) - r).max() > near + 0.03 * r * abs(turn) / n or (a - A["a"]) @ u <= 1e-6 or (B["b"] - b) @ v <= 1e-6:
+                continue
+            A["b"], B["a"] = a, b
+            arc = dict(t="arc", a=a.copy(), b=b.copy(), c=c, r=float(r), ccw=bool(turn > 0))
+            E = [e for e in E if not any(e is q for q in run)]
+            k = next(k for k, e in enumerate(E) if e is A)
+            E.insert(k + 1, arc)
+            i, done = k + 2, True
+            break
+        if not done:
+            i += 1
+    return E
 
 
 def price(q):
@@ -932,7 +1001,15 @@ def drawn(P, tol, near=0.045):
                 continue
             E = [{k: v for k, v in e.items() if not (e["t"] == "spline" and k in ("a", "b"))} for e in E]
             q = Loop(E, A).tidy()
+            if not all(map(even, q.ents)):
+                continue
             off = two_way(q, A)
+            F = rounded(q.ents)
+            if len(F) < len(q.ents):
+                q2 = Loop(F, A)
+                off2 = two_way(q2, A)
+                if off2 < near:
+                    q, off = q2, off2
         except (ValueError, RuntimeError, IndexError, KeyError, TypeError, ZeroDivisionError, FloatingPointError, np.linalg.LinAlgError):
             continue
         if off < near and abs(q.area - area2(A)) < 0.02 * abs(area2(A)) + 0.02 * chord:
