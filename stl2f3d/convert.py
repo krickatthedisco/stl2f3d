@@ -7,7 +7,7 @@ import sys
 import tempfile
 import time
 import numpy as np
-from . import __version__, air, blades, constrain, hand, hardware, numbers, puzzle, retell, rings, rods, semantics, sharpen, shells, toothed, tube_hull, twins, unrounded, verify, wings
+from . import __version__, air, blades, constrain, hand, hardware, manner, numbers, puzzle, retell, rings, rods, semantics, sharpen, shells, toothed, tube_hull, twins, unrounded, verify, wings
 from .mesh import Mesh, load
 from .flush import flush
 from .recognize import SLACK, Recognizer
@@ -1452,7 +1452,9 @@ def attempt(m, path, unit_name, max_angle, limit, R, warnings, mode, pick, tell,
                    rotation=None if R is None else R.tolist(), bodies=r.bodies, features=serialise(feats),
                    unexplained=r.unexplained, deviation=dev, complete=ok, warnings=warnings)
         out["cost"], out["slivers"] = round(float(retell.cost(feats, m.volume)), 1), sum(retell.sliver(f, m.volume) for f in feats)
-        out["way"] = mode
+        chops, waste = manner.chopped(feats, abs(m.volume), r.bodies)
+        out["cost"], out["way"] = round(out["cost"] + manner.fine(chops, waste) / 0.3, 1), mode      # a third of a point is a step
+        out["chops"], out["waste"] = chops, round(waste, 2)
         out["longest"] = max([len(q.ents) for f in feats for q in retell.loops_of(f)] or [0])
         return plain(out)
 
@@ -1523,14 +1525,38 @@ def attempt(m, path, unit_name, max_angle, limit, R, warnings, mode, pick, tell,
     rename_blends(feats)
     if dev and N is not None and before != [(f["size"], f["size2"]) for f in feats if f["type"] in ("fillet", "chamfer")]:
         dev = dict(verify.compare(m, N, turns, blended(feats), limit=limit), volume=dev["volume"])
+    drawn = manner.into_sketch(feats) if dev and N is not None and not teeth else None
+    if drawn:                                     # corners of an outline belong into its sketch, not into forty fillets
+        old = N, feats, dev
+        try:
+            rename_blends(drawn)
+            g = verify.simulate(drawn, r.bodies)
+            whole = g[0]
+            for b in g[1:]:
+                whole = whole + b
+            g = whole.to_mesh64()
+            N = Mesh(np.asarray(g.vert_properties)[:, :3], np.asarray(g.tri_verts).astype(int))
+            feats = manner.still_there(drawn, N)
+            rename_blends(feats)
+            hosts(feats)
+            now = dict(verify.compare(m, N, turns, blended(feats), limit=limit), volume=round(whole.volume(), 3))
+            if now["within"] < dev["within"] - 0.004 or dev["max"] <= limit < now["max"]:
+                N, feats, dev = old
+            else:
+                log("%d roundings drawn into the sketches" % (sum(len(f.get("edges", [])) for f in old[1]) - sum(len(f.get("edges", [])) for f in feats)))
+                dev = now
+        except (ValueError, RuntimeError, IndexError, KeyError) as e:
+            log("the roundings stay as they are (%s)" % e)
+            N, feats, dev = old
     for q in r.unexplained:
         q.pop("V", None)
     ok = bool(dev and dev["max"] <= limit and not r.unexplained)
     recipe = told(feats, dev, ok)
     close = ok or bool(dev and dev["within"] > 0.99)
     other = [q for q in (bites(feats) if ok else None, bumps(feats) if close else None, ledges(feats, m) if close else None) if q]
+    extra = recipe["cost"] - float(retell.cost(feats, m.volume))
     if other:
-        recipe["alternatives"] = [dict(recipe, features=serialise(q), cost=round(float(retell.cost(q, m.volume)), 1), remedy=True) for q in other]
+        recipe["alternatives"] = [dict(recipe, features=serialise(q), cost=round(float(retell.cost(q, m.volume)) + extra, 1), remedy=True) for q in other]
     if half and ok:                               # the same part without the mirror, should Fusion object
         flat = [dict(f) for f in plain_feats]
         index = {id(a): b for a, b in zip(plain_feats, flat)}
@@ -1539,7 +1565,7 @@ def attempt(m, path, unit_name, max_angle, limit, R, warnings, mode, pick, tell,
                 f["of"] = [index.get(id(q), q) for q in f["of"]]
         rename(flat)
         hosts(flat)
-        recipe["alternatives"] = recipe.get("alternatives", []) + [dict(recipe, alternatives=[], features=serialise(flat), cost=round(float(retell.cost(flat, m.volume)), 1))]
+        recipe["alternatives"] = recipe.get("alternatives", []) + [dict(recipe, alternatives=[], features=serialise(flat), cost=round(float(retell.cost(flat, m.volume)) + extra, 1))]
     return recipe, m, feats, r.doubt, r.choices
 
 

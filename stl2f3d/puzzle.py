@@ -17,6 +17,7 @@ import time
 
 import numpy as np
 from . import air, shells
+from .manner import CHOP, WASTE
 from .mesh import area2, frame
 from .retell import cost, drilled, shadow, ways
 from .tiles import Tiles
@@ -68,7 +69,9 @@ class Puzzle(Tiles):
             self.P[:2 * count][thin[:2 * count]] = (0.75 * np.r_[X, X] + 0.25 * self.P[:2 * count])[thin[:2 * count]]
             self.T = self.inside(self.b)
         self.w = np.r_[np.full(2 * count, 50.0 / count), np.full(len(loose), 40.0 / len(loose))]
-        self.lo, self.hi = lo, hi
+        self.lo, self.hi, self.loose = lo, hi, np.r_[np.zeros(2 * count, bool), np.ones(len(loose), bool)]
+        self.each = float(np.prod(hi - lo + 2 * more)) / len(loose) / max(abs(m.volume), 1e-9)      # share of the part one loose point stands for
+        self.pocket = np.zeros(len(self.P), bool)  # outside the part, but with walls round about: in a hole or a pocket
         self.sides, self.ready, self.known = [], [], []
 
     def block(self):
@@ -145,13 +148,18 @@ class Puzzle(Tiles):
                     elif not (q ^ cs).is_empty():
                         keep(max((q ^ cs).decompose(), key=lambda t: t.area()))
             cuts = [(a + b) / 2 for a, b in zip(s.levels[:-1], s.levels[1:]) if b - a > 0.02]
+            middles = len(cuts)
             for a, b in zip(s.levels[:-1], s.levels[1:]):             # where it changes on the way: also near the ends
                 if b - a > 2:
                     cuts += [a + 0.05, b - 0.05]
-            for h in cuts:
+            for nth, h in enumerate(cuts):
                 sec = t.slice(float(h)).simplify(3e-4)        # no more: an ellipse is known by its evenly spaced points
                 if sec.is_empty():
                     continue
+                if nth < middles:
+                    at = np.nonzero((s.slab == np.searchsorted(s.levels, h)) & ~self.T)[0]
+                    rims = md.CrossSection([p for p in (np.asarray(p, float) for p in sec.to_polygons()) if area2(p) > 0])
+                    self.pocket[at] |= np.asarray(rims.winding_number(np.ascontiguousarray(s.Q[at]))) != 0
                 late.append((lambda sec=sec, last=last: (pieces(outline - sec), pieces(sec - last) if last else None, pieces(last - sec) if last else None,
                                                          [apart(sec, r) for r in (1.0, 2.0, 4.0, 8.0)])))
                 last = sec
@@ -238,6 +246,12 @@ class Puzzle(Tiles):
         s.price += [STEP + LINE * min(30, sum(self.corners(p) for p in c.to_polygons())) for c in s.cs[old:]]
         s.A = A if s.A is None else np.vstack([s.A, A])
 
+    def trims(self, A):
+        """Do these tools clear mostly what lies outside the part altogether?"""
+        far, near = self.loose & ~self.T & ~self.pocket, self.loose & ~self.T & self.pocket
+        a, b = np.asarray(A)[:, far].sum(1), np.asarray(A)[:, near].sum(1)
+        return (a > np.maximum(b, 2)).astype(float)
+
     @staticmethod
     def corners(p):
         p = np.asarray(p, float)
@@ -305,7 +319,8 @@ class Puzzle(Tiles):
         N = len(self.P)
         use = np.arange(N) if share >= 1 else np.sort(self.rng.choice(N, int(share * N), replace=False))
         r = lambda n: self.rng.integers(1 << 63, size=n, dtype=np.uint64)
-        h = r(2)[self.T[use].astype(int)]
+        far = self.loose & ~self.T & ~self.pocket
+        h = r(2)[self.T[use].astype(int)] + r(2)[far[use].astype(int)]
         for s in self.sides:
             h = h + r(len(s.levels) + 1)[s.slab[use]]
             for q, x in zip(s.A[:, use], r(len(s.A))):
@@ -314,12 +329,17 @@ class Puzzle(Tiles):
             h[q[1][use]] += x
         _, one, which = np.unique(h, return_index=True, return_inverse=True)
         self.v = np.bincount(which.reshape(-1), self.w[use]) * (N / len(use))
+        # what it costs to put material here only to cut it off again
+        self.u = np.bincount(which.reshape(-1), far[use] * WASTE * self.each) * (N / len(use))
+        self.o = np.bincount(which.reshape(-1), (self.loose & ~self.T)[use].astype(float))
         one = use[one]
         self.t = self.T[one]
         for s in self.sides:
+            s.trim = CHOP * self.trims(s.A)       # what these cost as cuts that trim the outside instead of making an opening
             s.pack(one)
         self.R = np.array([q[1][one] for q in self.ready], np.float32).reshape(-1, len(one))
         self.p = np.array([q[2] for q in self.ready])
+        self.q = CHOP * self.trims(np.array([q[1] for q in self.ready])) if self.ready else np.zeros(0)
         self.holes = np.array([any(f["type"] == "hole" for f in q[3]) for q in self.ready], bool)      # those only cut
 
     def bits(self, t):
@@ -342,7 +362,13 @@ class Puzzle(Tiles):
 
     def lost(self, line):
         S, seen, c, last = np.zeros(len(self.t), bool), set(), 0.0, None
+        spare = np.zeros(len(self.t), bool)
         for q in line:
+            if not q[1]:                          # what this cuts off need not have been put there
+                off = S & q[2] & (self.u > 0)
+                if off.any():
+                    spare |= off
+                    c += CHOP * bool((self.o * off).sum() > max(0.5 * (self.o * (S & q[2])).sum(), 1.5))
             S, t = self.done(S, q), q[0]
             c += self.price(t)
             if last is not q[1]:                  # a cut in between: joining the two sketches would fill it
@@ -351,7 +377,7 @@ class Puzzle(Tiles):
                 key = (t[0], t[2], t[3], q[1])
                 c -= STEP if key in seen else 0.0
                 seen.add(key)
-        return float(self.v[S != self.t].sum()) + c
+        return float(self.v[S != self.t].sum()) + c + min(float(self.u[spare & ~S].sum()), 1.5 * WASTE)
 
     def off(self, line):
         """How much of the part this line gets wrong, in points"""
@@ -364,7 +390,8 @@ class Puzzle(Tiles):
         """The best tool to put in where the body is S and only the points C still count: (gain, tool). there: the sketches
         that are in the history already; one more outline in those is no step of its own. harm: how much it counts what the
         step does wrong, where another one is to mend that"""
-        g = np.where(C & (~S if add else S), np.where(self.t == add, self.v, -harm * self.v), 0.0).astype(np.float32)
+        g = np.where(C & (~S if add else S), np.where(self.t == add, self.v, -harm * self.v), 0.0)
+        g = (g - np.where(~C & ~S, self.u, 0.0) if add else g - np.where(C & S, self.u, 0.0)).astype(np.float32)
         top = (0.0, None)
         noise = lambda n: 1 + wild * self.rng.random(n)
         for i, s in enumerate(self.sides):
@@ -376,12 +403,13 @@ class Puzzle(Tiles):
             v = c - low
             j = v.argmax(1)
             r = np.arange(len(s.cs))
+            price = np.asarray(s.price) + (0 if add else s.trim)
             for a, b in there.get((i, add), ()) if there else ():
-                gain = c[:, b] - c[:, a] - s.price + STEP
+                gain = c[:, b] - c[:, a] - price + STEP
                 q = int(gain.argmax())
                 if gain[q] > top[0]:
                     top = float(gain[q]), (i, q, a, b)
-            gain = (v[r, j] - s.price) * noise(len(s.cs))
+            gain = (v[r, j] - price) * noise(len(s.cs))
             q = int(gain.argmax())
             if gain[q] > top[0]:
                 hi = int(j[q])
@@ -389,7 +417,7 @@ class Puzzle(Tiles):
                 if hi > lo:
                     top = float(gain[q]), (i, q, lo, hi)
         if self.ready:
-            gain = (self.R @ g - self.p) * noise(len(self.ready))
+            gain = (self.R @ g - self.p - (0 if add else self.q)) * noise(len(self.ready))
             gain = np.where(self.holes, -1.0, gain) if add else gain
             q = int(gain.argmax())
             if gain[q] > top[0]:
