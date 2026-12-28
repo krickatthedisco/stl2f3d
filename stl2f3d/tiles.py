@@ -807,113 +807,64 @@ class Tiles:
 
         return made
 
-    def add_nozzle_bores(self, deadline, most=18):
-        """Subtractive lofts through corresponding enclosed section rings."""
+    def add_nozzle_bores(self, deadline, most=24):
+        """Subtractive lofts through openings that change their size or shape on the way from one level to another."""
         made = 0
+        centre = lambda q: (q.min(axis=0) + q.max(axis=0)) / 2
+
+        def openings(b, h):
+            try:
+                rings = [np.asarray(p, float) for p in b.slice(h).simplify(0.004).to_polygons()]
+            except (ValueError, RuntimeError):
+                return []
+            return sorted((p[::-1].copy() for p in rings if area2(p) < -0.3), key=lambda p: -abs(area2(p)))[:12]
+
+        def nearest(rows, c, reach):
+            q = min(rows, key=lambda q: np.linalg.norm(centre(q) - c), default=None)
+            return q if q is not None and np.linalg.norm(centre(q) - c) <= reach else None
 
         for s in self.sides:
-            if time.time() >= deadline or made >= most:
-                break
-
-            z = s.levels
-
-            if len(z) < 2:
+            z = [float(h) for h in s.levels]
+            if len(z) > 14:                       # the ends, and levels spread evenly between them
+                z = [z[i] for i in sorted({round(k * (len(z) - 1) / 13) for k in range(14)})]
+            if len(z) < 2 or time.time() >= deadline or made >= most:
                 continue
-
-            lo, hi = float(z[0]), float(z[-1])
-
-            if hi - lo < 1:
-                continue
-
-            b = self.local_solid(s)
-            eps = min(0.025, 0.002 * (hi - lo))
-            profiles = []
-
-            for h in (lo + eps, 0.5 * (lo + hi), hi - eps):
-                try:
-                    rings = [
-                        np.asarray(p, float)
-                        for p in b.slice(h).simplify(0.004).to_polygons()
-                    ]
-
-                    inner = [
-                        p[::-1].copy() for p in rings
-                        if area2(p) < -0.3
-                    ]
-
-                    inner.sort(key=lambda p: -abs(area2(p)))
-                    profiles.append(inner[:3])
-
-                except (ValueError, RuntimeError):
-                    profiles.append([])
-
-            if not profiles[0] or not profiles[2]:
-                continue
-
-            for P in profiles[0]:
-                if time.time() >= deadline or made >= most:
-                    break
-
-                def centre(Q):
-                    return (Q.min(axis=0) + Q.max(axis=0)) / 2
-
-                Q = min(
-                    profiles[2],
-                    key=lambda q: np.linalg.norm(centre(q) - centre(P))
-                )
-
-                if np.linalg.norm(centre(Q) - centre(P)) > max(
-                    np.ptp(P, axis=0).max(),
-                    np.ptp(Q, axis=0).max()
-                ):
-                    continue
-
-                try:
-                    a = self.tool_loop(P, 0.02)
-                    c = self.tool_loop(Q, 0.02)
-
-                    if a is None or c is None:
+            b, eps = self.local_solid(s), min(0.025, 0.002 * (z[-1] - z[0]))
+            over, under = [openings(b, h + eps) for h in z], [openings(b, h - eps) for h in z]
+            spans = sorted(((z[j] - z[i], i, j) for i in range(len(z)) for j in range(i + 1, len(z)) if z[j] - z[i] >= 1 and over[i] and under[j]), reverse=True)
+            taken = []                            # an opening is told once, over the longest way it can be followed
+            for _, i, j in spans:
+                lo, hi = z[i], z[j]
+                halfway = None
+                for P in over[i]:
+                    if time.time() >= deadline or made >= most:
+                        return made
+                    c, wide = centre(P), np.ptp(P, axis=0).max()
+                    if any(lo < h1 - 1e-6 and hi > h0 + 1e-6 and np.linalg.norm(c - q) < 0.25 * wide for q, h0, h1 in taken):
                         continue
-
-                    f = dict(
-                        type="loft",
-                        plane=self.tool_plane(s, lo),
-                        plane2=self.tool_plane(s, hi),
-                        loops=[a],
-                        loops2=[c],
-                        mids=[],
-                        dir=1,
-                        distance=hi - lo,
-                        on_face=False
-                    )
-
-                    made += int(self.register_tool(f, deadline))
-
-                    if profiles[1] and made < most:
-                        target = (centre(P) + centre(Q)) / 2
-
-                        R = min(
-                            profiles[1],
-                            key=lambda q: np.linalg.norm(centre(q) - target)
-                        )
-
-                        mid = self.tool_loop(R, 0.02)
-
+                    Q = nearest(under[j], c, wide)
+                    if Q is None or np.abs(np.r_[Q.min(axis=0) - P.min(axis=0), Q.max(axis=0) - P.max(axis=0)]).max() < 0.1:
+                        continue                  # straight walls: a sketch and an extrusion do that
+                    if halfway is None:
+                        halfway = openings(b, 0.5 * (lo + hi))
+                    R = nearest(halfway, (c + centre(Q)) / 2, 0.1 * wide)
+                    if R is None:
+                        continue
+                    ends = lambda q: np.r_[q.min(axis=0), q.max(axis=0)]
+                    straight = np.abs(ends(R) - (ends(P) + ends(Q)) / 2).max() < 0.05
+                    try:
+                        a, e = self.tool_loop(P, 0.02), self.tool_loop(Q, 0.02)
+                        mid = None if straight else self.tool_loop(R, 0.02)
+                        if a is None or e is None or not straight and mid is None:
+                            continue
+                        f = dict(type="loft", plane=self.tool_plane(s, lo), plane2=self.tool_plane(s, hi), loops=[a], loops2=[e], mids=[], dir=1, distance=hi - lo, on_face=False)
                         if mid is not None:
-                            g = dict(f, mids=[dict(
-                                plane=self.tool_plane(s, 0.5 * (lo + hi)),
-                                loops=[mid]
-                            )])
-
-                            made += int(
-                                self.register_tool(g, deadline)
-                            )
-
-                except (
-                    ValueError, RuntimeError, IndexError,
-                    TypeError, np.linalg.LinAlgError
-                ):
-                    continue
+                            f["mids"] = [dict(plane=self.tool_plane(s, 0.5 * (lo + hi)), loops=[mid])]
+                        if self.register_tool(f, deadline):
+                            made += 1
+                            taken.append((c, lo, hi))
+                    except (ValueError, RuntimeError, IndexError, TypeError, np.linalg.LinAlgError):
+                        continue
 
         return made
 
@@ -1122,11 +1073,11 @@ class Tiles:
         end = min(self.until, begun + max(0.0, seconds))
 
         generators = [
-            ("webs", self.add_webs, 0.32),
-            ("drafts", self.add_drafts, 0.15),
-            ("revolves", self.add_local_revolves, 0.19),
-            ("lofts", self.add_section_lofts, 0.23),
-            ("bores", self.add_nozzle_bores, 0.11),
+            ("bores", self.add_nozzle_bores, 0.28),
+            ("webs", self.add_webs, 0.26),
+            ("drafts", self.add_drafts, 0.12),
+            ("revolves", self.add_local_revolves, 0.15),
+            ("lofts", self.add_section_lofts, 0.19),
         ]
 
         counts = {}
