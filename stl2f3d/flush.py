@@ -19,6 +19,11 @@ def usable(f):
     return f["type"] == "extrude" and "until" not in f and "plane" in f and f.get("loops")
 
 
+def lofted(f):
+    """A loft from one flat end to another: its ends count, its outlines are left alone"""
+    return f["type"] == "loft" and "plane2" in f and "swing" not in f and f.get("loops")
+
+
 def ends(f):
     a = f["plane"]["offset"]
     return a, a + f["dir"] * f["distance"]
@@ -98,6 +103,13 @@ def flush(feats):
             s = canon(d)
             planes.append([d * s, float(np.asarray(f["points"][0], float) @ d) * s, 0.0, f, "mouth"])
             continue
+        if lofted(f):
+            for what, pl, L in (("start", f["plane"], f["loops"]), ("end", f["plane2"], f.get("loops2") or f["loops"])):
+                n = np.asarray(pl["n"], float)
+                s, z = canon(n), float(pl["offset"])
+                w = sum(abs(q.area) for q in L) * (3 if np.abs(n).max() > 1 - 1e-9 and abs(z - round(z, 2)) < 1e-6 else 1)
+                planes.append([n * s, z * s, w, f, what])
+            continue
         if not usable(f):
             continue
         pl = f["plane"]
@@ -141,7 +153,7 @@ def flush(feats):
             if isinstance(what, tuple):
                 if max(abs(what[2] @ N - D), abs(what[3] @ N - D)) < NEAR and (hit is None or c > hit[2]):
                     hit = (N, D, c)
-            elif c > 1 - 1e-12 and abs(d * np.sign(n @ N) - D) < NEAR:
+            elif c > 1 - (1e-9 if lofted(f) else 1e-12) and abs(d * np.sign(n @ N) - D) < NEAR:
                 hit = (N, D, c)
                 break
         if hit is None:
@@ -191,6 +203,20 @@ def shift(f, todo):
         if not f.get("through_all") and "depth" in f:
             f["depth"] = float(f["depth"] - by)
         return 1
+    if lofted(f):
+        for what, key in (("start", "plane"), ("end", "plane2")):
+            if what in todo:
+                pl, n = f[key], np.asarray(f[key]["n"], float)
+                z = float(todo[what] * canon(n))
+                other = f["plane2" if key == "plane" else "plane"]
+                between = [q["plane"]["offset"] for q in f.get("mids", [])] + [other["offset"] * np.sign(n @ np.asarray(other["n"], float))]
+                if min(abs(z - q) for q in between) < 0.02:
+                    continue
+                f[key] = dict(pl, o=(np.asarray(pl["o"], float) + (z - pl["offset"]) * n).tolist(), offset=z)
+                done += 1
+        n = np.asarray(f["plane"]["n"], float)
+        f["distance"] = float(abs(f["plane2"]["offset"] * np.sign(n @ np.asarray(f["plane2"]["n"], float)) - f["plane"]["offset"]))
+        return done
     pl = f["plane"]
     s = canon(np.asarray(pl["n"], float))
     a, b = ends(f)

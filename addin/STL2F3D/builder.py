@@ -157,6 +157,7 @@ class Builder(construct.Construct):
         self.root = design.rootComponent
         self.bodies, self.made, self.log, self.free, self.partial = {}, {}, [], [], []
         self.order, self.deep, self.off, self.axes = [], set(), {}, {}
+        self.pins = None                          # feature id -> three sketched points for the plane of a slit
         self.tools, self.seen, self.lines = {}, (-1, None), {}
         self.measure = ac.Application.get().measureManager
 
@@ -234,7 +235,7 @@ class Builder(construct.Construct):
         square = max(abs(x) for x in pl["n"]) > 1 - 1e-9
         p = None
         if not square:
-            p = self.tilted(pl)
+            p = self.tilted(pl) if "light" not in pl else self.pinned(pl)
         elif abs(pl["offset"]) > 1e-6:
             p = self.midplane(pl) if mirror else self.tangent(pl)
         if p:
@@ -265,6 +266,25 @@ class Builder(construct.Construct):
         if name:
             p.name = name + " plane"
         return p
+
+    def pinned(self, pl):
+        """The plane of one of many slits, through three points. The points of all of them are in one sketch"""
+        if self.pins is None:
+            sk = self.root.sketches.add(self.root.xYConstructionPlane)
+            sk.name, self.pins = "Slit points", {}
+            sk.isComputeDeferred = True
+            for f in self.r["features"]:
+                q = f.get("plane")
+                if f["name"].split(" (")[0] == "Slit" and q and max(abs(x) for x in q["n"]) <= 1 - 1e-9:
+                    self.pins[f["id"]] = [sk.sketchPoints.add(sk.modelToSketchSpace(pt(add(q["o"], d, 10)))) for d in ([0, 0, 0], q["u"], q["v"])]
+            sk.isComputeDeferred = False
+            sk.isVisible = False
+        at = self.pins.get(pl["light"])
+        if at is None:
+            return None
+        i = self.root.constructionPlanes.createInput()
+        i.setByThreePoints(*at)
+        return self.root.constructionPlanes.add(i)
 
     def spun(self, pl, name):
         """A plane through an axis, given by its angle: one step in the timeline, and the angle can be edited."""
@@ -456,6 +476,9 @@ class Builder(construct.Construct):
 
     # ---------------------------------------------------------- features
     def extrude(self, f):
+        if f["name"].split(" (")[0] == "Slit" and self.r.get("slits", 0) > 8:
+            # dozens of cuts a hair wide: nobody dimensions those, or looks for something to lay their planes on
+            f = dict(f, light=True, sketch=dict(f["sketch"], constraints=[], dims=[]), plane=dict(f["plane"], light=f["id"]))
         sk, _ = self.sketch(f)
         ex = self.root.features.extrudeFeatures
         inp = ex.createInput(self.regions(sk, f), self.op(f))
@@ -1329,7 +1352,7 @@ class Builder(construct.Construct):
 
             lo, hi = at[0], at[-1]
 
-            while lo > 0 and af.Sketch.cast(tl.item(lo - 1).entity):
+            while lo > 0 and (af.Sketch.cast(tl.item(lo - 1).entity) or af.ConstructionPlane.cast(tl.item(lo - 1).entity)):
                 lo -= 1
 
             tl.timelineGroups.add(lo, hi).name = name

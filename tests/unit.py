@@ -119,6 +119,21 @@ def test_openings_of_a_shell():
     assert abs(x[2]) < 1e-9 and 0 < x[0] < 10 and 0 < x[1] < 10
 
 
+def test_a_loft_sits_on_its_neighbour():
+    """A loft that begins a hair above the block below it begins on the block"""
+    from stl2f3d.flush import flush
+    from stl2f3d.loops import Loop
+    plane = lambda z: dict(n=[0., 0., 1.], u=[1., 0., 0.], v=[0., 1., 0.], o=[0., 0., z], offset=z)
+
+    def square(a):
+        P = np.array([[-a, -a], [a, -a], [a, a], [-a, a]], float)
+        return [Loop([dict(t="line", a=p, b=q) for p, q in zip(P, np.roll(P, -1, 0))], P)]
+    F = [dict(type="extrude", op="new", plane=plane(0.), dir=1, distance=5.3, loops=square(20.), body=0),
+         dict(type="loft", op="join", plane=plane(5.3000673), plane2=plane(6.80009), dir=1, distance=1.5, loops=square(9.), loops2=square(7.), body=0)]
+    flush(F)
+    assert F[1]["plane"]["offset"] == 5.3 and F[1]["plane"]["o"][2] == 5.3 and abs(F[1]["distance"] - 1.50009) < 1e-9
+
+
 def test_label_only_when_certain():
     from stl2f3d import hardware
     assert hardware.nut(18.05) is None and hardware.nut(5.55) == "M3"
