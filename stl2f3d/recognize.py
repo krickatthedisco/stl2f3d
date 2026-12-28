@@ -829,6 +829,53 @@ class SlabPlan:
             self.out.append(dict(z0=z0, z1=z1, loops=tries[k]))
             self.bad |= {l for _, _, l in block if self.cls[l] != "soft"}
 
+    def exact_radius(self, x):
+        """The radius of a rounding from the corners of the mesh. In a file from CAD they lie on the true surface, while its
+        triangles cut across; and a circle through them does not mind an outline that is a little off. None if too few are there."""
+        e, s = x["ent"], x["size"]
+        if e["t"] not in ("line", "arc", "circle"):
+            return None
+        if getattr(self, "_corners", None) is None:
+            V = np.unique(np.round(self.m.V, 6), axis=0)
+            self._corners = np.c_[V @ self.u, V @ self.v, V @ self.a]
+        y = x["up"] * (x["level"] - self._corners[:, 2])
+        W = self._corners[(y > 0.02 * s) & (y < 1.1 * s)]
+        y = x["up"] * (x["level"] - W[:, 2])
+        if e["t"] == "line":
+            a, b = np.asarray(e["a"], float), np.asarray(e["b"], float)
+            d, long = (b - a) / np.linalg.norm(b - a), np.linalg.norm(b - a)
+            out, along = (W[:, :2] - a) @ np.array([d[1], -d[0]]), (W[:, :2] - a) @ d
+            inner = min(s, 0.25 * long)
+            spans = [(along > inner) & (along < long - inner), (along > -s) & (along < long + s)]   # the corners often stand only at the ends
+        else:
+            c = np.asarray(e["c"], float)
+            r = float(e["r"]) if "r" in e else float(np.linalg.norm(np.asarray(e["a"], float) - c))
+            Q, D = edge_points(e)
+            way = 1 if ((Q - c) * D).sum() > 0 else -1
+            out = way * (np.linalg.norm(W[:, :2] - c, axis=1) - r)
+            reach = 1.1 * s + (np.linalg.norm(np.diff(Q, axis=0), axis=1).max() if len(Q) > 1 else 0)
+            spans = [np.linalg.norm(W[:, None, :2] - Q[None], axis=2).min(1) < reach]
+        h = x["side"] * out
+        near = (h > 0.02 * s) & (h < 1.1 * s) & (np.abs(np.hypot(s - h, s - y) - s) < 0.1 * s + 0.02)
+        ok = next((k & near for k in spans if (k & near).sum() >= 6), near & False)
+        h, y = h[ok], y[ok]
+        if len(h) < 6:
+            return None
+        A = np.c_[2 * h, 2 * y, np.ones(len(h))]
+        for _ in range(3):                        # a circle through the points, twice without those that belong to something else
+            (p, q, k), rank = np.linalg.lstsq(A, h * h + y * y, rcond=None)[::2]
+            if rank < 3 or p * p + q * q + k <= 0:
+                return None
+            r = float(np.sqrt(p * p + q * q + k))
+            off = np.abs(np.hypot(h - p, y - q) - r)
+            keep = off < max(0.004, 3 * np.median(off))
+            if keep.all() or keep.sum() < 6:
+                break
+            A, h, y = A[keep], h[keep], y[keep]
+        turn = np.degrees(np.ptp(np.arctan2(q - y, p - h)))
+        good = np.median(off) < 0.005 and turn > 40 and abs(r - s) < 0.15 * s + 0.02 and max(abs(p - r), abs(q - r)) < 0.1 * s + 0.03
+        return r if good else None
+
     def evened(self):
         """A face shaped from another side can run across several slabs and shorten each of them
         by a different amount. Draw them all as long as the longest: one cut trims them later."""
@@ -944,6 +991,10 @@ class SlabPlan:
             self.edges.append(dict(kind=kind, size=size, side=side, level=L, up=up, loop=r["loop"], ent=e,
                                    p=to3(mid[i][None], [L])[0], r=r, along=to3(seen, np.full(len(seen), L)),
                                    stop=self.stops(e, L, sharp, corner.get(id(r["loop"]), []))))
+        for x in self.edges:
+            if x["kind"] == "fillet":
+                r = self.exact_radius(x)
+                x["size"], x["exact"] = r or x["size"], r is not None
         # one value per size: average neighbouring measurements
         self.edges.sort(key=lambda x: (x["kind"], x["size"]))
         i = 0
@@ -952,7 +1003,15 @@ class SlabPlan:
             while j + 1 < len(self.edges) and self.edges[j + 1]["kind"] == self.edges[i]["kind"] and \
                     self.edges[j + 1]["size"] - self.edges[i]["size"] < 0.06 * self.edges[i]["size"] + 0.02:
                 j += 1
-            v = nice(float(np.median([x["size"] for x in self.edges[i:j + 1]])), 0.03 * self.edges[i]["size"] + 0.005)
+            same = self.edges[i:j + 1]
+            sure = [x["size"] for x in same if x.get("exact")]
+            if sure:
+                v = nice(float(np.median(sure)), 0.012)
+            else:                                 # a short piece beside a bevel tells less than the long edges
+                long = np.array([np.linalg.norm(np.ptp(edge_points(x["ent"])[0], axis=0)) + 1e-6 for x in same])
+                order = np.argsort([x["size"] for x in same], kind="stable")
+                v = same[order[np.searchsorted(np.cumsum(long[order]), 0.5 * long.sum())]]["size"]
+                v = nice(float(v), 0.03 * same[0]["size"] + 0.005)
             for x in self.edges[i:j + 1]:
                 x["size"] = v
             i = j + 1

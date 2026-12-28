@@ -563,6 +563,23 @@ def test_one_curve_for_many_facets():
             assert have == kinds and curves.two_way(q, Q) < 0.045 and q.area * mesh.area2(Q) > 0, (have, kinds)
 
 
+def test_radius_from_the_corners():
+    """A rounding is as large as the circle its corners lie on, even if the outline is a little off and other corners are near"""
+    from types import SimpleNamespace
+    from stl2f3d import recognize
+    owner = next(c for c in vars(recognize).values() if isinstance(c, type) and hasattr(c, "exact_radius"))
+    w = np.radians(np.linspace(0, 90, 7))
+    for r in (0.4, 1.0, 1.05, 2.7, 6.0):
+        for x in (0.0, 30.0), (0.0, 10.0, 20.0, 30.0):          # corners at the ends only, and along the edge
+            V = [[t, r - r * np.cos(a), 5 - r + r * np.sin(a)] for t in x for a in w] + [[15.0, 0.4 * r, 5 - 0.1 * r], [15.0, 3 * r, 5.0]]
+            part = SimpleNamespace(m=SimpleNamespace(V=np.array(V)), u=np.eye(3)[0], v=np.eye(3)[1], a=np.eye(3)[2])
+            line = dict(t="line", a=(30.0, -0.01), b=(0.0, -0.01))      # the part lies on the inner side, y > 0
+            got = [owner.exact_radius(part, dict(ent=line if way > 0 else dict(line, a=line["b"], b=line["a"]), size=1.04 * r, up=1, level=5.0, side=side))
+                   for way in (1, -1) for side in (-1, 1)]
+            assert sum(g is not None for g in got) == 2 and all(abs(g - r) < 0.004 for g in got if g is not None), (r, x, got)
+            assert owner.exact_radius(part, dict(ent=line, size=2 * r, up=1, level=5.0, side=1)) is None
+
+
 if __name__ == "__main__":
     bad = 0
     for n, f in list(globals().items()):
