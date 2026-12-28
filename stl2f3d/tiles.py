@@ -1,0 +1,1168 @@
+"""More to draw with for puzzle.py: what an outline seen at some height does not show by itself.
+
+Slanted cuts along the sloping faces of the part, steps with a constant draft, shapes turned about axes found on it, lofts
+between what one section and another have in common, and webs led on into the bosses they hold together. Each becomes one
+native step that the puzzle may use or not. Written by OpenAI's Codex."""
+import time
+
+import numpy as np
+from .mesh import area2, frame
+from .retell import cost
+
+STEP = 0.3                                        # points for a step, as in puzzle.py
+trace = lambda *a: None
+
+
+class Tiles:
+    def tool_plane(self, s, z):
+        """Recipe plane in the exact coordinate system of a Side."""
+        return dict(
+            n=s.d.tolist(),
+            u=s.u.tolist(),
+            v=s.v.tolist(),
+            o=(s.d * float(z)).tolist(),
+            offset=float(z)
+        )
+
+    def tool_loop(self, P, error=0.015):
+        """Represent a section by a circle or a compact collection of curves."""
+        from .loops import Loop, plainest
+        from .segment import fit_circle
+
+        P = np.asarray(P, float)
+
+        if len(P) < 3:
+            return None
+
+        length = np.linalg.norm(
+            np.roll(P, -1, axis=0) - P,
+            axis=1
+        )
+
+        P = P[length > 1e-7]
+
+        if len(P) < 3 or abs(area2(P)) < 0.01:
+            return None
+
+        if area2(P) < 0:
+            P = P[::-1].copy()
+
+        if len(P) >= 10:
+            fitted = fit_circle(P)
+
+            if fitted is not None:
+                c, r, err = fitted
+
+                if err < error and r > 0.05:
+                    return Loop([
+                        dict(t="circle", c=c, r=float(r), ccw=True)
+                    ], P)
+
+        if len(P) > 160:
+            from .loops import simplify
+
+            P = simplify(P, error * 0.5)
+
+        if len(P) > 160 or len(P) < 3:
+            return None
+
+        if len(P) <= 8:
+            entities = [
+                dict(t="line", a=P[i], b=P[(i + 1) % len(P)])
+                for i in range(len(P))
+            ]
+        else:
+            entities = plainest(P, error)
+
+        if not entities or len(entities) > 32:
+            return None
+
+        q = Loop(entities, P)
+
+        if q.area <= 0.01:
+            return None
+
+        return q
+
+    def register_tool(self, f, deadline, minimum=0.12):
+        """Register a reversible native feature using its simulated coverage."""
+        from . import verify
+
+        if time.time() >= deadline:
+            return False
+
+        try:
+            f = dict(f, body=0, op="join", residual=True)
+
+            bodies = verify.simulate(
+                [dict(f, op="new")], 1
+            )
+
+            if len(bodies) != 1 or bodies[0].is_empty():
+                return False
+
+            b = bodies[0]
+
+            if b.num_tri() > 100000:
+                return False
+
+            k = self.inside(b)
+
+            if not k.any():
+                return False
+
+            positive = float(self.w[k & self.T].sum())
+            negative = float(self.w[k & ~self.T].sum())
+
+            if max(positive, negative) < minimum:
+                return False
+
+            bits = np.packbits(k)
+            key = bits.tobytes()
+
+            price = float(
+                STEP * cost([f], abs(self.m.volume))
+            )
+
+            index = getattr(self, "_native_index", None)
+
+            if index is None or getattr(
+                self, "_native_count", -1
+            ) != len(self.ready):
+                index = {
+                    q[0].tobytes(): j
+                    for j, q in enumerate(self.ready)
+                    if not any(g["type"] == "hole" for g in q[3])
+                }
+                self._native_index = index
+
+            item = (bits, k, price, [f])
+
+            if key in index:
+                j = index[key]
+
+                if price < self.ready[j][2] - 1e-9:
+                    self.ready[j] = item
+                    return True
+
+                return False
+
+            index[key] = len(self.ready)
+            self.ready.append(item)
+            self._native_count = len(self.ready)
+            return True
+
+        except (
+            ValueError, RuntimeError, IndexError, KeyError,
+            TypeError, np.linalg.LinAlgError
+        ):
+            return False
+
+    def local_solid(self, s):
+        """The source solid in Side coordinates, cached during generation."""
+        cache = getattr(self, "_local_solids", None)
+
+        if cache is None:
+            cache = self._local_solids = {}
+
+        key = id(s)
+
+        if key not in cache:
+            matrix = np.c_[
+                np.array([s.u, s.v, s.d]),
+                np.zeros(3)
+            ].astype(float)
+
+            cache[key] = self.b.transform(matrix)
+
+        return cache[key]
+
+    def tool_sections(self, s, stations, deadline, maximum=4):
+        """Significant individual outer sections at specified stations."""
+        b = self.local_solid(s)
+        out = []
+
+        for z in stations:
+            if time.time() >= deadline:
+                break
+
+            try:
+                section = b.slice(float(z)).simplify(0.003)
+                pieces = []
+
+                for part in section.decompose():
+                    rings = [
+                        np.asarray(p, float)
+                        for p in part.to_polygons()
+                    ]
+
+                    if not rings:
+                        continue
+
+                    P = max(rings, key=lambda p: abs(area2(p)))
+
+                    if area2(P) < 0:
+                        P = P[::-1].copy()
+
+                    a = abs(area2(P))
+
+                    if a < 0.3:
+                        continue
+
+                    pieces.append((a, P))
+
+                pieces.sort(key=lambda q: -q[0])
+
+                out.append((
+                    float(z),
+                    [p for _, p in pieces[:maximum]]
+                ))
+
+            except (ValueError, RuntimeError, IndexError):
+                continue
+
+        return out
+
+    def add_oblique_trims(self, deadline, most=36):
+        """Extended cutting solids beginning at observed oblique faces."""
+        from .loops import Loop
+
+        m = self.m
+        T = m.V[m.F]
+        centre = T.mean(axis=1)
+
+        # Preserve the outward sign. Opposite sides of the part are
+        # different cutting opportunities.
+        normal_key = np.round(m.N, 3)
+        offsets = np.einsum("ij,ij->i", centre, m.N)
+
+        keys = np.c_[
+            normal_key,
+            np.round(offsets / 0.025)
+        ]
+
+        _, inv = np.unique(keys, axis=0, return_inverse=True)
+        inv = inv.reshape(-1)
+
+        areas = np.bincount(inv, weights=m.area)
+        order = np.argsort(-areas, kind="stable")
+
+        made = 0
+        diag = float(np.linalg.norm(self.hi - self.lo))
+
+        for group in order[:160]:
+            if time.time() >= deadline or made >= most:
+                break
+
+            if areas[group] < max(0.25, 0.00025 * m.area.sum()):
+                break
+
+            ids = np.flatnonzero(inv == group)
+
+            if not len(ids):
+                continue
+
+            d = (m.N[ids] * m.area[ids, None]).sum(axis=0)
+            norm = np.linalg.norm(d)
+
+            if norm < 1e-10:
+                continue
+
+            d /= norm
+
+            # Axis-aligned trimming is already well represented.
+            if np.abs(d).max() > 0.99999:
+                continue
+
+            u, v = frame(d)
+            X = T[ids].reshape(-1, 3)
+            z = float(np.median(X @ d))
+
+            if np.ptp(X @ d) > 0.05:
+                continue
+
+            Q = np.c_[X @ u, X @ v]
+            lo, hi = Q.min(axis=0), Q.max(axis=0)
+            size = hi - lo
+
+            if size.min() < 0.12:
+                continue
+
+            pl = dict(
+                n=d.tolist(),
+                u=u.tolist(),
+                v=v.tolist(),
+                o=(z * d).tolist(),
+                offset=z
+            )
+
+            reach = float((self.P @ d).max() - z + 0.5)
+
+            if reach <= 0.05:
+                continue
+
+            for margin, distance in (
+                (0.2, min(reach, max(1.0, size.min()))),
+                (0.5 * size.min(), reach),
+                (0.25 * diag, reach)
+            ):
+                if time.time() >= deadline or made >= most:
+                    break
+
+                a, b = lo - margin
+                c, e = hi + margin
+
+                P = np.array([
+                    [a, b], [c, b], [c, e], [a, e]
+                ], float)
+
+                q = Loop([
+                    dict(t="line", a=P[i], b=P[(i + 1) % 4])
+                    for i in range(4)
+                ], P)
+
+                f = dict(
+                    type="extrude",
+                    plane=pl,
+                    loops=[q],
+                    dir=1,
+                    distance=float(distance),
+                    on_face=False
+                )
+
+                made += int(self.register_tool(f, deadline))
+
+        return made
+
+    def add_drafts(self, deadline, most=36):
+        """Constant-angle molded walls inferred from measured sections."""
+        from scipy.spatial import ConvexHull, QhullError
+
+        made = 0
+
+        for s in self.sides:
+            if time.time() >= deadline or made >= most:
+                break
+
+            z = np.asarray(s.levels)
+
+            if len(z) < 2:
+                continue
+
+            intervals = [
+                (float(a), float(b))
+                for a, b in zip(z[:-1], z[1:])
+                if b - a > 0.6
+            ]
+
+            if len(z) > 2:
+                intervals.append((float(z[0]), float(z[-1])))
+
+            intervals.sort(key=lambda q: q[0] - q[1])
+
+            for lo, hi in intervals[:8]:
+                if time.time() >= deadline or made >= most:
+                    break
+
+                width = hi - lo
+                eps = min(0.04, 0.03 * width)
+
+                sections = self.tool_sections(
+                    s, [lo + eps, hi - eps], deadline, maximum=3
+                )
+
+                if len(sections) != 2:
+                    continue
+
+                for P in sections[0][1]:
+                    if time.time() >= deadline:
+                        break
+
+                    try:
+                        hull = ConvexHull(P)
+                    except QhullError:
+                        continue
+
+                    if abs(area2(P)) < 0.92 * hull.volume:
+                        continue
+
+                    E = hull.equations[:, :2]
+                    support = (P @ E.T).max(axis=0)
+
+                    for Q in sections[1][1]:
+                        if time.time() >= deadline or made >= most:
+                            break
+
+                        if not 0.15 < abs(area2(Q) / area2(P)) < 6:
+                            continue
+
+                        offset = support - (Q @ E.T).max(axis=0)
+                        delta = float(np.median(offset))
+                        spread = float(np.median(np.abs(offset - delta)))
+
+                        if abs(delta) < 0.035:
+                            continue
+
+                        if spread > max(0.04, 0.15 * abs(delta)):
+                            continue
+
+                        angle = float(np.degrees(
+                            np.arctan2(delta, width - 2 * eps)
+                        ))
+
+                        if not 0.2 <= abs(angle) <= 30:
+                            continue
+
+                        # Move the sampled profile back to the true
+                        # starting station.
+                        import manifold3d as md
+
+                        profile = md.CrossSection([P]).offset(
+                            eps * np.tan(np.radians(angle)),
+                            md.JoinType.Miter,
+                            10.0
+                        )
+
+                        rings = profile.to_polygons()
+
+                        if len(rings) != 1:
+                            continue
+
+                        loop = self.tool_loop(
+                            np.asarray(rings[0], float)
+                        )
+
+                        if loop is None:
+                            continue
+
+                        values = [angle]
+                        preferred = round(angle * 2) / 2
+
+                        if abs(preferred - angle) < 0.12:
+                            values.insert(0, preferred)
+
+                        for draft in dict.fromkeys(values):
+                            if time.time() >= deadline or made >= most:
+                                break
+
+                            f = dict(
+                                type="extrude",
+                                plane=self.tool_plane(s, lo),
+                                loops=[loop],
+                                dir=1,
+                                distance=float(width),
+                                taper=float(draft),
+                                on_face=False
+                            )
+
+                            made += int(
+                                self.register_tool(f, deadline)
+                            )
+
+        return made
+
+    def add_local_revolves(self, deadline, most=40):
+        """Revolve local meridional profiles around measured circular axes."""
+        import manifold3d as md
+        from .segment import fit_circle
+        from .turned import ring
+
+        axes = {}
+
+        for s in self.sides:
+            if time.time() >= deadline:
+                break
+
+            for c in s.cs:
+                if time.time() >= deadline:
+                    break
+
+                for raw in c.to_polygons():
+                    P = np.asarray(raw, float)
+
+                    if len(P) < 10:
+                        continue
+
+                    fit = fit_circle(P)
+
+                    if fit is None:
+                        continue
+
+                    xy, radius, error = fit
+
+                    if radius < 0.3 or error > max(0.02, 0.003 * radius):
+                        continue
+
+                    point = xy[0] * s.u + xy[1] * s.v
+
+                    key = (
+                        *np.round(s.d, 4),
+                        *np.round(point, 2)
+                    )
+
+                    if key not in axes:
+                        axes[key] = [s.d, point, []]
+
+                    axes[key][2].append(float(radius))
+
+        ordered = sorted(
+            axes.values(),
+            key=lambda q: (-len(q[2]), -max(q[2]))
+        )
+
+        made = 0
+
+        for axis, point, radii in ordered[:18]:
+            if time.time() >= deadline or made >= most:
+                break
+
+            u, v = frame(axis)
+            z = self.m.V @ axis
+            zlo, zhi = float(z.min()), float(z.max())
+
+            radius = max(radii)
+
+            for angle in (0.0, np.pi / 4, np.pi / 2, 3 * np.pi / 4):
+                if time.time() >= deadline or made >= most:
+                    break
+
+                e = np.cos(angle) * u + np.sin(angle) * v
+                normal = np.cross(e, axis)
+
+                # Coordinates are radius, axial station, meridian offset.
+                # The profile's axial station stays in world coordinates,
+                # as required by turned.ring().
+                matrix = np.c_[
+                    np.array([e, axis, normal]),
+                    np.array([-point @ e, 0.0, -point @ normal])
+                ]
+
+                try:
+                    local = self.b.transform(matrix.astype(float))
+                    section = local.slice(0.0).simplify(0.006)
+                except (ValueError, RuntimeError):
+                    continue
+
+                if section.is_empty():
+                    continue
+
+                for extent in (1.15 * radius, 1.8 * radius):
+                    if time.time() >= deadline or made >= most:
+                        break
+
+                    window = md.CrossSection([np.array([
+                        [0.0, zlo - 0.1],
+                        [extent, zlo - 0.1],
+                        [extent, zhi + 0.1],
+                        [0.0, zhi + 0.1]
+                    ])])
+
+                    try:
+                        cropped = (section ^ window).simplify(0.01)
+                    except (ValueError, RuntimeError):
+                        continue
+
+                    for part in cropped.decompose():
+                        if time.time() >= deadline or made >= most:
+                            break
+
+                        polygons = part.to_polygons()
+
+                        if len(polygons) != 1:
+                            continue
+
+                        P = np.asarray(polygons[0], float)
+
+                        if not 3 <= len(P) <= 120:
+                            continue
+
+                        if abs(area2(P)) < 0.2:
+                            continue
+
+                        if area2(P) < 0:
+                            P = P[::-1].copy()
+
+                        # A profile clipped along an artificial outer
+                        # boundary is rarely convincing as a native boss.
+                        at_limit = np.abs(P[:, 0] - extent) < 1e-4
+
+                        if at_limit.sum() > max(2, len(P) // 3):
+                            continue
+
+                        try:
+                            f = ring(P, axis, point)
+
+                            if f is None:
+                                continue
+
+                            if len(f["loops"][0].ents) > 20:
+                                continue
+
+                            made += int(
+                                self.register_tool(f, deadline)
+                            )
+
+                        except (
+                            ValueError, RuntimeError, IndexError,
+                            np.linalg.LinAlgError
+                        ):
+                            continue
+
+        return made
+
+    def add_section_lofts(self, deadline, most=52):
+        """Native lofts between spatially corresponding section components."""
+        made = 0
+
+        def describe(P):
+            lo, hi = P.min(axis=0), P.max(axis=0)
+
+            return (
+                (lo + hi) / 2,
+                np.maximum(hi - lo, 1e-6),
+                abs(area2(P))
+            )
+
+        def matching(P, Q):
+            a, size_a, area_a = describe(P)
+            b, size_b, area_b = describe(Q)
+
+            if min(area_a, area_b) < 0.2:
+                return np.inf
+
+            ratio = area_b / area_a
+
+            if not 0.035 < ratio < 28:
+                return np.inf
+
+            drift = np.linalg.norm(
+                (b - a) / np.maximum(size_a, size_b)
+            )
+
+            if drift > 1.4:
+                return np.inf
+
+            return (
+                drift
+                + 0.18 * abs(np.log(ratio))
+                + 0.1 * np.abs(np.log(size_b / size_a)).sum()
+            )
+
+        for s in self.sides:
+            if time.time() >= deadline or made >= most:
+                break
+
+            levels = np.asarray(s.levels, float)
+
+            if len(levels) < 2:
+                continue
+
+            lo, hi = float(levels[0]), float(levels[-1])
+            length = hi - lo
+
+            if length < 1:
+                continue
+
+            # Include interior stations even without planar faces.
+            stations = np.unique(np.r_[
+                levels,
+                np.linspace(lo, hi, 7)
+            ])
+
+            if len(stations) > 13:
+                ids = np.linspace(
+                    0, len(stations) - 1, 13
+                ).round().astype(int)
+
+                stations = stations[ids]
+
+            eps = min(0.025, 0.002 * length)
+            sample_z = stations.copy()
+            sample_z[0] += eps
+            sample_z[-1] -= eps
+
+            sections = self.tool_sections(
+                s, sample_z, deadline, maximum=3
+            )
+
+            if len(sections) != len(stations):
+                continue
+
+            pairs = []
+
+            for i in range(len(stations) - 1):
+                for j in range(i + 1, len(stations)):
+                    span = float(stations[j] - stations[i])
+
+                    if span < 0.6:
+                        continue
+
+                    # Long spans and adjacent natural intervals first.
+                    priority = (
+                        0 if i == 0 and j == len(stations) - 1
+                        else 1 if j == i + 1 else 2
+                    )
+
+                    pairs.append((priority, -span, i, j))
+
+            for _, _, i, j in sorted(pairs)[:18]:
+                if time.time() >= deadline or made >= most:
+                    break
+
+                z0, z1 = float(stations[i]), float(stations[j])
+                A, B = sections[i][1], sections[j][1]
+
+                if not A or not B:
+                    continue
+
+                for P in A:
+                    if time.time() >= deadline or made >= most:
+                        break
+
+                    choices = sorted(
+                        [(matching(P, Q), k) for k, Q in enumerate(B)]
+                    )
+
+                    if not choices or choices[0][0] > 1.7:
+                        continue
+
+                    Q = B[choices[0][1]]
+
+                    try:
+                        p = self.tool_loop(P, 0.02)
+                        q = self.tool_loop(Q, 0.02)
+
+                        if p is None or q is None:
+                            continue
+
+                        f = dict(
+                            type="loft",
+                            plane=self.tool_plane(s, z0),
+                            plane2=self.tool_plane(s, z1),
+                            loops=[p],
+                            loops2=[q],
+                            mids=[],
+                            dir=1,
+                            distance=z1 - z0,
+                            on_face=False
+                        )
+
+                        made += int(
+                            self.register_tool(f, deadline)
+                        )
+
+                        if j - i < 2 or made >= most:
+                            continue
+
+                        # A genuine middle station captures a belly,
+                        # a pinched throat or a changing canopy section.
+                        h = min(
+                            range(i + 1, j),
+                            key=lambda k: abs(
+                                stations[k] - 0.5 * (z0 + z1)
+                            )
+                        )
+
+                        middle = sections[h][1]
+
+                        if not middle:
+                            continue
+
+                        ranked = sorted(
+                            (
+                                matching(P, R) + matching(R, Q),
+                                k
+                            )
+                            for k, R in enumerate(middle)
+                        )
+
+                        if ranked[0][0] > 2.8:
+                            continue
+
+                        r = self.tool_loop(
+                            middle[ranked[0][1]], 0.02
+                        )
+
+                        if r is None:
+                            continue
+
+                        middle_feature = dict(
+                            plane=self.tool_plane(
+                                s, float(stations[h])
+                            ),
+                            loops=[r]
+                        )
+
+                        g = dict(f, mids=[middle_feature])
+
+                        made += int(
+                            self.register_tool(g, deadline)
+                        )
+
+                    except (
+                        ValueError, RuntimeError, IndexError,
+                        TypeError, np.linalg.LinAlgError
+                    ):
+                        continue
+
+        return made
+
+    def add_nozzle_bores(self, deadline, most=18):
+        """Subtractive lofts through corresponding enclosed section rings."""
+        made = 0
+
+        for s in self.sides:
+            if time.time() >= deadline or made >= most:
+                break
+
+            z = s.levels
+
+            if len(z) < 2:
+                continue
+
+            lo, hi = float(z[0]), float(z[-1])
+
+            if hi - lo < 1:
+                continue
+
+            b = self.local_solid(s)
+            eps = min(0.025, 0.002 * (hi - lo))
+            profiles = []
+
+            for h in (lo + eps, 0.5 * (lo + hi), hi - eps):
+                try:
+                    rings = [
+                        np.asarray(p, float)
+                        for p in b.slice(h).simplify(0.004).to_polygons()
+                    ]
+
+                    inner = [
+                        p[::-1].copy() for p in rings
+                        if area2(p) < -0.3
+                    ]
+
+                    inner.sort(key=lambda p: -abs(area2(p)))
+                    profiles.append(inner[:3])
+
+                except (ValueError, RuntimeError):
+                    profiles.append([])
+
+            if not profiles[0] or not profiles[2]:
+                continue
+
+            for P in profiles[0]:
+                if time.time() >= deadline or made >= most:
+                    break
+
+                def centre(Q):
+                    return (Q.min(axis=0) + Q.max(axis=0)) / 2
+
+                Q = min(
+                    profiles[2],
+                    key=lambda q: np.linalg.norm(centre(q) - centre(P))
+                )
+
+                if np.linalg.norm(centre(Q) - centre(P)) > max(
+                    np.ptp(P, axis=0).max(),
+                    np.ptp(Q, axis=0).max()
+                ):
+                    continue
+
+                try:
+                    a = self.tool_loop(P, 0.02)
+                    c = self.tool_loop(Q, 0.02)
+
+                    if a is None or c is None:
+                        continue
+
+                    f = dict(
+                        type="loft",
+                        plane=self.tool_plane(s, lo),
+                        plane2=self.tool_plane(s, hi),
+                        loops=[a],
+                        loops2=[c],
+                        mids=[],
+                        dir=1,
+                        distance=hi - lo,
+                        on_face=False
+                    )
+
+                    made += int(self.register_tool(f, deadline))
+
+                    if profiles[1] and made < most:
+                        target = (centre(P) + centre(Q)) / 2
+
+                        R = min(
+                            profiles[1],
+                            key=lambda q: np.linalg.norm(centre(q) - target)
+                        )
+
+                        mid = self.tool_loop(R, 0.02)
+
+                        if mid is not None:
+                            g = dict(f, mids=[dict(
+                                plane=self.tool_plane(s, 0.5 * (lo + hi)),
+                                loops=[mid]
+                            )])
+
+                            made += int(
+                                self.register_tool(g, deadline)
+                            )
+
+                except (
+                    ValueError, RuntimeError, IndexError,
+                    TypeError, np.linalg.LinAlgError
+                ):
+                    continue
+
+        return made
+
+    def add_webs(self, deadline, most=100):
+        """Recover simple extended ribs and independently extrudable halves."""
+        import manifold3d as md
+
+        made = 0
+
+        for s in self.sides:
+            if time.time() >= deadline or made >= most:
+                break
+
+            old = len(s.cs)
+            original = list(s.cs)
+            seen = set()
+
+            for row in s.A:
+                seen.add(np.packbits(row).tobytes())
+
+            def keep(c):
+                nonlocal made
+
+                if time.time() >= deadline or made >= most:
+                    return False
+
+                if c.is_empty() or c.area() < 0.3:
+                    return False
+
+                mask = np.asarray(c.winding_number(s.Q)) != 0
+                key = np.packbits(mask).tobytes()
+
+                if not mask.any() or key in seen:
+                    return False
+
+                seen.add(key)
+                s.cs.append(c)
+                made += 1
+                return True
+
+            def rectangle(u, v, a, b, c, d):
+                P = np.array([
+                    a * u + c * v,
+                    b * u + c * v,
+                    b * u + d * v,
+                    a * u + d * v
+                ])
+
+                if area2(P) < 0:
+                    P = P[::-1].copy()
+
+                return md.CrossSection([P])
+
+            for section in original[:55]:
+                if time.time() >= deadline or made >= most:
+                    break
+
+                try:
+                    plain = section.simplify(0.04)
+                    rings = plain.to_polygons()
+
+                    if not rings:
+                        continue
+
+                    P = max(
+                        (np.asarray(p, float) for p in rings),
+                        key=lambda p: abs(area2(p))
+                    )
+
+                    if not 6 <= len(P) <= 180:
+                        continue
+
+                    if area2(P) < 0:
+                        P = P[::-1].copy()
+
+                    D = np.roll(P, -1, axis=0) - P
+                    lengths = np.linalg.norm(D, axis=1)
+                    scale = float(np.ptp(P, axis=0).max())
+
+                    edges = np.flatnonzero(
+                        lengths > max(0.35, 0.055 * scale)
+                    )
+
+                    edges = sorted(
+                        edges, key=lambda i: -lengths[i]
+                    )[:20]
+
+                    for ii, i in enumerate(edges):
+                        if time.time() >= deadline or made >= most:
+                            break
+
+                        u = D[i] / lengths[i]
+                        v = np.array([-u[1], u[0]])
+
+                        for j in edges[ii + 1:]:
+                            if time.time() >= deadline or made >= most:
+                                break
+
+                            w = D[j] / lengths[j]
+
+                            # Oppositely directed edges of an outer ring.
+                            if u @ w > -0.997:
+                                continue
+
+                            a0, a1 = sorted([
+                                P[i] @ u,
+                                P[(i + 1) % len(P)] @ u
+                            ])
+
+                            b0, b1 = sorted([
+                                P[j] @ u,
+                                P[(j + 1) % len(P)] @ u
+                            ])
+
+                            overlap = min(a1, b1) - max(a0, b0)
+
+                            if overlap < 0.4 * min(
+                                lengths[i], lengths[j]
+                            ):
+                                continue
+
+                            c, d = sorted([P[i] @ v, P[j] @ v])
+                            thickness = d - c
+
+                            if not 0.15 < thickness < 0.45 * scale:
+                                continue
+
+                            if overlap < 0.65 * thickness:
+                                continue
+
+                            start = min(a0, b0)
+                            finish = max(a1, b1)
+
+                            for extension in (
+                                0.0,
+                                0.5 * thickness,
+                                1.5 * thickness
+                            ):
+                                strip = rectangle(
+                                    u, v,
+                                    start - extension,
+                                    finish + extension,
+                                    c, d
+                                )
+
+                                covered = (strip ^ section).area()
+
+                                if covered < 0.35 * strip.area():
+                                    continue
+
+                                keep(strip)
+
+                            # Split at a narrow neck. The two components
+                            # may have completely different depths.
+                            mid = 0.5 * (
+                                max(a0, b0) + min(a1, b1)
+                            )
+
+                            x = P @ u
+                            y = P @ v
+                            margin = 0.1
+
+                            left = rectangle(
+                                u, v,
+                                float(x.min() - margin),
+                                float(mid),
+                                float(y.min() - margin),
+                                float(y.max() + margin)
+                            )
+
+                            right = rectangle(
+                                u, v,
+                                float(mid),
+                                float(x.max() + margin),
+                                float(y.min() - margin),
+                                float(y.max() + margin)
+                            )
+
+                            for half in (left, right):
+                                part = (section ^ half).simplify(0.02)
+
+                                if not (
+                                    0.08 * section.area()
+                                    < part.area()
+                                    < 0.92 * section.area()
+                                ):
+                                    continue
+
+                                if len(part.decompose()) == 1:
+                                    keep(part)
+
+                except (
+                    ValueError, RuntimeError, IndexError,
+                    np.linalg.LinAlgError
+                ):
+                    continue
+
+            if len(s.cs) > old:
+                self.finish(s, old)
+
+        return made
+
+    def enrich(self, seconds):
+        """Bounded generation of additional native tools."""
+        begun = time.time()
+        end = min(self.until, begun + max(0.0, seconds))
+
+        generators = [
+            ("trims", self.add_oblique_trims, 0.14),
+            ("webs", self.add_webs, 0.20),
+            ("drafts", self.add_drafts, 0.14),
+            ("revolves", self.add_local_revolves, 0.20),
+            ("lofts", self.add_section_lofts, 0.22),
+            ("bores", self.add_nozzle_bores, 0.10)
+        ]
+
+        counts = {}
+        allocation = 0.0
+
+        for name, generate, fraction in generators:
+            allocation += fraction
+            deadline = begun + allocation * (end - begun)
+
+            if time.time() >= end:
+                break
+
+            if time.time() >= deadline:
+                counts[name] = 0
+                continue
+
+            try:
+                counts[name] = generate(deadline)
+
+            except (
+                ValueError, RuntimeError, IndexError,
+                TypeError, KeyError, np.linalg.LinAlgError
+            ) as e:
+                trace("  tool generation failed", name, str(e))
+                counts[name] = 0
+
+        # These cached transformed manifolds are no longer required.
+        self.__dict__.pop("_local_solids", None)
+        self.__dict__.pop("_native_index", None)
+        self.__dict__.pop("_native_count", None)
+
+        trace(
+            "  extra tools",
+            counts,
+            "%.2f s" % (time.time() - begun)
+        )
+
+        return counts

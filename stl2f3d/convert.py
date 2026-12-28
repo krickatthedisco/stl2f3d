@@ -1,4 +1,5 @@
 """STL -> recipe (JSON-ready dict) with verification."""
+import copy
 import os
 import pickle
 import re
@@ -738,7 +739,6 @@ def together(recs, m, bodies, weight):
 
 def pooled(args, results, picks, patience, log):
     """The puzzle once more, with the steps of every history found so far to choose from, from several starts at once"""
-    import copy
     feats = [r[2] for r in sorted((r for r in results if r is not None and r[0]["deviation"]), key=lambda r: rate(r[0], args[4]))[:14]]
     if not feats or solids(args[0]) > 1 or patience < 25:
         return []
@@ -882,7 +882,7 @@ def _history(m, path, unit_name, max_angle, limit, R, warnings, log, budget, hin
             r[0].setdefault("alternatives", [])
             return r[0], r[1], r[2], hint
     # the best history found when the time is up is the one that counts
-    left = lambda want: max(15, min(want, t0 + budget - time.time()))
+    left = lambda want: max(5, min(want, t0 + budget - time.time()))
     tried, done = set(), []                       # done: other histories that were worked out on the way
     if rods.likely(m):                            # round bars: swept, most likely, and that is quick to see
         ways = [("hand", 3), ("=hand", 3)]
@@ -983,7 +983,7 @@ def _history(m, path, unit_name, max_angle, limit, R, warnings, log, budget, hin
             if r is not None:
                 found.append((rate(r[0], limit), k + 1, r))
                 log("alternative %s/%d: %d features, off by %s mm" % (*more[k], len(r[0]["features"]), (r[0]["deviation"] or {}).get("max")))
-        if min(x[0] for x in found)[1] and len(found) > 1:
+        if min(x[0] for x in found)[1] and len(found) + len(done) > 1:
             for w, r in pooled(args, [x[2] for x in found + done], [(q, k + 4) for q, k in PIECED], left(0.2 * budget), log):
                 more.append(w)
                 found.append((rate(r[0], limit), len(more), r))
@@ -1035,8 +1035,8 @@ def rate(rec, limit):
     dev = rec["deviation"] or dict(max=1e9, within=0)
     wrong = dev["max"] > limit or bool(rec["unexplained"])
     steps = rec.get("cost", len(rec["features"])) + 3 * odd
-    # the puzzle knows outlines, not what they are for: of two that are right, the one with its holes and tapers by name
-    steps += 6 * (rec.get("way") == "puzzle" and not wrong)
+    if not wrong:                                 # of two that are right, the one that says what its round openings are: Holes
+        steps += min(6, 2 * sum(f["type"] == "extrude" and f.get("op") == "cut" and all(c["t"] == "circle" for c in f["sketch"]["curves"]) for f in rec["features"]))
     return round(loss(dev["within"], steps, not wrong), 2), bool(wrong or odd or rec.get("slivers")), wrong, dev["max"]
 
 
@@ -1335,7 +1335,11 @@ def thinned(m):
 
 def attempt(m, path, unit_name, max_angle, limit, R, warnings, mode, pick, tell, log):
     """One complete history. tell: how to look for a better way of telling it (see retell.py)."""
-    warnings, whole, upto, pool, end = list(warnings), m, None, getattr(m, "pool", ()), getattr(m, "end", 9e99)
+    warnings, upto, pool, end = list(warnings), None, getattr(m, "pool", ()), getattr(m, "end", 9e99)
+    if pool:                                      # it must not travel back with the answer
+        m = copy.copy(m)
+        m.pool = ()
+    whole = m
     m, k = rings.true(m)                          # measured against the file as it is, explained without its rounding
     exact = m
     if k:

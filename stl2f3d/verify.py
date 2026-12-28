@@ -180,10 +180,12 @@ def simulate(features, bodies, raw=False, start=None):
             if taper:
                 if hole:
                     raise ValueError("a tapered step with an opening in its sketch")
-                c = md.CrossSection([P]).offset(-d * np.tan(np.radians(taper)), md.JoinType.Miter, 10.0)
-                R = max(c.to_polygons(), key=len)
-                k = np.argmin(np.linalg.norm(R[None] - P[:, None], axis=2), axis=1)
-                b = skin(P, R[k], d)
+                try:
+                    R = drawn_in(P, d * np.tan(np.radians(taper)))
+                except ValueError:                # an edge goes away on the way: roughly
+                    R = max(md.CrossSection([P]).offset(-d * np.tan(np.radians(taper)), md.JoinType.Miter, 10.0).to_polygons(), key=len)
+                    R = R[np.argmin(np.linalg.norm(R[None] - P[:, None], axis=2), axis=1)]
+                b = skin(P, R, d)
             else:
                 b = md.Manifold.extrude(md.CrossSection([P]).offset(-side if hole else side, md.JoinType.Miter, 4.0), d + lead + tail).translate([0, 0, -lead])
             ex = ex - b if hole else add(ex, b)
@@ -515,6 +517,29 @@ def simulate(features, bodies, raw=False, start=None):
     return B
 
 
+def drawn_in(P, by):
+    """The far end of a tapered step: every side moved in by this much, corner for corner (as written by Codex)"""
+    import manifold3d as md
+    e = np.roll(P, -1, 0) - P
+    n = np.linalg.norm(e, axis=1)
+    if len(P) < 3 or n.min() < 1e-9:
+        raise ValueError("no outline to taper")
+    t = e / n[:, None]
+    q = np.c_[-t[:, 1], t[:, 0]]
+    w = np.roll(q, 1, 0)
+    turn = 1 + (w * q).sum(1)
+    if turn.min() < 1e-8:
+        raise ValueError("a corner that turns back on itself")
+    Q = P + by * (w + q) / turn[:, None]
+    want = md.CrossSection([P]).offset(-by, md.JoinType.Miter, 100.0)
+    if ((np.roll(Q, -1, 0) - Q) * t).sum(1).min() < 1e-8 or want.is_empty():
+        raise ValueError("a side of the outline goes away")
+    got = md.CrossSection([Q])
+    if (got - want).area() + (want - got).area() > max(1e-5, 1e-4 * want.area()):
+        raise ValueError("the outline runs into itself")
+    return Q
+
+
 def segments(r, least=16, error=0.01):
     """How many sides a circle of this radius needs to be right to a hundredth"""
     return least if r <= error else max(least, int(np.ceil(np.pi / np.arccos(1 - error / r))))
@@ -619,12 +644,12 @@ def compare(orig, new, skip=None, rounded=None, n=700, limit=0.1, dense=False):
     slack = chord_error(orig)
     raw, raw1 = d2, d1
     d1, d2 = np.maximum(d1 - slack[fp], 0), np.maximum(d2 - slack[fq], 0)
-    if skip is not None:
-        d1 = np.where(skip(P), 0, d1)
-        d2 = np.where(skip(Q), 0, d2)
     if rounded is not None:                              # floor that a rounded corner will uncover
         e1, e2 = rounded(P, raw1, False, orig.N[fp]), rounded(Q, raw, True, new.N[fnew])
         d1, d2 = np.where(e1 != raw1, np.maximum(e1 - slack[fp], 0), d1), np.where(e2 != raw, np.maximum(e2 - slack[fq], 0), d2)
+    if skip is not None:                          # last: nothing said about a rounding brings them back
+        d1 = np.where(skip(P), 0, d1)
+        d2 = np.where(skip(Q), 0, d2)
     floor = 0.2 * limit if dense else limit
     far = np.nonzero(d2 > floor)[0]
     if len(far) and len(far) < (3000 if dense else 400):

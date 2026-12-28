@@ -294,7 +294,7 @@ if you may share it.
 | `stl2f3d/sharpen.py` | Takes all fillets off the mesh, so that a part with every edge rounded can be explained like a sharp one |
 | `stl2f3d/twins.py` | Bodies that are mirror images or copies of each other |
 | `stl2f3d/hand.py` | Builds a history the way a person does: a first body, then whatever step mends most, and at the end every step that is not needed is dropped again |
-| `stl2f3d/puzzle.py` | Searches whole histories at once, with the steps of all the others to choose from (see below) |
+| `stl2f3d/puzzle.py`, `tiles.py` | Searches whole histories at once, with the steps of all the others to choose from (see below) |
 | `stl2f3d/shells.py`, `skins.py`, `blades.py`, `rods.py`, `tube_hull.py` | Lofted skins and hollows; hubs with blades; round bars led along their centre line; hulls with flanges, decks and forks |
 | `stl2f3d/toothed.py`, `hardware.py`, `helix.py` | Gears, pulleys, sprockets and knobs; names of bought parts; threads and coils |
 | `stl2f3d/slits.py` | Hair-thin slits of parts made for vase mode |
