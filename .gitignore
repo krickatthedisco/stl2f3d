@@ -7,3 +7,4 @@ output/
 *.f3d
 CODE_REVIEW*.md
 RESEARCH_AND_IMPROVEMENTS*.md
+tests/slips.txt

@@ -7,7 +7,7 @@ import sys
 import tempfile
 import time
 import numpy as np
-from . import __version__, air, blades, constrain, hand, hardware, manner, numbers, puzzle, retell, rings, rods, semantics, sharpen, shells, toothed, tube_hull, twins, unrounded, verify, wings
+from . import __version__, air, blades, constrain, curves, hand, hardware, manner, numbers, puzzle, retell, rings, rods, semantics, sharpen, shells, toothed, tube_hull, twins, unrounded, verify, wings
 from .mesh import Mesh, load
 from .flush import flush
 from .recognize import SLACK, Recognizer
@@ -1055,6 +1055,8 @@ def loss(within, steps, right, worst=9.0):
     (worst), nothing is missing either: then the way it is made counts for more."""
     if right:
         return min(17.9, 0.3 * min(steps, 55) + 0.02 * max(0, steps - 55))
+    if steps > 40:                                # a long history is a bad one, but not worse than one that is a quarter wrong
+        steps = 40 + 27 * (1 - np.exp((40 - steps) / 60))
     return 100 * (1 - within) + 0.3 * steps + (8 if worst < 0.35 and within > 0.985 else 18)
 
 
@@ -1080,7 +1082,13 @@ def quiet(*a):
     """attempt() for the workers; the last argument, how to retell, may be left out"""
     try:
         return attempt(*(a + (None,))[:10], lambda s: None)
-    except Exception:                             # one odd variant must not spoil the others (MemoryError is one as well)
+    except Exception as e:                        # one odd variant must not spoil the others (MemoryError is one as well)
+        log = os.environ.get("STL2F3D_ERRORS")
+        if log and isinstance(e, (KeyError, NameError, AttributeError, TypeError, IndexError)):      # but a slip in the program has to be seen
+            import traceback
+            at = traceback.extract_tb(e.__traceback__)[-1]
+            with open(log, "a", encoding="utf-8") as f:
+                f.write("%s in %s:%d (%s), variant %s/%s\n" % (type(e).__name__, os.path.basename(at.filename), at.lineno, str(e)[:80], a[7], a[8]))
         if os.environ.get("STL2F3D_DEBUG"):
             import traceback
             print("variant %s/%s:" % (a[7], a[8]), file=sys.stderr)
@@ -1425,7 +1433,8 @@ def attempt(m, path, unit_name, max_angle, limit, R, warnings, mode, pick, tell,
         feats = merged
     if not any(f.get("op") in ("new", "join") for f in feats):
         return None                               # nothing but cuts: no body to begin with
-    feats = manner.in_order(from_a_body(feats), r.bodies)
+    feats = manner.as_holes(manner.in_order(manner.from_above(from_a_body(feats), abs(m.volume), r.bodies), r.bodies), r.bodies)
+    curves.lighter(feats)
     real_openings(feats, r.bodies)
     plain_feats, half = feats, semantics.mirrors(feats)
     if half and same_solid(feats, half, r.bodies):

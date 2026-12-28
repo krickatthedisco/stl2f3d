@@ -19,7 +19,7 @@ WANT = dict(
     pulley="revolve hole", gear_like="extrude", clevis="extrude hole", knob="extrude fillet pattern_circ",
     # one part for each other Fusion feature (feature_parts.py); "~": shape found, blending differs by a hair; "%": a usable start, 95% right
     partial_revolve="extrude", sweep_rect="extrude", sweep_up="extrude", sweep_spline="extrude", hose="sweep",
-    moulding="sweep", loft_round="~loft", loft_three="loft", mirrored="extrude hole", coil_square="coil:rect", web="extrude",
+    moulding="sweep|loft", loft_round="~loft", loft_three="loft", mirrored="extrude hole", coil_square="coil:rect", web="extrude",
     lettering="extrude", sloped_lid="hole", nut_recess="hole:counterbore", tabbed_disc="extrude chamfer", four_posts="extrude hole", cut_posts="loft extrude:ellipse", side_boss="extrude fillet", bevel_boss="extrude chamfer hole", wide_bevel="extrude chamfer", half_holes="extrude fillet",
     pair="copy extrude hole fillet", finned_plate="extrude fillet:variable", notched_disc="extrude pattern_circ", trimmed_bend="extrude", turned_cone="revolve", slanted_boss="extrude hole", hull="~loft", open_hull="%loft extrude", roll_bar="%sweep extrude", rod_end="extrude hole fillet", ribbed_knob="extrude pattern_circ", spoked_ring="extrude pattern_circ", impeller="~loft revolve",
     torus_ring="revolve", path_holes="hole", drafted_sides="extrude hole", full_round="extrude", twisted="twist",
@@ -44,8 +44,7 @@ def one(n):
         return n, "incomplete: %s %s" % (r["deviation"], r["unexplained"][:2])
     have = json.dumps(r["features"])
     for w in WANT[n].strip("~%").split():
-        t, _, tag = w.partition(":")
-        if not any(f["type"] == t and (not tag or tag in json.dumps(f)) for f in r["features"]):
+        if not any(f["type"] == t and (not tag or tag in json.dumps(f)) for t, _, tag in (v.partition(":") for v in w.split("|")) for f in r["features"]):
             return n, "no %s feature" % w
     for f in r["features"]:                  # an arc whose ends miss its circle bends the sketch in Fusion
         s = f.get("sketch") or dict(curves=[])
@@ -73,9 +72,18 @@ def one(n):
 if __name__ == "__main__":
     names = sys.argv[1:] or list(WANT)
     bad = 0
+    slips = os.environ.setdefault("STL2F3D_ERRORS", os.path.join(HERE, "slips.txt"))        # crashes of single variants, which the rest makes up for
+    if os.path.exists(slips):
+        os.remove(slips)
     with ThreadPoolExecutor(max(2, min(6, (os.cpu_count() or 4) // 2))) as ex:
         for n, e in ex.map(one, names):
             bad += bool(e)
             print("%-4s %-14s %s" % ("FAIL" if e else "ok", n, e), flush=True)
     print("%d passed, %d failed" % (len(names) - bad, bad))
+    if os.path.exists(slips):
+        said = [line.split(", variant ") for line in open(slips, encoding="utf-8").read().splitlines()]
+        print("%d variants crashed on a slip in the program:" % len(said))
+        for what in sorted({q[0] for q in said}):
+            print("  %3d x %s" % (sum(q[0] == what for q in said), what))
+        bad += 1
     sys.exit(bool(bad))

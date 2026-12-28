@@ -563,6 +563,62 @@ def test_one_curve_for_many_facets():
             assert have == kinds and curves.two_way(q, Q) < 0.045 and q.area * mesh.area2(Q) > 0, (have, kinds)
 
 
+def test_boss_first_and_from_above():
+    """A round opening that a boss closes again is drawn after the boss, even if the two overlap by a hair; and a window that
+    was cut from the side, shaving the wall of the plate, is cut from above"""
+    from stl2f3d import manner
+    from stl2f3d.loops import Loop
+    rect = lambda x0, y0, x1, y1: Loop([dict(t="line", a=np.array(a, float), b=np.array(b, float)) for a, b in
+                                        (((x0, y0), (x1, y0)), ((x1, y0), (x1, y1)), ((x1, y1), (x0, y1)), ((x0, y1), (x0, y0)))], None)
+    ring = lambda x, y, r: Loop([dict(t="circle", c=np.array([x, y], float), r=r, ccw=True)], None)
+    top = lambda z: dict(n=[0.0, 0.0, 1.0], u=[1.0, 0.0, 0.0], v=[0.0, 1.0, 0.0], o=[0.0, 0.0, z], offset=z)
+    side = dict(n=[0.0, 1.0, 0.0], u=[1.0, 0.0, 0.0], v=[0.0, 0.0, -1.0], o=[0.0, 3.0, 0.0], offset=3.0)
+    ext = lambda op, q, pl, d: dict(type="extrude", op=op, loops=[q], plane=pl, dir=1, distance=float(d), body=0, on_face=False)
+    F = [ext("new", rect(-40, -26, 40, 31), top(10.0), 2.5), ext("cut", ring(-12, 0, 9.5), top(10.0), 2.5), ext("join", ring(-12, 0, 12), top(7.0), 3.0),
+         ext("cut", rect(6, -14, 30, -9), side, 16)]
+    V = 12000.0
+    G = manner.from_above(F, V)
+    assert manner.fine(*manner.chopped(F, V)) > 1 and manner.fine(*manner.chopped(G, V)) < 0.1 and G[3]["plane"]["n"] == [0.0, 0.0, 1.0]
+    G = manner.in_order(G)
+    assert [f["op"] for f in G] == ["new", "join", "cut", "cut"]
+    a, b = verify.simulate(F, 1)[0], verify.simulate(G, 1)[0]
+    assert abs(a.volume() - b.volume()) < 5
+    for i, f in enumerate(G):
+        f["name"] = "Step %d" % i
+    Q = manner.as_holes(G)                        # and the round one is a Hole with a flat bottom, drilled from the open side
+    assert [f["type"] for f in Q] == ["extrude", "extrude", "hole", "extrude"] and not Q[2]["through"] and Q[2]["dir"][2] < -0.99 and \
+        abs(Q[2]["diameter"] - 19) < 1e-6 and abs(Q[2]["points"][0][2] - 12.5) < 0.02, Q[2]
+    assert abs(verify.simulate(Q, 1)[0].volume() - b.volume()) < 5 and [f["name"] for f in Q] == ["Step 0", "Step 1", "Hole D19", "Step 3"]
+
+
+def test_few_points_for_a_wing():
+    """A section through a hundred points is drawn through about ten, and stays where it was; its ends do not move"""
+    from stl2f3d import curves
+    from stl2f3d.loops import Loop, spline_curve
+    x = (1 - np.cos(np.linspace(0, np.pi, 106))) / 2
+    top = 60 * np.c_[x, 0.6 * (0.2969 * np.sqrt(x) - 0.126 * x - 0.3516 * x ** 2 + 0.2843 * x ** 3 - 0.1036 * x ** 4)]
+    low = (top * [1, -0.5])[::-1]
+    f = dict(type="loft", loops=[Loop([dict(t="spline", pts=top.copy()), dict(t="spline", pts=low.copy())], None)],
+             loops2=[Loop([dict(t="spline", pts=0.8 * top), dict(t="spline", pts=0.8 * low)], None)], mids=[])
+    curves.lighter([f])
+    for q, P in zip(f["loops"][0].ents, (top, low)):
+        assert len(q["pts"]) <= 24 and np.allclose(q["pts"][0], P[0]) and np.allclose(q["pts"][-1], P[-1]), len(q["pts"])
+        assert curves.to_chain(spline_curve(q["pts"], 12), spline_curve(P, 6)).max() < 0.03
+    w = np.linspace(0, 2 * np.pi, 90, endpoint=False)
+    egg = np.c_[20 * np.cos(w), (12 + 3 * np.cos(w)) * np.sin(w)]
+    Q = curves.fewer(egg, 0.03, True)
+    assert len(Q) < 30 and curves.to_chain(egg, spline_curve(np.vstack([Q, Q[:1]]), 12, True)).max() < 0.06, len(Q)
+
+
+def test_long_histories():
+    """Few steps win over a few percent, but a bare turned shape does not win over an impeller with its blades"""
+    from stl2f3d.convert import loss
+    assert loss(0.90, 8, False) < loss(0.97, 60, False)
+    assert loss(0.94, 186, False, 3.4) < loss(0.69, 1, False, 11.8)
+    all_of = [loss(0.95, n, False) for n in range(1, 400)]
+    assert all(a < b for a, b in zip(all_of, all_of[1:]))           # one more step never makes it better
+
+
 def test_circle_to_slot():
     """Both ends of such a loft are drawn alike, whichever comes first and whichever way they run; anything else is left alone"""
     from stl2f3d import tiles

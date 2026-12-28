@@ -291,6 +291,107 @@ def still_there(feats, N):
 
 # ------------------------------------------------------------------ the order of the steps
 
+def thin(H, most=0.015):
+    """Nothing, or no more than films of a hundredth of a millimetre"""
+    return all(q.volume() < 1e-4 or min(np.ptp(np.array(q.bounding_box()).reshape(2, 3), axis=0)) < most for q in H.decompose())
+
+
+def from_above(feats, volume, bodies=1):
+    """A box can be cut out from three sides, and the same box is left missing. Where it was cut from a side that makes it look
+    like trimming, or simply not along the way the body was made, it is drawn on the plane the body was drawn on."""
+    from .verify import simulate
+    if bodies != 1 or not feats or "plane" not in feats[0]:
+        return feats
+    n0 = np.asarray(feats[0]["plane"]["n"], float)
+    used = {id(q) for f in feats for q in f.get("of") or ()}
+    now, whole = None, None
+    for i, f in enumerate(feats):
+        if f["type"] != "extrude" or f.get("op") != "cut" or id(f) in used or f.get("of") or "until" in f or f.get("taper") or len(f["loops"]) != 1:
+            continue
+        E, pl = f["loops"][0].ents, f["plane"]
+        u, v, n, o = (np.asarray(pl[k], float) for k in "uvno")
+        if len(E) != 4 or any(e["t"] != "line" for e in E) or abs(n @ n0) > 0.01:
+            continue
+        P = np.array([o + e["a"][0] * u + e["a"][1] * v for e in E])
+        a, b = P[1] - P[0], P[3] - P[0]
+        if np.linalg.norm(P[0] + a + b - P[2]) > 1e-4 or abs(a @ b) > 1e-6 * np.linalg.norm(a) * np.linalg.norm(b) or \
+                max(abs(a @ n0) / np.linalg.norm(a), abs(b @ n0) / np.linalg.norm(b)) < 0.99999:
+            continue
+        P = np.vstack([P, P + float(f.get("dir", 1)) * f["distance"] * n])
+        h = P @ n0
+        w = a if abs(a @ n0) < abs(b @ n0) else b
+        u2 = w / np.linalg.norm(w)
+        v2 = np.cross(n0, u2)
+        x, y = P @ u2, P @ v2
+        c = [(x.min(), y.min()), (x.max(), y.min()), (x.max(), y.max()), (x.min(), y.max())]
+        q = Loop([dict(t="line", a=np.array(c[k]), b=np.array(c[(k + 1) % 4])) for k in range(4)], np.array(c))
+        g = dict(f, loops=[q], dir=1, distance=float(h.max() - h.min()), on_face=False,
+                 plane=dict(n=n0.tolist(), u=u2.tolist(), v=v2.tolist(), o=(n0 * h.min()).tolist(), offset=float(h.min())))
+        g.pop("through", None)
+        new = feats[:i] + [g] + feats[i + 1:]
+        try:
+            if now is None:
+                now, whole = fine(*chopped(feats, volume, bodies)), simulate(feats, 1)[0]
+            H, cost = simulate(new, 1)[0], fine(*chopped(new, volume, bodies))
+            if cost < now - 0.1 and thin(H - whole) and thin(whole - H):
+                feats, now = new, cost
+        except (ValueError, RuntimeError, KeyError, IndexError, AttributeError, TypeError):
+            continue
+    return feats
+
+
+def as_holes(feats, bodies=1, most=30.0):
+    """A round cut that goes in from an open side, with material all around, is a Hole: with a flat bottom, or right through"""
+    from .verify import simulate
+    if bodies != 1 or not feats or any(f["type"] in ("shell", "copy") for f in feats):
+        return feats
+    used = {id(q) for f in feats for q in f.get("of") or ()}
+    out, H = [], None
+    try:
+        whole = None
+        for f in feats:
+            if f["type"] in ("fillet", "chamfer", "thread"):
+                out.append(f)
+                continue
+            g = None
+            if H is not None and f["type"] == "extrude" and f.get("op") == "cut" and id(f) not in used and not f.get("of") and "until" not in f and \
+                    not f.get("taper") and all(len(q.ents) == 1 and q.ents[0]["t"] == "circle" for q in f["loops"]):
+                r = [float(q.ents[0]["r"]) for q in f["loops"]]
+                u, v, n, o = (np.asarray(f["plane"][k], float) for k in "uvno")
+                n, deep = n * float(f.get("dir", 1)), float(f["distance"])
+                if max(r) - min(r) < 1e-3 and 2 * r[0] <= most:
+                    w = np.linspace(0, 2 * np.pi, 16, endpoint=False)
+                    rim = np.outer(np.cos(w), u) + np.outer(np.sin(w), v)
+                    C = [o + q.ents[0]["c"][0] * u + q.ents[0]["c"][1] * v for q in f["loops"]]
+                    inside = lambda P: float((np.abs(H.winding_number(P)) > 0.5).mean())
+                    ends = [np.mean([inside(c + 0.6 * r[0] * rim + n * h) for c in C]) for h in (-0.05, deep + 0.05)]
+                    wall = min(inside(c + (r[0] + 0.05) * rim + n * k * deep) for c in C for k in (0.1, 0.5, 0.9))
+                    if wall > 0.9 and min(ends) < 0.05 and (max(ends) < 0.05 or max(ends) > 0.95):
+                        down = ends[0] < 0.05     # from here into the material, or the other way about
+                        through = bool(max(ends) < 0.05)
+                        a = n if down else -n
+                        P = [c if down else c + n * deep for c in C]
+                        g = dict(kind="simple", through=through, tip_angle=180.0, diameter=2 * r[0], depth=deep, type="hole", op="cut",
+                                 points=[[float(x) for x in p] for p in P], dir=[float(x) for x in a], through_all=False, body=f.get("body", 0))
+                        if "name" in f:
+                            g["name"] = "Hole D%g" % round(2 * r[0], 2)
+                        for k in ("piece", "residual", "id"):
+                            if k in f:
+                                g[k] = f[k]
+            G = simulate([g or f], 1, start=[H] if H is not None else None)[0] if not (f.get("of")) else simulate([q for q in out if q["type"] not in ("fillet", "chamfer", "thread")] + [f], 1)[0]
+            if g is not None:
+                whole = simulate([f], 1, start=[H])[0]
+                # a film of two hundredths over its wall and bottom: circles are drawn with more or fewer facets here and there
+                film = 0.02 * len(g["points"]) * np.pi * g["diameter"] * (g["depth"] + g["diameter"] / 4)
+                if (G - whole).volume() + (whole - G).volume() > film:
+                    g, G = None, whole
+            out.append(g or f)
+            H = G
+    except (ValueError, RuntimeError, KeyError, IndexError, AttributeError, TypeError, StopIteration):
+        return feats
+    return out
+
+
 def in_order(feats, bodies=1):
     """The same history the way one is told: the bodies first, then what is cut out of them, then holes. A boss may go ahead of
     a cut if neither touches what the other does; anything else stays where it is. Roundings come after all of it anyway."""
@@ -332,20 +433,22 @@ def in_order(feats, bodies=1):
                 if q.get("of"):
                     q["of"] = [new[id(x)] for x in q["of"]]
             return simulate(list(new.values()), 1)[0]
-        tools, order, moved = [tool(g, c) for g, c in zip(groups, is_cut)], list(range(len(groups))), False
+        tools, order, moved, skins = [tool(g, c) for g, c in zip(groups, is_cut)], list(range(len(groups))), False, 0.0
         for k in range(1, len(order)):
             i = k
             while i > 1 and is_cut[order[i - 1]] and not is_cut[order[i]]:
                 a, b = tools[order[i - 1]], tools[order[i]]
-                if (a ^ b).volume() > 1e-4:
+                both = a ^ b
+                if not thin(both):                # a film, where one was drawn a little into the other, does not count
                     break
+                skins += both.volume()
                 order[i - 1], order[i] = order[i], order[i - 1]
                 i, moved = i - 1, True
         if not moved:
             return feats
         out = [f for k in order for f in groups[k]]
         now = simulate(out, 1)[0]
-        if (now - whole).volume() + (whole - now).volume() > 1e-5 * abs(whole.volume()) + 1e-3:
+        if (now - whole).volume() + (whole - now).volume() > 1e-5 * abs(whole.volume()) + 1e-3 + 1.05 * skins:
             return feats
     except (ValueError, RuntimeError, KeyError, IndexError, AttributeError, TypeError):
         return feats

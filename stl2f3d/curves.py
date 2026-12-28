@@ -1050,6 +1050,50 @@ def bends(E, near=0.045):
     return [f for e in E for f in (e if isinstance(e, list) else [e])]
 
 
+def fewer(P, near=0.03, closed=False):
+    """The curve through the points P drawn through as few of them as stay within `near` of it, both ways"""
+    P = np.asarray(P, float)                      # a closed one comes back to its first point, which is there twice
+    if closed and np.hypot(*(P[0] - P[-1])) > 1e-9:
+        return fewer(np.vstack([P, P[:1]]), near, True)[:-1]
+    C = spline_curve(P, 6, closed)
+    d = np.diff(C, axis=0)
+    s = np.r_[0, np.cumsum(np.hypot(*d.T))]
+    w = np.unwrap(np.arctan2(d[:, 1], d[:, 0]))
+    turn = np.r_[0, np.cumsum(np.abs(np.diff(w))), 0]
+    turn[-1] = turn[-2]
+    for n in [*range(6 if closed else 5, 30), 36, 44, 56]:
+        if n >= len(P):
+            break
+        for mix in (0.35, 0.6, 0.15):             # spread by length and by how much the curve turns: closer together round the nose of a wing
+            u = np.maximum.accumulate((1 - mix) * s / s[-1] + mix * turn / max(turn[-1], 1e-9) + 1e-9 * np.arange(len(s)))
+            x = np.interp(np.linspace(0, u[-1], n), u, s)
+            Q = np.c_[np.interp(x, s, C[:, 0]), np.interp(x, s, C[:, 1])]
+            Q[0], Q[-1] = P[0], P[-1]
+            K = spline_curve(Q, 12, closed)
+            if max(to_chain(C[::3], K).max(), to_chain(K, C).max()) < near:
+                return Q
+    return P
+
+
+def lighter(feats, near=0.03, most=12):
+    """The curves of lofts, drawn through few points. A wing section through a hundred of them looks the same in its sketch, but
+    Fusion's loft between two such sections wavers: one flap was right on 74 % of its surface, and on 92 % with the same curves
+    drawn through ten points. (That dense splines spoil lofts is also what experienced users write; found by Google's Gemini.)"""
+    for f in feats:
+        if f["type"] != "loft":
+            continue
+        for q in [*f["loops"], *f.get("loops2", ()), *(q for m in f.get("mids", ()) for q in m["loops"])]:
+            for i, e in enumerate(q.ents):
+                if e["t"] == "spline" and len(e["pts"]) > most:
+                    try:
+                        Q = fewer(e["pts"], near, bool(e.get("closed")))
+                    except (ValueError, IndexError, FloatingPointError, ZeroDivisionError):
+                        continue
+                    if len(Q) < len(e["pts"]):
+                        q.ents[i] = dict({k: v for k, v in e.items() if k not in ("_line", "raw", "tol", "a", "b")}, pts=Q,
+                                         **{k: Q[j].copy() for k, j in (("a", 0), ("b", -1)) if k in e})
+
+
 def price(q):
     return sum(PRICE.get(e["t"], 2.6) for e in q.ents)
 
