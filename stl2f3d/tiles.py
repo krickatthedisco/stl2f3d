@@ -1000,7 +1000,7 @@ class Tiles:
                 B, ends = follow(A, P[0] if h1 == hs[0] else P[2]), []
                 for h in (lo, hi):
                     E = [between(x, y, (h - h0) / (h1 - h0)) for x, y in zip(A.ents, B)]
-                    loop = type(A)(joined(E) if len(E) > 1 else E, None)
+                    loop = type(A)(curves.smooth(joined(E)) if len(E) > 1 else E, None)
                     loop.raw = loop.polygon(0.02)
                     if loop.area * A.area <= 0:
                         break
@@ -1008,7 +1008,7 @@ class Tiles:
                 if len(ends) < 2:
                     continue
                 f = dict(type="loft", plane=self.tool_plane(s, lo), plane2=self.tool_plane(s, hi), loops=[ends[0]], loops2=[ends[1]], mids=[], dir=1,
-                         distance=hi - lo, on_face=False)
+                         distance=hi - lo, on_face=False, rails=len(ends[0].ents) > 2)
                 if self.register_tool(f, deadline + 1):
                     made += 1
                     seen.append((s, lo, hi))

@@ -502,18 +502,58 @@ class Builder(construct.Construct):
         if d:
             self.param(f, d.distance, "depth" if f["op"] == "cut" else "height")
 
+    def rails(self, f, low, high):
+        """Straight lines between the corners that belong together: where the outline is smooth, a loft would match its two sketches by
+        length, and twist. -> sketch lines, or [] if they cannot be drawn"""
+        try:
+            pairs = []
+            for x, y in zip(low.curves, high.curves):
+                if x and y and hasattr(x, "startSketchPoint") and hasattr(y, "startSketchPoint") and not x.isConstruction:
+                    # the ends of a curve may be stored the other way round: the pair that lies closer together belongs together
+                    p, q = x.startSketchPoint.worldGeometry, x.endSketchPoint.worldGeometry
+                    u, v = y.startSketchPoint.worldGeometry, y.endSketchPoint.worldGeometry
+                    pairs += [(p, u), (q, v)] if p.distanceTo(u) + q.distanceTo(v) <= p.distanceTo(v) + q.distanceTo(u) else [(p, v), (q, u)]
+            some = []
+            for p, u in pairs:
+                if not any(p.distanceTo(s) < 1e-4 for s, _ in some):
+                    some.append((p, u))
+            if len(some) < 3:
+                return []
+            sk = self.root.sketches.add(self.root.xYConstructionPlane)
+            sk.name, sk.isVisible = f["name"] + " rails", False
+            line = sk.sketchCurves.sketchLines.addByTwoPoints
+            return [line(sk.modelToSketchSpace(p), sk.modelToSketchSpace(u)) for p, u in some]
+        except (RuntimeError, AttributeError) as e:
+            self.log.append("%s: made without rails (%s)" % (f["name"], str(e).split("\n")[0][:80]))
+            return []
+
     def loft(self, f):
         if len(f.get("mids", [])) > 1:              # nobody dimensions a dozen sections, and solving them takes most of the time
             plain = lambda p: dict(p, constraints=[], dims=[])
             f = dict(f, light=True, sketch=plain(f["sketch"]), sketch2=plain(f["sketch2"]), mids=[dict(q, sketch=plain(q["sketch"])) for q in f["mids"]])
             self.log.append("%s: its %d sections are drawn to size, but not dimensioned" % (f["name"], 2 + len(f["mids"])))
-        a, _ = self.sketch(f)
-        b, _ = self.sketch(f, "sketch2", "plane2")
+        a, drawn = self.sketch(f)
+        b, above = self.sketch(f, "sketch2", "plane2")
+        rails = self.rails(f, drawn, above) if f.get("rails") and not f.get("mids") else []
         ps = [self.profile(a)]
         for i, q in enumerate(f.get("mids", [])):
             w, _ = self.sketch(dict(f, name="%s section %d" % (f["name"], i + 2), sketch2=q["sketch"], plane2=q["plane"]), "sketch2", "plane2")
             ps.append(self.profile(w))
         ps.append(self.profile(b))
+        if rails:
+            inp = self.root.features.loftFeatures.createInput(self.op(f))
+            before = self.d.timeline.count
+            try:
+                for p in ps:
+                    inp.loftSections.add(p)
+                for q in rails:
+                    inp.centerLineOrRails.addRail(q)
+                self.limit(inp, f)
+                return self.finish(f, self.root.features.loftFeatures.add(inp))
+            except RuntimeError as e:
+                for t in range(self.d.timeline.count - 1, before - 1, -1):
+                    self.d.timeline.item(t).entity.deleteMe()
+                self.log.append("%s: Fusion does not take its rails (%s)" % (f["name"], str(e).split("\n")[0][:110]))
         n, ways = len(ps), []
         # with a few left out, or piece by piece through all of them; only then as a mere sketch of itself
         for few in (list(range(n)), sorted({0, *range(0, n, 2), n - 1}) if n > 6 else "pieces", "pieces", sorted({0, n // 2, n - 1}), [0, n - 1]):

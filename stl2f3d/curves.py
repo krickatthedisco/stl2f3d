@@ -959,7 +959,7 @@ def to_chain(Q, C):
     return np.sqrt((((a + t[..., None] * d) - Q[:, None]) ** 2).sum(2).min(1))
 
 
-def bends(E, near=0.045):
+def bends(E, near=0.045, only=None):
     """A bend from one straight side into another is a rounded corner, or two of them where it swings to and fro: arcs, tangent to
     the sides and to each other, take the place of a spline that says no more than that"""
     from scipy.optimize import least_squares
@@ -986,7 +986,7 @@ def bends(E, near=0.045):
 
     for i in range(len(E)):
         e, A, B = E[i], E[i - 1], E[(i + 1) % len(E)]
-        if e["t"] != "spline" or A["t"] != "line" or B["t"] != "line" or A is B:
+        if e["t"] != "spline" or A["t"] != "line" or B["t"] != "line" or A is B or only is not None and i != only:
             continue
         a0, a1, b0, b1 = (np.asarray(x, float) for x in (A["a"], A["b"], B["a"], B["b"]))
         if min(np.linalg.norm(a1 - a0), np.linalg.norm(b1 - b0)) < 0.05:
@@ -1048,6 +1048,113 @@ def bends(E, near=0.045):
             E[i] = found
             A["b"], B["a"] = found[0]["a"].copy(), found[-1]["b"].copy()
     return [f for e in E for f in (e if isinstance(e, list) else [e])]
+
+
+def smooth(E, near=0.06, bend=6.0):
+    """Where a side runs almost smoothly into an arc, it was tangent to it. A kink of two degrees does not show, but Fusion ends every
+    fillet there, and refuses one that has to go round. Between two sides an arc of its radius is laid anew, touching both; two
+    arcs that swing to and fro touch each other as well. The sides stay where they are."""
+    E = [{k: (np.array(v, float) if k in ("a", "b", "c", "pts") else v) for k, v in e.items()} for e in E]
+    n = len(E)
+    if n < 3:
+        return E
+
+    def way(e, end):
+        """Direction of the curve at its start or end"""
+        if e["t"] == "line":
+            d = e["b"] - e["a"]
+        else:
+            q = e[end] - e["c"]
+            d = np.array([-q[1], q[0]]) * (1 if e.get("ccw", True) else -1)
+        return d / max(np.linalg.norm(d), 1e-12)
+
+    def kink(e, f):
+        a, b = way(e, "b"), way(f, "a")
+        return abs(np.degrees(np.arctan2(a[0] * b[1] - a[1] * b[0], a @ b)))
+    side = lambda e: 1.0 if e.get("ccw", True) else -1.0
+    left = lambda d: np.array([-d[1], d[0]])
+    for i in range(n):
+        A = E[i]
+        for m in (1, 2):
+            if n < m + 2:
+                break
+            run, B = [E[(i + 1 + k) % n] for k in range(m)], E[(i + 1 + m) % n]
+            if A["t"] != "line" or B["t"] != "line" or A is B or any(e["t"] != "arc" for e in run):
+                continue
+            chain = [A, *run, B]
+            if max(kink(p, q) for p, q in zip(chain, chain[1:])) > bend or min(np.linalg.norm(A["b"] - A["a"]), np.linalg.norm(B["b"] - B["a"])) < 0.05:
+                continue
+            u, v = way(A, "b"), way(B, "a")
+            # the centre of an arc lies its radius to the side of the line it touches
+            p, q = A["a"] + side(run[0]) * run[0]["r"] * left(u), B["a"] + side(run[-1]) * run[-1]["r"] * left(v)
+            if m == 1:
+                det = u[0] * v[1] - u[1] * v[0]
+                if abs(det) < 0.02:
+                    continue
+                w = q - p
+                c = [p + (w[0] * v[1] - w[1] * v[0]) / det * u]
+            else:
+                if side(run[0]) == side(run[1]):
+                    continue
+                c2 = q + ((run[1]["c"] - q) @ v) * v              # it stays where it is along its side; the other one slides up to it
+                w, far = p - c2, run[0]["r"] + run[1]["r"]
+                k, h = w @ u, w @ w - far * far
+                if k * k - h < 0:
+                    continue
+                s = min((-k + z * np.sqrt(k * k - h) for z in (1, -1)), key=lambda x: np.linalg.norm(p + x * u - run[0]["c"]))
+                c = [p + s * u, c2]
+            t = [c[0] - side(run[0]) * run[0]["r"] * left(u)]
+            if m == 2:
+                t.append(c[0] + (c[1] - c[0]) * run[0]["r"] / np.linalg.norm(c[1] - c[0]))
+            t.append(c[-1] - side(run[-1]) * run[-1]["r"] * left(v))
+            old = [run[0]["a"], *[e["b"] for e in run]]
+            if max(np.linalg.norm(x - y) for x, y in zip(t, old)) > 0.8 or max(np.linalg.norm(x - e["c"]) for x, e in zip(c, run)) > 3 * near or \
+                    (t[0] - A["a"]) @ u < 0.01 or (B["b"] - t[-1]) @ v < 0.01:
+                continue
+            for k, e in enumerate(run):
+                e.update(a=t[k].copy(), b=t[k + 1].copy(), c=c[k].copy())
+                e.pop("d", None)
+            A["b"], B["a"] = t[0].copy(), t[-1].copy()
+    return E
+
+
+def straights(E, A):
+    """A spline that takes a straight stretch in one go with the bends before and after it is three curves. In the outline of the
+    mesh the stretch is one long line among short ones."""
+    out = []
+    for e in E:
+        P = np.asarray(e["pts"], float) if e["t"] == "spline" else None
+        if P is None or e.get("closed") or len(P) < 5:
+            out.append(e)
+            continue
+        i, j = (int(np.argmin(((A - p) ** 2).sum(1))) for p in (P[0], P[-1]))
+        if max(np.linalg.norm(A[i] - P[0]), np.linalg.norm(A[j] - P[-1])) > 0.1 or i == j:
+            out.append(e)
+            continue
+        R = A[i:j + 1] if j > i else np.vstack([A[i:], A[:j + 1]])
+        if len(R) < 6 or to_chain(P, R).max() > 0.2:                 # it runs the other way round
+            out.append(e)
+            continue
+        R = R.copy()
+        R[0], R[-1] = P[0], P[-1]
+        g = np.linalg.norm(np.diff(R, axis=0), axis=1)
+        long = [k for k in range(len(g)) if g[k] > max(1.0, 5 * np.median(g))]
+        if not long:
+            out.append(e)
+            continue
+        at = 0
+        for k in long:
+            if k - at >= 2:
+                out.append(dict(t="spline", pts=R[at:k + 1].copy()))
+            elif k > at:
+                out += [dict(t="line", a=R[q].copy(), b=R[q + 1].copy()) for q in range(at, k)]
+            out.append(dict(t="line", a=R[k].copy(), b=R[k + 1].copy()))
+            at = k + 1
+        if len(R) - 1 - at >= 2:
+            out.append(dict(t="spline", pts=R[at:].copy()))
+        else:
+            out += [dict(t="line", a=R[q].copy(), b=R[q + 1].copy()) for q in range(at, len(R) - 1)]
+    return out
 
 
 def fewer(P, near=0.03, closed=False):
@@ -1163,12 +1270,33 @@ def drawn(P, tol, near=0.045):
         return None
     q = best[1]
     if any(e["t"] == "spline" for e in q.ents):
+        # each for itself, and an arc may be a little further off than a spline: Fusion rounds the edge of one, and trips over the other
+        far, i = max(1.35 * near, near + 0.02), 0
         try:
-            q2 = Loop(bends(q.ents, near), A)
-            if two_way(q2, A) < near and abs(q2.area - area2(A)) < 0.02 * abs(area2(A)) + 0.02 * chord:
+            whole = q
+            q2 = Loop(straights(q.ents, A), A)
+            if len(q2.ents) > len(q.ents) and two_way(q2, A) < near:
                 q = q2
-        except (ValueError, RuntimeError, IndexError, KeyError, TypeError, ZeroDivisionError, FloatingPointError, np.linalg.LinAlgError):
+        except (ValueError, RuntimeError, IndexError, KeyError, TypeError):
             pass
+        while i < len(q.ents):
+            if q.ents[i]["t"] == "spline":
+                try:
+                    q2 = Loop(bends(q.ents, far, i), A)
+                    if len(q2.ents) >= len(q.ents) and q2.ents[i]["t"] != "spline" and two_way(q2, A) < far and \
+                            abs(q2.area - area2(A)) < 0.02 * abs(area2(A)) + 0.02 * chord:
+                        q = q2
+                except (ValueError, RuntimeError, IndexError, KeyError, TypeError, ZeroDivisionError, FloatingPointError, np.linalg.LinAlgError):
+                    pass
+            i += 1
+        if len(q.ents) > len(whole.ents) and sum(e["t"] == "spline" for e in q.ents) > sum(e["t"] == "spline" for e in whole.ents):
+            q = whole                             # nothing became plainer
+    try:
+        q2 = Loop(smooth(q.ents, near), A)
+        if two_way(q2, A) < max(1.35 * near, two_way(q, A) + 0.01):
+            q = q2
+    except (ValueError, RuntimeError, IndexError, KeyError, TypeError, ZeroDivisionError, FloatingPointError):
+        pass
     if not way:                                   # the way it was
         q = Loop([turned(e) for e in q.ents[::-1]], P)
     return Loop(q.ents, P)

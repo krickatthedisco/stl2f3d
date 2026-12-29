@@ -652,6 +652,33 @@ def test_bends_are_arcs():
     assert [e["t"] for e in got] == ["arc", "arc"] and abs(got[0]["r"] - 6) < 0.1 and abs(got[1]["r"] - 4) < 0.1, [(e["t"], e.get("r")) for e in got]
 
 
+def test_tangent():
+    """Sides that almost touch their arcs touch them, and the shape stays where it was"""
+    from stl2f3d import curves
+    from stl2f3d.loops import Loop
+    w = lambda c, r, a: np.array(c, float) + r * np.array([np.cos(np.radians(a)), np.sin(np.radians(a))])
+    arc = lambda c, r, a, b, ccw: dict(t="arc", a=w(c, r, a), b=w(c, r, b), c=np.array(c, float), r=r, ccw=ccw)
+    # a corner of radius 6, a swing of 6 and 4; every arc ends three degrees early or late
+    E = [arc((20, 6), 6.0, -87, -1, True), arc((30, 6), 4.0, 180, 93, False)]
+    E = [dict(t="line", a=np.array([0.0, 0]), b=E[0]["a"]), E[0], E[1], dict(t="line", a=E[1]["b"], b=np.array([45.0, 10])),
+         dict(t="line", a=np.array([45.0, 10]), b=np.array([45.0, 30])), dict(t="line", a=np.array([45.0, 30]), b=np.array([0.0, 30])),
+         dict(t="line", a=np.array([0.0, 30]), b=np.array([0.0, 0]))]
+    E[2] = dict(E[2], a=E[1]["b"].copy())
+    old = Loop([dict(e) for e in E], None).polygon(0.02)
+    S = curves.smooth(E)
+
+    def way(e, k):
+        if e["t"] == "line":
+            d = e["b"] - e["a"]
+        else:
+            q = e[k] - e["c"]
+            d = np.array([-q[1], q[0]]) * (1 if e["ccw"] else -1)
+        return d / np.linalg.norm(d)
+    for a, b in zip(S[:3], S[1:4]):
+        assert way(a, "b") @ way(b, "a") > 1 - 1e-9 and np.allclose(a["b"], b["a"])
+    assert curves.two_way(Loop(S, None), old) < 0.12
+
+
 def test_two_sketches_and_a_loft():
     """A plate that widens evenly is found as one loft over its whole height, with the openings that widen too"""
     import manifold3d as md
