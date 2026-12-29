@@ -331,6 +331,8 @@ The two halves talk through a job folder, `%USERPROFILE%\.stl2f3d`. Nothing is s
 - An outline is read halfway up its walls, where no rounded rim frays it, and sides that run into arcs are made tangent: Fusion
   rounds an edge like that in one go, and stops at every kink otherwise. A rim is rounded before anything is put on it.
 - Letters and numbers are one sketch and one shallow cut.
+- Fusion can fail without an error: a cut that finds "no target body", a wing section bent by its own dimensions, a chamfer that swallows
+  half the part. The add-in checks the outline of every sketch and the volume after every rounded edge, and says so when a step did nothing.
 - Radii are measured on the corners of the mesh, which lie on the true surface; its triangles cut across.
 - Then the best of all of them is put together. Thousands of points are placed a hair inside and a hair outside the
   surface, and each asks only one question: is it in the part? To a step a designer could take (any outline seen at any

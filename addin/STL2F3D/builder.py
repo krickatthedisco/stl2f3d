@@ -151,6 +151,10 @@ class Failed(Exception):
     pass
 
 
+class NoTarget(Failed):
+    """Fusion made a step that does nothing, because it did not find the body it is meant for"""
+
+
 class Builder(construct.Construct):
     def __init__(self, design, recipe):
         self.d, self.r = design, recipe
@@ -170,6 +174,9 @@ class Builder(construct.Construct):
         for b in self.bodies.get(f["body"], []):
             if b.isValid and not any(b == q for q in got):
                 got.append(b)
+        tl = self.d.timeline
+        if tl.markerPosition < tl.count:            # rolled back: what is missing now comes back later, so nothing is forgotten
+            return got
         if len(got) > 1:
             there = list(self.root.bRepBodies)
             left = [b for b in got if any(b == q for q in there)]
@@ -179,6 +186,9 @@ class Builder(construct.Construct):
         if not got and self.bodies.get(f["body"]):      # Fusion has made a new body of it: the one that is nobody else's
             others = [b for k, bs in self.bodies.items() if k != f["body"] for b in bs if b.isValid]
             got = [b for b in self.root.bRepBodies if not any(b == q for q in others)]
+            if not got:                             # what others hold may be a name for this one by now: their tokens tell
+                tokens = {b.entityToken for b in others}
+                got = [b for b in self.root.bRepBodies if b.entityToken not in tokens]
             self.log.append("found body %s again (%d)" % (f["body"], len(got)))
         self.bodies[f["body"]] = got
         return got
@@ -355,7 +365,7 @@ class Builder(construct.Construct):
             sk = begin()
             draw = Drawing(sk, lambda q: pt(self.lift(pl, q)), dict(plan, dims=plan["dims"] if less else [], constraints=[
                 c for c in plan["constraints"] if less and c["t"] not in less]), pl)
-            draw.skipped.append("drawn with fewer constraints to keep its walls exactly in place")
+            draw.skipped.append("drawn with fewer constraints to keep its outline exactly in place")
             clock["redrawn"] = clock.get("redrawn", 0) + 1
         self.log += ["%s: %s" % (f["name"], m) for m in draw.skipped]
         if not f.get("light") and not sk.isFullyConstrained:
@@ -399,10 +409,14 @@ class Builder(construct.Construct):
                 todo.discard(i)
         areas = [extent(p) for p in ps]
         got = [p for i, p in enumerate(ps) if solid.get(i) and areas[i] > 1e-5]        # no crumbs where curves cross by a hair
+        if self.r.get("trace"):
+            self.log.append("%s: areas %s, taken %s, cm2; outlines inside: %s" % (f["name"], [round(q, 4) for q in areas], [i for i in range(len(ps)) if solid.get(i)], [len(k) for k in inner]))
         return got[0] if len(got) == 1 else coll(got) if got else main
 
     def op(self, f):
         o = af.FeatureOperations
+        if self.who == "apart":
+            return o.NewBodyFeatureOperation
         return dict(new=o.NewBodyFeatureOperation, join=o.JoinFeatureOperation, cut=o.CutFeatureOperation)[f["op"]]
 
     @timed
@@ -418,7 +432,15 @@ class Builder(construct.Construct):
             m = feat.errorOrWarningMessage          # e.g. "some edges could not be filleted"
             feat.deleteMe()
             raise Failed(m or "only partly computed")
+        if feat.healthState == af.FeatureHealthStates.WarningFeatureHealthState:
+            m = " ".join((feat.errorOrWarningMessage or "it does not say why").split())
+            if "no target body" in m.lower():       # only a warning to Fusion, but the step does nothing
+                feat.deleteMe()
+                raise NoTarget(m[:160])
+            self.log.append("%s: Fusion warns: %s" % (f["name"], m[:160]))
         feat.name = f["name"]
+        if self.who == "apart" and f.get("op") in ("join", "cut"):
+            feat = self.combine(f, feat)
         self.made[f["id"]] = feat
         self.order.append((f["id"], f["type"]))
         if f["type"] in ("mirror", "pattern_rect", "pattern_circ"):
@@ -437,6 +459,23 @@ class Builder(construct.Construct):
         elif f.get("op") == "cut":
             self.offcuts(f, feat)
         return feat
+
+    def combine(self, f, feat):
+        """The step was made as a body of its own, because Fusion did not find the body it is meant for: put the two together."""
+        cf, o = self.root.features.combineFeatures, af.FeatureOperations
+        tools, mine = [b for b in feat.bodies], self.parts(f)
+        if not tools or not mine:
+            raise Failed("nothing to combine")
+        for i, b in enumerate(mine if f["op"] == "cut" else mine[:1]):
+            inp = cf.createInput(b, coll(tools))
+            inp.operation = o.CutFeatureOperation if f["op"] == "cut" else o.JoinFeatureOperation
+            inp.isKeepToolBodies = f["op"] == "cut" and i < len(mine) - 1
+            done = cf.add(inp)
+            if done.healthState != af.FeatureHealthStates.HealthyFeatureHealthState:
+                raise Failed(done.errorOrWarningMessage or "could not be combined")
+            done.name = f["name"] + " combined"
+        self.log.append("%s: made as a body of its own, then combined" % f["name"])
+        return done
 
     def offcuts(self, f, feat):
         """A cut may split a body. All pieces stay in play, but crumbs left at its edge go."""
@@ -475,8 +514,9 @@ class Builder(construct.Construct):
             self.log.append("%s: %d bodies stay separate for now (%s)" % (f["name"], len(mine), str(e).split("\n")[0][:60]))
 
     def limit(self, inp, f):
-        if f["op"] != "new" and self.parts(f):
-            inp.participantBodies = self.parts(f)
+        if f["op"] == "new" or self.who == "apart" or not self.parts(f):
+            return
+        inp.participantBodies = self.parts(f)
 
     def param(self, f, p, suffix):
         """Readable names for the numbers people will want to change."""
@@ -926,8 +966,15 @@ class Builder(construct.Construct):
                         self.gap(q, p) < 1.7 * size * K:
                     return True
             return False
-        faces = [q for b in self.parts(self.now) for q in b.faces if q.geometry.surfaceType != ac.SurfaceTypes.PlaneSurfaceType]
-        return any(self.gap(q, p) < 0.5 for q in faces)
+        # only what a fillet or a chamfer has really made: near a round bar there is always some curved face
+        for i, t in self.order:
+            if t in ("fillet", "chamfer") and i != self.now["id"]:
+                try:
+                    if any(self.gap(q, p) < 0.5 for q in self.made[i].faces):
+                        return True
+                except RuntimeError:              # nothing of it is left
+                    pass
+        return False
 
     @timed
     def edges(self, f):
@@ -935,13 +982,14 @@ class Builder(construct.Construct):
         out = []
         for q in f["edges"]:
             p = pt(q["p"])
-            es = self.edges_at(p, f)
+            far = self.slack(f)
+            es = self.edges_at(p, f, far + 0.001)
             best = min(((self.gap(e, p), i) for i, e in enumerate(es)), default=None)
             more = [e for x in q.get("along", []) for e in self.sharp_at(pt(x))]
             for e in more:                          # another feature may have cut the edge into pieces
                 if not any(o == e for o in out) and any(e.body == b for b in self.parts(f)):
                     out.append(e)
-            if best is None or best[0] > 0.005:
+            if best is None or best[0] > far:
                 if not more and not self.rounded(p):
                     self.log.append("%s: no edge at (%s)" % (f["name"], ", ".join("%.2f" % v for v in q["p"])))
                 continue
@@ -964,8 +1012,21 @@ class Builder(construct.Construct):
                 inp.edgeSetInputs.addVariableRadiusEdgeSet(coll(es), real(a), real(b), False)
             else:
                 inp.edgeSetInputs.addConstantRadiusEdgeSet(coll(self.edges(g)), real(g["size"]), not g.get("solo"))
-            self.finish(f, ff.add(inp), strict)
+            was = self.bulk(f)
+            self.sane(f, ff.add(inp), was, strict)
         self.blend(f, attempt)
+
+    def bulk(self, f):
+        return sum(volume(b) for b in self.parts(f))
+
+    def sane(self, f, feat, was, strict=False):
+        """Keeps a new fillet or chamfer, or takes it back if it eats the body: Fusion can do that without a word."""
+        self.finish(f, feat, strict)
+        change, skin = abs(self.bulk(f) - was), sum(q.area for q in feat.faces)
+        if change > 0.02 * was and change > 2 * skin * max(f["size"], f.get("size2", 0)) * K:
+            feat.deleteMe()
+            self.order.pop()
+            raise Failed("it would have changed the body by %.0f mm3, far more than such an edge can" % (change * 1000))
 
     def spent(self):
         """Share of the time for this build that is gone. Fillets that Fusion does not like can take minutes."""
@@ -1056,7 +1117,7 @@ class Builder(construct.Construct):
         if self.spent() > 0.35:
             return False
         tl = self.d.timeline
-        steps = [i for i, k in self.order if k in ("extrude", "revolve", "loft", "sweep", "hole")]
+        steps, was = [i for i, k in self.order if k in ("extrude", "revolve", "loft", "sweep", "hole")], self.bulk(g)
         for i in steps[:6]:
             made, order, n = dict(self.made), list(self.order), tl.count
             before = {self.token(k) for k in range(tl.count)}
@@ -1069,7 +1130,7 @@ class Builder(construct.Construct):
             except (RuntimeError, Failed):
                 pass
             fine = self.to_end()
-            if done and fine and self.already(g):
+            if done and fine and self.already(g) and abs(self.bulk(g) - was) < 0.03 * was:      # nothing that came later got lost
                 self.log.append("%s: one edge was rounded earlier in the timeline" % g["name"])
                 self.overlap(g, i)
                 return True
@@ -1109,7 +1170,7 @@ class Builder(construct.Construct):
                 continue
             if abs(dot(p, f["plane"]["n"]) - f["plane"]["offset"]) > 0.01:
                 continue
-            e = self.made[f["id"]]
+            e, was = self.made[f["id"]], self.bulk(g)
             try:
                 one = e.extentOne.distance.expression
                 e.timelineObject.rollTo(True)
@@ -1120,7 +1181,20 @@ class Builder(construct.Construct):
                 x, y = pr.parentSketch.xDirection, pr.parentSketch.yDirection
                 z = x.crossProduct(y)
                 up = dot([z.x, z.y, z.z], f["plane"]["n"]) * f["dir"] > 0
-                e.setTwoSidesExtent(*((fwd, back) if up else (back, fwd)), deg(0), deg(0))
+                for side in (up, not up):
+                    e.timelineObject.rollTo(True)
+                    e.setTwoSidesExtent(*((fwd, back) if side else (back, fwd)), deg(0), deg(0))
+                    self.to_end()
+                    if self.r.get("trace"):
+                        self.log.append("  overlap of %s by %s: %.1f, before %.1f, %d bodies" % (f["name"], one, self.bulk(g) * 1000, was * 1000, self.root.bRepBodies.count))
+                    if self.bulk(g) > 0.995 * was:      # it may only have grown; else it went to the wrong side
+                        break
+                else:
+                    e.timelineObject.rollTo(True)
+                    e.setOneSideExtent(D(VI.createByString(one)), af.ExtentDirections.PositiveExtentDirection, deg(0))
+                    self.to_end()
+                    self.log.append("%s: left as it was, it would have been lost" % f["name"])
+                    continue
                 self.deep.add(f["id"])
                 self.log.append("%s: overlaps the body by %g mm to fill the rounded rim" % (f["name"], g["size"]))
             except RuntimeError as x:
@@ -1128,12 +1202,16 @@ class Builder(construct.Construct):
             finally:
                 self.to_end()
 
+    def slack(self, f):
+        """How far an edge may be from where the original has it (cm). Next to a wide rounding there is no other one it could be"""
+        return max(0.005, min(0.03, 0.01 * f.get("size", 0)))
+
     @timed
     def already(self, g):
         """The sharp edge is gone, so a tangent chain has dealt with it."""
         q = g["edges"][0]
-        p = pt(q["p"])
-        return all(self.gap(e, p) > 0.005 for e in self.edges_at(p, g)) and \
+        p, far = pt(q["p"]), self.slack(g)
+        return all(self.gap(e, p) > far for e in self.edges_at(p, g, far + 0.001)) and \
             not any(self.sharp_at(pt(x)) for x in q.get("along", []))
 
     def edges_at(self, p, f, reach=0.006):
@@ -1162,18 +1240,20 @@ class Builder(construct.Construct):
             def attempt(g):
                 inp = cf.createInput2()
                 inp.chamferEdgeSets.addEqualDistanceChamferEdgeSet(coll(self.edges(g)), real(g["size"]), not g.get("solo"))
-                self.finish(f, cf.add(inp))
+                was = self.bulk(f)
+                self.sane(f, cf.add(inp), was)
             return self.blend(f, attempt)
 
         def uneven(g):
             chk = next((e["check"] for e in g["edges"] if e["check"]), None)
-            for flip in (False, True):
+            was, off = self.bulk(f), []
+            for flip in (False, True, False):       # which face gets which width: the side that comes closer to the original
                 inp = cf.createInput2()
                 inp.chamferEdgeSets.addTwoDistancesChamferEdgeSet(coll(self.edges(g)), real(g["size"]), real(g["size2"]), flip, not g.get("solo"))
                 feat = cf.add(inp)
-                near = min(self.gap(q, pt(chk)) for q in feat.faces) if chk else 0
-                if near < 0.003 or flip:
-                    return self.finish(f, feat)
+                off.append(min([self.gap(q, pt(chk)) for q in feat.faces] or [9]) if chk else 0)
+                if off[-1] < 0.003 or len(off) == 3 or len(off) == 2 and off[1] <= off[0]:
+                    return self.sane(f, feat, was)
                 feat.deleteMe()
         self.blend(f, uneven)
 
@@ -1358,6 +1438,7 @@ class Builder(construct.Construct):
 
     def run(self):
         failed = []
+        self.who = None
         tl = self.d.timeline
         self.begun = time.time()
         pending = {}
@@ -1380,7 +1461,20 @@ class Builder(construct.Construct):
                 failed.append(dict(id=f["id"], name=f["name"], type=f["type"], trace="", error="left out, because the build took too long"))
                 continue
             try:
-                getattr(self, f["type"])(f)
+                for self.who in (None, "apart"):
+                    try:
+                        getattr(self, f["type"])(f)
+                        break
+                    except NoTarget as e:
+                        if self.who == "apart":
+                            raise
+                        for k in range(tl.count - 1, before - 1, -1):
+                            try:
+                                tl.item(k).entity.deleteMe()
+                            except (RuntimeError, AttributeError):
+                                pass
+                        self.log.append("%s: tried again (%s)" % (f["name"], str(e)[:60]))
+                self.who = None
                 if self.r.get("trace"):                 # for looking into a build that comes out wrong
                     mine = self.bodies.get(f.get("body"), [])
                     self.log.append("after %s: %d bodies in the design; body %s: %s" % (
@@ -1582,12 +1676,15 @@ class Drawing:
         free = any(c["t"] == "spline" for c in plan["curves"])
         whole = free and sk.profiles.count
         self.off = [max([abs(raw(P[i]).z) for i in used] or [0]) / K, self.drift(at, P)]
+        course = self.course()
         sk.isComputeDeferred = not free and plan.get("defer", True)       # the points are where they belong already
         self.constrain()
         sk.isComputeDeferred = False
         for q in plan.get("offsets", []):
             self.offset(q, to3)
-        self.off.append(self.drift(at, P))
+        # a curve can keep its ends and still be bent by its dimensions
+        bent = max([a.distanceTo(b) for a, b in zip(course, self.course())] or [0]) / K
+        self.off.append(max(self.drift(at, P), bent if bent > 0.01 else 0))
         self.broken = bool(whole and sk.profiles.count < whole)
 
     def offset(self, q, to3):
@@ -1634,6 +1731,16 @@ class Drawing:
         if curve.objectType == af.SketchCircle.classType():
             return abs(curve.centerSketchPoint.geometry.distanceTo(p) - curve.radius)
         return min(curve.startSketchPoint.geometry.distanceTo(p), curve.endSketchPoint.geometry.distanceTo(p))
+
+    def course(self):
+        """Points along the free curves, to tell whether they still run where they were drawn"""
+        got = []
+        for c, e in zip(self.plan["curves"], self.curves):
+            if c["t"] == "spline" and e and e.isValid:
+                v = e.geometry.evaluator
+                _, lo, hi = v.getParameterExtents()
+                got += [v.getPointAtParameter(lo + (hi - lo) * k / 12)[1] for k in range(1, 12)]
+        return got
 
     def drift(self, at, P):
         """How far the ends of the curves are from where they belong (mm)."""
