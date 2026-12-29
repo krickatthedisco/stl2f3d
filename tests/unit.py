@@ -718,6 +718,18 @@ def test_radius_from_the_corners():
             assert owner.exact_radius(part, dict(ent=line, size=2 * r, up=1, level=5.0, side=1)) is None
 
 
+def test_a_fusion_that_hangs():
+    from stl2f3d import cli
+    old = cli.alive, cli.running
+    try:
+        for there, sign, want in ((True, False, True), (True, True, False), (False, False, False)):
+            cli.alive, cli.running = (lambda: sign), (lambda: there)
+            assert cli.hangs(0.2) is want
+    finally:
+        cli.alive, cli.running = old
+    assert cli.RESTART is False                  # nobody loses an open design without having asked for it
+
+
 def test_coverage_budget():
     from stl2f3d.convert import histories
     def item(cost, within):

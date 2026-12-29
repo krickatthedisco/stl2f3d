@@ -14,6 +14,7 @@ import uuid
 HOME = os.path.join(os.path.expanduser("~"), ".stl2f3d")
 JOBS = os.path.join(HOME, "jobs")
 RUN = os.environ.get("STL2F3D_RUN")              # set when the button in Fusion started this
+RESTART = False                                  # --restart-fusion
 
 
 def tell(stage, name, **more):
@@ -51,6 +52,26 @@ class Crashed(RuntimeError):
     pass
 
 
+def hangs(patience):
+    """Fusion is there, but the add-in gives no sign of life for this many seconds."""
+    end = time.time() + patience
+    while time.time() < end:
+        if alive() or not running():
+            return False
+        time.sleep(1)
+    return True
+
+
+def end_fusion():
+    """Only with --restart-fusion: what is open in Fusion and not saved is lost."""
+    print("Fusion hangs: ending it, it starts again for the next step", flush=True)
+    subprocess.run(["taskkill", "/F", "/IM", "Fusion360.exe"], capture_output=True, timeout=60,
+                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    end = time.time() + 30
+    while running() and time.time() < end:
+        time.sleep(1)
+
+
 def drop(path):
     """Delete a file, if it is still there: the add-in may take it at the very same moment."""
     try:
@@ -67,6 +88,8 @@ def send(recipe, f3d, mesh, close, wait, launch=True):
         exe = fusion_exe()
         if not launch or not exe:
             raise RuntimeError("Fusion with the STL2F3D add-in is not running")
+        if RESTART and running() and hangs(180):
+            end_fusion()
         if not running():                         # else it is only too busy to give a sign of life
             print("starting Fusion (sign in if it asks)...", flush=True)
             tell("fusion", "")
@@ -95,6 +118,11 @@ def send(recipe, f3d, mesh, close, wait, launch=True):
             open(stem + ".cancel", "w").close()   # do not leave Fusion working for nobody
             if drop(stem + ".job.json"):          # nobody has started on it. Else the add-in reads the note
                 drop(stem + ".cancel")
+            elif RESTART and hangs(120):          # a step it never comes back from
+                end_fusion()
+                for x in (".running", ".cancel"):
+                    drop(stem + x)
+                raise Crashed("Fusion got stuck while it was building this")
             raise RuntimeError("Fusion did not finish within %d s; it may be showing a dialog" % wait)
         time.sleep(0.5)
     for k in range(40):
@@ -132,8 +160,12 @@ def main(argv=None):
     ap.add_argument("--close", action="store_true", help="close the Fusion document afterwards")
     ap.add_argument("--patience", type=int, default=240, help="seconds to go on trying other ways of building one part (default 240)")
     ap.add_argument("--think", type=int, default=400, help="seconds to look for the best history of one part (default 400)")
+    ap.add_argument("--restart-fusion", action="store_true", help="for long runs: end Fusion when it hangs and start it again. Designs that are "
+                                                                  "open in it and not saved are lost")
     ap.add_argument("--wait", type=int, default=300, help="seconds to wait for Fusion; parts with many features get more")
     a = ap.parse_args(argv)
+    global RESTART
+    RESTART = a.restart_fusion
     for out in (sys.stdout, sys.stderr):          # file names may hold anything
         if hasattr(out, "reconfigure"):
             out.reconfigure(errors="replace")
