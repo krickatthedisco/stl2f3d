@@ -998,8 +998,10 @@ class Tiles:
                 if A is None or any(e["t"] not in ("line", "arc", "circle", "spline") for e in A.ents):
                     continue
                 B, ends = follow(A, P[0] if h1 == hs[0] else P[2]), []
-                for h in (lo, hi):
-                    E = [between(x, y, (h - h0) / (h1 - h0)) for x, y in zip(A.ents, B)]
+                both = [[between(x, y, (h - h0) / (h1 - h0)) for x, y in zip(A.ents, B)] for h in (lo, hi)]
+                if len(both[0]) > 4:
+                    both = curves.touching(*both)
+                for E in both:
                     loop = type(A)(curves.smooth(joined(E)) if len(E) > 1 else E, None)
                     loop.raw = loop.polygon(0.02)
                     if loop.area * A.area <= 0:

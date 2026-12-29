@@ -585,6 +585,9 @@ def serialise(feats):
             g["path_sketch"] = constrain.plan(f["path_loops"])
         if f["type"] in SKETCHED or f["type"] == "sweep" and "loops" in f:
             g["sketch"] = constrain.plan(f["loops"])
+            if f.get("mark"):                     # nobody dimensions letters, and solving them takes longer than all the rest
+                g["sketch"] = dict(g["sketch"], constraints=[], dims=[])
+                g["light"] = True
         if "mids" in f:
             g["mids"] = [dict(plane=q["plane"], sketch=constrain.plan(q["loops"])) for q in f["mids"]]
         if "loops2" in f:

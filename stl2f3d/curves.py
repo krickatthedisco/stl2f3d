@@ -1038,7 +1038,7 @@ def bends(E, near=0.045, only=None):
                 continue
             if t1 * t2 < 0 and off2(x)[:-1].max() < near and rest > -0.02 and min(abs(t1), abs(t2)) > 0.1 and \
                     (g["a"] - a0) @ u > 0.01 and (b1 - h["b"]) @ v > 0.01:
-                if rest > 0.05:
+                if rest > max(0.4, 0.05 * min(g["r"], h["r"])):
                     found = [g, dict(t="line", a=g["b"].copy(), b=h["a"].copy()), h]
                 else:                             # they touch
                     p = (g["b"] + h["a"]) / 2
@@ -1048,6 +1048,26 @@ def bends(E, near=0.045, only=None):
             E[i] = found
             A["b"], B["a"] = found[0]["a"].copy(), found[-1]["b"].copy()
     return [f for e in E for f in (e if isinstance(e, list) else [e])]
+
+
+def touching(E, F=None, short=0.4):
+    """Without the slivers of straight line between two arcs that swing to and fro: there the arcs touch. F: the same outline at the
+    other end of a loft; it loses the same curves, so that both stay alike. -> E, or (E, F)"""
+    both = [list(E)] + ([list(F)] if F is not None else [])
+    size = lambda e: float(np.linalg.norm(np.asarray(e["b"], float) - e["a"]))
+    i = 0
+    while i < len(both[0]) and len(both[0]) > 4:
+        n = len(both[0])
+        rows = [(q[i - 1], q[i], q[(i + 1) % n]) for q in both]
+        if all(a["t"] == "arc" and e["t"] == "line" and b["t"] == "arc" and a.get("ccw", True) != b.get("ccw", True) for a, e, b in rows) and \
+                min(size(e) for _, e, _ in rows) < short and max(size(e) for _, e, _ in rows) < 4 * short:
+            for q, (a, e, b) in zip(both, rows):
+                p = (np.asarray(e["a"], float) + e["b"]) / 2
+                q[i - 1], q[(i + 1) % n] = dict(a, b=p.copy()), dict(b, a=p.copy())
+                del q[i]
+        else:
+            i += 1
+    return both[0] if F is None else tuple(both)
 
 
 def smooth(E, near=0.06, bend=6.0):
@@ -1292,7 +1312,7 @@ def drawn(P, tol, near=0.045):
         if len(q.ents) > len(whole.ents) and sum(e["t"] == "spline" for e in q.ents) > sum(e["t"] == "spline" for e in whole.ents):
             q = whole                             # nothing became plainer
     try:
-        q2 = Loop(smooth(q.ents, near), A)
+        q2 = Loop(smooth(touching(q.ents), near, 9.0), A)
         if two_way(q2, A) < max(1.35 * near, two_way(q, A) + 0.01):
             q = q2
     except (ValueError, RuntimeError, IndexError, KeyError, TypeError, ZeroDivisionError, FloatingPointError):
