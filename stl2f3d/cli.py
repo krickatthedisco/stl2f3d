@@ -67,8 +67,10 @@ def end_fusion():
     print("Fusion hangs: ending it, it starts again for the next step", flush=True)
     subprocess.run(["taskkill", "/F", "/IM", "Fusion360.exe"], capture_output=True, timeout=60,
                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    end = time.time() + 30
-    while running() and time.time() < end:
+    end = time.time() + 60
+    while running():
+        if time.time() > end:                     # ended, but Windows cannot get rid of it: no other one starts beside it
+            raise SystemExit("Fusion hangs and cannot be ended. Restart the computer, then convert the remaining files.")
         time.sleep(1)
 
 
