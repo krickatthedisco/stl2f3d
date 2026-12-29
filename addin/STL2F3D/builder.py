@@ -164,15 +164,21 @@ class Builder(construct.Construct):
 
     def parts(self, f):
         """Fusion bodies that make up one recipe body. Lumps that do not touch yet stay
-        separate in Fusion until a later feature joins them."""
-        got, seen = [], set()
+        separate in Fusion until a later feature joins them. The ones that were swallowed go on calling themselves
+        valid, and stand for the joined body when they are used: a copy would then be made once for each of them."""
+        got = []
         for b in self.bodies.get(f["body"], []):
-            if b.isValid and b.entityToken not in seen:
-                seen.add(b.entityToken)
+            if b.isValid and not any(b == q for q in got):
                 got.append(b)
+        if len(got) > 1:
+            there = list(self.root.bRepBodies)
+            left = [b for b in got if any(b == q for q in there)]
+            if len(left) < len(got):                    # what was made of them may have a new name: it is nobody's yet
+                known = left + [b for k, bs in self.bodies.items() if k != f["body"] for b in bs if b.isValid]
+                got = left + [q for q in there if not any(q == b for b in known)]
         if not got and self.bodies.get(f["body"]):      # Fusion has made a new body of it: the one that is nobody else's
-            others = {b.entityToken for k, bs in self.bodies.items() if k != f["body"] for b in bs if b.isValid}
-            got = [b for b in self.root.bRepBodies if b.entityToken not in others]
+            others = [b for k, bs in self.bodies.items() if k != f["body"] for b in bs if b.isValid]
+            got = [b for b in self.root.bRepBodies if not any(b == q for q in others)]
             self.log.append("found body %s again (%d)" % (f["body"], len(got)))
         self.bodies[f["body"]] = got
         return got
@@ -459,7 +465,11 @@ class Builder(construct.Construct):
         try:
             inp = cf.createInput(big, coll([b for b in mine if b != big]))
             inp.operation = af.FeatureOperations.JoinFeatureOperation
+            n = self.root.bRepBodies.count
             feat = cf.add(inp)
+            if self.root.bRepBodies.count >= n:         # nothing touches: Fusion says yes all the same, a step for nothing
+                feat.deleteMe()
+                return
             feat.name = f["name"] + " joined"
         except RuntimeError as e:
             self.log.append("%s: %d bodies stay separate for now (%s)" % (f["name"], len(mine), str(e).split("\n")[0][:60]))
@@ -1358,6 +1368,11 @@ class Builder(construct.Construct):
                 continue
             try:
                 getattr(self, f["type"])(f)
+                if self.r.get("trace"):                 # for looking into a build that comes out wrong
+                    mine = self.bodies.get(f.get("body"), [])
+                    self.log.append("after %s: %d bodies in the design; body %s: %s" % (
+                        f["name"], self.root.bRepBodies.count, f.get("body"), ", ".join(
+                            "%s %.1f" % (q.name, volume(q) * 1000) if q.isValid else "gone" for q in mine)))
                 for k in range(before, tl.count):   # a sketch that has been used is out of the way, as when made by hand
                     sk = af.Sketch.cast(tl.item(k).entity)
                     if sk:

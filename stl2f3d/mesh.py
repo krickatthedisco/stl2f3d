@@ -168,30 +168,34 @@ def _drop_sheets(V, F, most=0.01):
 
 def _fix_t_junctions(V, F, tol):
     """Split triangles whose open edge passes through other open vertices."""
+    from scipy.spatial import cKDTree
     for _ in range(4):
         m = Mesh(V, F)
         open_h = np.nonzero(m.twin < 0)[0]
         if not len(open_h):
             break
         ov = np.unique(np.concatenate([F.reshape(-1)[open_h], F[:, [1, 2, 0]].reshape(-1)[open_h]]))
-        P = V[ov]
+        A, B = V[F.reshape(-1)[open_h]], V[F[:, [1, 2, 0]].reshape(-1)[open_h]]
+        # only points near an edge can lie on it: with all of them, a fine mesh would take hours
+        near = cKDTree(V[ov]).query_ball_point((A + B) / 2, np.linalg.norm(B - A, axis=1) / 2 + 2 * tol, return_sorted=True)
         drop, add = [], []
         used = set()
-        for h in open_h:
+        for h, close in zip(open_h, near):
             f, i = divmod(int(h), 3)
-            if f in used:
+            if f in used or len(close) < 3:       # its own two ends are always there
                 continue
             a, b, c = F[f, i], F[f, (i + 1) % 3], F[f, (i + 2) % 3]
             d = V[b] - V[a]
             L = np.linalg.norm(d)
             if L <= 0:
                 continue
-            t = (P - V[a]) @ d / L ** 2
-            off = np.linalg.norm(P - V[a] - t[:, None] * d, axis=1)
-            hit = np.nonzero((off < tol) & (t * L > tol) & ((1 - t) * L > tol) & (ov != c))[0]
+            q = ov[close]
+            t = (V[q] - V[a]) @ d / L ** 2
+            off = np.linalg.norm(V[q] - V[a] - t[:, None] * d, axis=1)
+            hit = np.nonzero((off < tol) & (t * L > tol) & ((1 - t) * L > tol) & (q != c))[0]
             if len(hit):
                 used.add(f)
-                chain = [a, *ov[hit[np.argsort(t[hit])]], b]
+                chain = [a, *q[hit[np.argsort(t[hit])]], b]
                 drop.append(f)
                 add += [[chain[k], chain[k + 1], c] for k in range(len(chain) - 1)]
         if not drop:

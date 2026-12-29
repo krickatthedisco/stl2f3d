@@ -97,9 +97,19 @@ def send(recipe, f3d, mesh, close, wait, launch=True):
                 drop(stem + ".cancel")
             raise RuntimeError("Fusion did not finish within %d s; it may be showing a dialog" % wait)
         time.sleep(0.5)
-    with open(stem + ".result.json", encoding="utf8") as fh:
-        res = json.load(fh)
-    drop(stem + ".result.json")
+    for k in range(40):
+        try:
+            with open(stem + ".result.json", encoding="utf8") as fh:
+                res = json.load(fh)
+            break
+        except PermissionError:                   # just written: a virus scanner may still be holding it
+            if k == 39:
+                raise
+            time.sleep(0.5)
+    try:
+        drop(stem + ".result.json")
+    except PermissionError:
+        pass
     return res
 
 
@@ -382,7 +392,7 @@ def one(path, a, ready, at):
         raise Stopped(str(e), 2)
     others = [r for r in rec.pop("alternatives", []) if r["features"]]
     keep(rpath, rec)
-    print(describe(rec))
+    print(describe(rec), flush=True)
     if a.recipe_only:
         dev = rec["deviation"] or {}
         RESULTS.append(dict(file=path, status="recognised" if rec["complete"] else "recognised in part", max=dev.get("max"),
