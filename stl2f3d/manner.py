@@ -459,6 +459,158 @@ def bare(feats, volume, solid, bodies=1):
     return feats
 
 
+def marks(feats, m, solid, volume, tol=1e-3):
+    """Letters, numbers and logos: small shapes of one depth in one flat face, all of them one sketch and one shallow cut (or boss).
+    Each by itself is too little to be missed; without them a part is not finished all the same. They are looked for in slices
+    halfway between a large flat face and a small one close by: there every letter stands alone."""
+    import manifold3d as md
+
+    from . import curves
+    from .mesh import area2, frame
+    from .verify import simulate
+    blends = ("fillet", "chamfer", "thread")
+    if any(f["type"] in ("shell", "copy") for f in feats):
+        return feats
+    try:
+        k = next((i for i, f in enumerate(feats) if f["type"] in blends), len(feats))
+        H = simulate([f for f in feats if f["type"] not in blends], 1)[0]
+        X = np.asarray(m.V, float)[m.F]
+        w = np.cross(X[:, 1] - X[:, 0], X[:, 2] - X[:, 0]) / 2
+        a = np.linalg.norm(w, axis=1)
+        N = w / (a[:, None] + 1e-15)
+        kinds, which = np.unique(np.round(N, 3), axis=0, return_inverse=True)
+        share = np.bincount(which.ravel(), a)
+        big = float(np.linalg.norm(np.ptp(m.V, axis=0)))
+        new = []
+        for d in np.argsort(-share)[:8]:          # the sides with the largest flat faces; d looks out of the part
+            n = kinds[d] / np.linalg.norm(kinds[d])
+            on = N @ n > 0.99999
+            if share[d] < 0.02 * a.sum():
+                break
+            h = X[on].mean(axis=1) @ n
+            order = np.argsort(h)
+            level, size = [], []
+            for i in order:                       # heights of the flat faces on this side
+                if level and h[i] - level[-1] < 0.02:
+                    size[-1] += a[on][i]
+                else:
+                    level.append(float(h[i]))
+                    size.append(float(a[on][i]))
+            u, v = frame(n)
+            T = np.c_[np.array([u, v, n]), np.zeros(3)]
+            A, B = solid.transform(T), H.transform(T)
+            for face, area in zip(level, size):
+                if area < 0.01 * a.sum():
+                    continue
+                for other, small in zip(level, size):
+                    deep = abs(other - face)
+                    if not 0.12 < deep < 3.5 or small > 0.3 * area or small < 0.1:
+                        continue
+                    op = "cut" if other < face else "join"
+                    z = (face + other) / 2
+                    P, Q = A.slice(z), B.slice(z)
+                    left = [q for q in ((Q - P) if op == "cut" else (P - Q)).decompose()
+                            if q.area() > 0.05 and q.offset(-0.05).area() > 0.35 * q.area() and np.linalg.norm(np.ptp(np.array(q.bounds()).reshape(2, 2), axis=0)) < 0.35 * big]
+                    if not left or len(left) > 80 or not 0.6 < sum(q.area() for q in left) / small < 1.5:      # their floors are what lies at that height
+                        continue
+                    loops = []
+                    for q in left:
+                        for p in q.simplify(0.003).to_polygons():
+                            p = np.asarray(p, float)
+                            if abs(area2(p)) < 0.03:
+                                continue
+                            s = 1 if area2(p) > 0 else -1
+                            c = curves.drawn(p[::s], tol, 0.03)
+                            if c is None:
+                                e = np.asarray(max(md.CrossSection([p[::s]]).simplify(0.015).to_polygons(), key=area2), float)
+                                c = Loop([dict(t="line", a=e[i], b=e[(i + 1) % len(e)]) for i in range(len(e))], e)
+                            loops.append(c if s > 0 else Loop([curves.turned(e) for e in c.ents[::-1]], p))
+                    if not loops or sum(len(q.ents) for q in loops) > 500:
+                        continue
+                    lo = min(face, other)
+                    f = dict(type="extrude", op=op, loops=loops, dir=1, distance=deep, on_face=False, body=0, mark=True,
+                             name=("Lettering" if len(left) > 1 else "Engraving") if op == "cut" else "Raised Lettering" if len(left) > 1 else "Raised Mark",
+                             plane=dict(n=n.tolist(), u=np.asarray(u).tolist(), v=np.asarray(v).tolist(), o=(n * lo).tolist(), offset=lo))
+                    G = simulate([f], 1, start=[H])[0]
+                    if apart(H, solid) - apart(G, solid) > 0.6 * deep * sum(q.area() for q in left):
+                        new.append(f)
+                        H, B = G, G.transform(T)
+        return feats[:k] + new + feats[k:]
+    except (ValueError, RuntimeError, KeyError, IndexError, AttributeError, TypeError):
+        return feats
+
+
+def sooner(feats):
+    """A rim is rounded before something else is put on it: a bar that stands across the edge of a plate leaves no room for the
+    fillet to end, and Fusion refuses it. So the roundings of an edge that a later boss touches come right after the step that
+    makes the edge. The others stay at the end."""
+    from .mesh import Mesh
+    from .verify import closest, simulate
+    blends = ("fillet", "chamfer")
+    k = next((i for i, f in enumerate(feats) if f["type"] in blends), len(feats))
+    if any(f["type"] not in blends for f in feats[k:]) or k < 2 or any(f["type"] in ("shell", "copy", "mirror") for f in feats[:k]):
+        return feats
+    try:
+        tools = {}
+        for j, f in enumerate(feats[:k]):
+            if j and f.get("op") == "join" and not f.get("of"):
+                g = simulate([dict(f, op="new", body=0)], 1)[0].to_mesh64()
+                tools[j] = Mesh(np.asarray(g.vert_properties)[:, :3], np.asarray(g.tri_verts).astype(int))
+        early, late = {}, []
+
+        def rim(h, p):
+            """All of the outline this edge belongs to: a fillet runs on round it, whatever part of it was pointed at"""
+            f = feats[h]
+            ends = [(f["plane"], f["loops"], 0.0)]
+            if f["type"] == "loft":
+                ends.append((f["plane2"], f["loops2"], 0.0))
+            elif f["type"] == "extrude":
+                ends.append((f["plane"], f["loops"], float(f.get("dir", 1)) * f["distance"]))
+            for pl, loops, up in ends:
+                u, v, n, o = (np.asarray(pl[x], float) for x in "uvno")
+                if abs((p - o) @ n - up) > 0.03:
+                    continue
+                for q in loops:
+                    R = q.polygon(0.05)
+                    A = np.vstack([a + (b - a) * np.linspace(0, 1, max(2, int(np.linalg.norm(b - a) / 0.5) + 1))[:, None] for a, b in zip(R, np.roll(R, -1, axis=0))])
+                    W = o + A[:, :1] * u + A[:, 1:] * v + up * n
+                    if np.linalg.norm(W - p, axis=1).min() < 0.35:
+                        return W
+            return np.array([p])
+        for f in feats[k:]:
+            hosts = {}
+            for e in f["edges"]:
+                hosts.setdefault(e.get("host"), []).append(e)
+            for h, es in hosts.items():
+                P = np.array([p for e in es for p in [e["p"], *(e.get("along") or [])]], float)
+                if h is not None and feats[h]["type"] in ("extrude", "loft"):
+                    P = np.vstack([P] + [rim(h, np.asarray(e["p"], float)) for e in es])
+                first = h is not None and not f.get("vertical") and "variable" not in f and feats[h].get("op") in ("new", "join") and \
+                    any(j > h and closest(P, T)[0].min() < 1.1 * max(f["size"], f["size2"]) + 0.05 for j, T in tools.items())
+                (early.setdefault(h, []) if first else late).append((f, es))
+        if not early:
+            return feats
+        out, place = [], {}
+        for i, f in enumerate(feats[:k]):
+            place[i] = len(out)
+            out.append(f)
+            out += [dict(q, edges=es) for q, es in early.get(i, [])]
+        rest = {}
+        for f, es in late:
+            rest.setdefault(id(f), (f, []))[1].extend(es)
+        out += [dict(f, edges=es) for f, es in rest.values()]
+        n = {}
+        for f in out:                             # one feature may have become two
+            if f["type"] in blends:
+                f["edges"] = [dict(e, host=place[e["host"]]) if e.get("host") is not None else e for e in f["edges"]]
+                base = f.get("name", f["type"].capitalize()).split(" (")[0]
+                n[base] = n.get(base, 0) + 1
+                f["name"] = base if n[base] == 1 else "%s (%d)" % (base, n[base])
+        return out
+    except (ValueError, RuntimeError, KeyError, IndexError, AttributeError, TypeError):
+        return feats
+
+
 def as_holes(feats, bodies=1, most=30.0):
     """A round cut that goes in from an open side, with material all around, is a Hole: with a flat bottom, or right through"""
     from .verify import simulate

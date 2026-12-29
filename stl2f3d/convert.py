@@ -156,10 +156,13 @@ def hosts(feats):
             pl = f["plane"]
             polys = [q.polygon(0.05) for q in f["loops"]]
             z = sorted((pl["offset"], pl["offset"] + f["dir"] * f["distance"]))
-            outline[i] = (np.asarray(pl["n"], float), np.c_[pl["u"], pl["v"]].astype(float), np.asarray(pl["o"], float), z, polys)
+            outline[i] = [(np.asarray(pl["n"], float), np.c_[pl["u"], pl["v"]].astype(float), np.asarray(pl["o"], float), z, polys)]
+        elif f["type"] == "loft" and "swing" not in f:                 # the rims of its two sketches
+            outline[i] = [(np.asarray(pl["n"], float), np.c_[pl["u"], pl["v"]].astype(float), np.asarray(pl["o"], float), [pl["offset"]] * 2, [q.polygon(0.02) for q in qs])
+                          for pl, qs in ((f["plane"], f["loops"]), (f["plane2"], f["loops2"]))]
 
-    def away(p, i):
-        n, uv, o, z, polys = outline[i]
+    def away(p, part):
+        n, uv, o, z, polys = part
         h, q = p @ n, (p - o) @ uv
         best = 9.0
         for P in polys:
@@ -172,11 +175,11 @@ def hosts(feats):
             continue
         for e in f["edges"]:
             p = np.asarray(e["p"], float)
-            for i in outline:
-                side, cap, within = away(p, i)
-                if side < 0.03 and (cap < 0.02 or f["vertical"] and within):
+            for i, part in ((i, part) for i, parts in outline.items() for part in parts):
+                side, cap, within = away(p, part)
+                if side < (0.03 if part[3][0] != part[3][1] else 0.06) and (cap < 0.02 or f["vertical"] and within):
                     e["host"] = i
-                    n, z = outline[i][0], outline[i][3]
+                    n, z = part[0], part[3]
                     if f["vertical"] and not e.get("along"):      # part of an upright edge may be bevelled away first
                         e["along"] = [[round(float(x), 6) for x in p + n * (z[0] + w * (z[1] - z[0]) - p @ n)] for w in (0.1, 0.9)]
                     break
@@ -1438,6 +1441,7 @@ def attempt(m, path, unit_name, max_angle, limit, R, warnings, mode, pick, tell,
         solid = air.solid_of(m)
         if solid is not None and not solid.is_empty():
             feats = manner.bare(manner.halfway(feats, solid, r.tol), abs(m.volume), solid)
+            feats = manner.marks(feats, m, solid, abs(m.volume), r.tol)
     feats = manner.as_holes(manner.in_order(manner.from_above(feats, abs(m.volume), r.bodies), r.bodies), r.bodies)
     curves.lighter(feats)
     real_openings(feats, r.bodies)
@@ -1480,6 +1484,8 @@ def attempt(m, path, unit_name, max_angle, limit, R, warnings, mode, pick, tell,
 
     def told(feats, dev, ok):
         """The recipe for these features"""
+        if r.bodies == 1 and not teeth:
+            feats = manner.sooner(feats)
         out = dict(format="stl2f3d-recipe", version=1, generator=__version__, units="mm", name=os.path.splitext(os.path.basename(path))[0],
                    source=dict(triangles=len(m.F), volume=round(m.volume, 3), area=round(float(m.area.sum()), 3),
                                bbox=[m.V.min(0).tolist(), m.V.max(0).tolist()], unit=unit_name),

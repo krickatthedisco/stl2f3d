@@ -71,7 +71,8 @@ def length(run):
 
 
 def spots(run):
-    return stations(run, int(np.clip(length(run) / 0.8, 5, 25)))
+    far = length(run)
+    return stations(run, int(np.clip(far / 0.8, 5, 25 if far < 25 else 70)))
 
 
 def measure(run, m, tol, d=None):
@@ -275,7 +276,9 @@ def missing(m, runs, feats, tol):
         if fits(got, run):
             _, _, kind, z, X, on, _ = got
             k = [i for i in np.argsort(np.abs(np.arange(len(X)) - (len(X) - 1) / 2)) if on[i]]
-            out.append((kind, z, X[k[0]], [X[i] for i in k[1:][:: max(1, len(k) // 4)][:4]]) + ((run, k[0]) if np.ndim(z) else ()))
+            # in Fusion a long edge is made of many, one for each curve of the sketch: every one of them has to be pointed at
+            few = 4 if length(run) < 12 else 60
+            out.append((kind, z, X[k[0]], [X[i] for i in k[1:][:: max(1, len(k) // few)][:few]]) + ((run, k[0]) if np.ndim(z) else ()))
             if np.ndim(z) == 0:
                 for p in run[0][[0, -1]]:
                     ends.setdefault(tuple(np.round(p, 3)), []).append((kind, z))

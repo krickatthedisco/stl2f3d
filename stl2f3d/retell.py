@@ -37,6 +37,9 @@ def cost(feats, volume):
     c, blends = 0.0, 0
     for f in feats:
         k = f["type"]
+        if f.get("mark"):                         # letters have many curves, and nobody minds
+            c += 1.0
+            continue
         # roundings are part of the design: a part has as many as it needs, and they are easy to read
         blends += k in ("fillet", "chamfer")
         c += 0.3 + 0.03 * max(0, len(f.get("edges", [])) - 8) + 0.5 * (blends > 6) if k in ("fillet", "chamfer") else 0.6 if k in ("mirror", "pattern_rect", "pattern_circ", "copy") else 1.0
