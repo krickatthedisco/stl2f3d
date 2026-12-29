@@ -792,6 +792,20 @@ def round_bar(r):
     return bool(f and f["type"] == "sweep" and "diameter" in f and (r[0]["deviation"] or {}).get("within", 0) > 0.6)
 
 
+def by_coverage(items, deviation, preference, peak=0.0, reverse=False):
+    """Allow one percentage point for a better history, measured from the best
+    coverage across all attempts. Pairwise comparisons can drift at every step."""
+    def coverage(x):
+        return (deviation(x) or {}).get("within", 0.)
+    peak = max(peak, max(map(coverage, items), default=0.))
+    ordered = sorted(items, key=preference, reverse=reverse)
+    return sorted(ordered, key=lambda x: peak - coverage(x) > .01 + 1e-12)
+
+
+def histories(items, preference=lambda x: x[:2], peak=0.0):
+    return by_coverage(items, lambda x: x[2][0]["deviation"], preference, peak)
+
+
 def bars_first(found):
     """[(rating, number, result)], a round bar told as a circle swept along a line first: that is how it was most likely
     drawn. Another way has to be clearly better, as if it had 6 points less."""
@@ -815,7 +829,7 @@ def best_history(m, path, unit_name, max_angle, limit, R, warnings, log, budget,
     m = body
     # a wing, a float or a tail, most likely: lofted along its span, and then tubes and pockets
     ways = [("wing", 0), ("wing", 2), ("wing", 1), ("hand", 1), ("first", 0), ("hand", 0), ("shell", 0), ("=first", 0)]
-    both = sorted([(rate(r[0], limit), k, r) for k, r in enumerate(search((m, path, unit_name, max_angle, limit, R, list(warnings)), ways, 0.8 * budget)) if r is not None], key=lambda x: x[:2])
+    both = histories([(rate(r[0], limit), k, r) for k, r in enumerate(search((m, path, unit_name, max_angle, limit, R, list(warnings)), ways, 0.8 * budget)) if r is not None])
     if both and (both[0][2][0]["deviation"] or {}).get("within", 0) > 0.6:
         rec, _, feats = both[0][2][:3]
         rec["alternatives"] = []                  # (each of them would need the slits as well, and to be measured with them)
@@ -924,7 +938,7 @@ def _history(m, path, unit_name, max_angle, limit, R, warnings, log, budget, hin
             ways.append(("first", 0))
             both += [(rate(r[0], limit), 2, r) for r in search(args, ways[2:], left(180)) if r is not None and (round_bar(r) or not rate(r[0], limit)[2])]
         if both:
-            both.sort(key=lambda x: x[:2])
+            both = histories(both)
             _, k, best = both[0]
             best[0]["alternatives"] = best[0].get("alternatives", []) + [x[2][0] for x in both[1:]]
             for o in best[0]["alternatives"]:
@@ -935,7 +949,7 @@ def _history(m, path, unit_name, max_angle, limit, R, warnings, log, budget, hin
     if toothed.likely(m):                         # gears, belt pulleys, sprockets: the wheel first, then its teeth
         known = toothed.standard(m)               # a ring of equal notches may be simpler to tell as one outline
         ways = [("@first", 0), ("@hand", 0), ("@=first", 0), ("@hand", 2), ("@divide", 0), ("@hand", 1)] if known else [("@first", 0), ("first", 0), ("@hand", 0)]
-        both = sorted([(rate(r[0], limit), k, r) for k, r in enumerate(search(args, ways, left(0.5 * budget))) if r is not None], key=lambda x: x[:2])
+        both = histories([(rate(r[0], limit), k, r) for k, r in enumerate(search(args, ways, left(0.5 * budget))) if r is not None])
         if both and ((both[0][2][0]["deviation"] or {}).get("within", 0) > 0.9 if known else not both[0][0][2]):
             _, k, best = both[0]
             best[0]["alternatives"] = best[0].get("alternatives", []) + [x[2][0] for x in both[1:4]]
@@ -960,7 +974,7 @@ def _history(m, path, unit_name, max_angle, limit, R, warnings, log, budget, hin
                     both.append((rate(r[0], limit), len(ways), r))
                     ways.append(w)
             both = bars_first(both)
-            _, k, first = min(both, key=lambda r: r[:2])
+            _, k, first = histories(both)[0]
             start = ways[k]
             done = [x for x in both if x[2] is not first]
         else:
@@ -973,15 +987,19 @@ def _history(m, path, unit_name, max_angle, limit, R, warnings, log, budget, hin
         if not found:
             raise
         log("the first history failed (%s: %s)" % (type(e).__name__, e))
-        _, k, first = min(found, key=lambda r: r[:2])
+        _, k, first = histories(found)[0]
+        done = [x for x in found if x[2] is not first]
         start = ways[k]
+    peak = max(((x[2][0]["deviation"] or {}).get("within", 0.) for x in done), default=0.)
     took = time.time() - t0
     # are the points of this file only roughly on their surfaces?
     if rate(first[0], limit)[2] and start == ("first", 0):
         ways = [("first~", 0), ("first~~", 0)]
         near = [(rate(first[0], limit), -1, first)] + [(rate(r[0], limit), k, r) for k, r in enumerate(search(args, ways, left(60 + 4 * took))) if r is not None]
         # everything that follows is looked at as loosely: that has to be worth it, not a matter of a few hundredths
-        _, k, first = min(near, key=lambda r: (r[0][0] + (0.8 + 0.4 * r[1] if r[1] >= 0 else 0), r[1]))
+        prefer = lambda r: (r[0][0] + (0.8 + 0.4 * r[1] if r[1] >= 0 else 0), r[1])
+        _, k, first = histories(near, prefer, peak)[0]
+        peak = max(peak, max((x[2][0]["deviation"] or {}).get("within", 0.) for x in near))
         start = ways[k] if k >= 0 else start
         if k >= 0:
             log("the points of this file are up to %g mm off its surfaces" % SLACK[k + 1])
@@ -1019,7 +1037,7 @@ def _history(m, path, unit_name, max_angle, limit, R, warnings, log, budget, hin
             for w, r in pooled(args, [x[2] for x in found + done], [(q, k + 4) for q, k in PIECED], left(0.2 * budget), log):
                 more.append(w)
                 found.append((rate(r[0], limit), len(more), r))
-    found = sorted(bars_first(found), key=lambda x: x[:2])
+    found = histories(bars_first(found), peak=peak)
     best = found[0][2][0]
     k = found[0][1]
     if (start if not k else more[k - 1])[0].lstrip("=") not in SKINS and time.time() < t0 + budget - 30 and (best["slivers"] or best["longest"] > 13 or len(best["features"]) > 9 or patched):
@@ -1029,7 +1047,7 @@ def _history(m, path, unit_name, max_angle, limit, R, warnings, log, budget, hin
             if r is not None:
                 found.append((rate(r[0], limit), 100 + t, r))
                 log("told differently (%d): %d features, off by %s mm" % (t, len(r[0]["features"]), (r[0]["deviation"] or {}).get("max")))
-        found.sort(key=lambda x: x[:2])
+        found = histories(found, peak=peak)
     rec, m, feats = found[0][2][:3]
     k = found[0][1]
     won = (start if not k else more[k - 1]) if k < 100 else (*way, k - 100)
@@ -1266,10 +1284,8 @@ def search(args, variants, patience=1e9):
                     if got is not None:
                         old = out[i]
 
-                        if (old is None or
-                                rate(got[0], args[4]) <=
-                                rate(old[0], args[4])):
-                            out[i] = got
+                        out[i] = got if old is None else by_coverage(
+                            [got, old], lambda x: x[0]["deviation"], lambda x: rate(x[0], args[4]))[0]
 
                     if not finished:
                         continue
@@ -1326,7 +1342,7 @@ def search(args, variants, patience=1e9):
 
             # the slowest are left behind, but only if there is something good already: skins of wings and floats take long
             good = max([(r[0]["deviation"] or {}).get("within", 0) for r in out if r is not None and r[0].get("way") != "puzzle"] or [0])
-            if (not last and not plain and good > 0.9 and
+            if (not last and not plain and good >= 0.99 and
                     len(busy) + len(todo) <= started // 2):
                 now = time.time()
                 deadline = min(

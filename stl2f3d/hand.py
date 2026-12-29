@@ -713,6 +713,9 @@ class Hand:
         """Step after step -> (points lost, features, share that is right)"""
         self.seen, line, first = {}, [("base", fs, H)], fs
         total = lambda: 100 * (1 - hit.mean()) + POINT * sum(cost(x[1], self.volume) for x in line)
+        # On a swept bar, cuts at opposite ends can share a useful cutting
+        # plane. Recompute the residual after each one before choosing another.
+        swept = any(f["type"] == "sweep" and "diameter" in f for f in fs)
         shelled, start, end = False, H, self.until
         self.until = end - 0.15 * max(0.0, end - time.time())       # some time to go over it all again at the end
         while time.time() < self.until and len(line) < 45:
@@ -768,7 +771,7 @@ class Hand:
                     continue
             line.append(new)
             H, hit = G, now
-            for v, fs, op, bar in self.others if not shelled and self.turn is None else ():
+            for v, fs, op, bar in self.others if not swept and not shelled and self.turn is None else ():
                 G = H - bar if op == "cut" else H + bar
                 now = self.far(self.P, G, NEAR) < NEAR
                 if 100 * (now.mean() - hit.mean()) > 0.6 * v:

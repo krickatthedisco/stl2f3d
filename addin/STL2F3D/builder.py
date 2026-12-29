@@ -1360,7 +1360,20 @@ class Builder(construct.Construct):
         failed = []
         tl = self.d.timeline
         self.begun = time.time()
+        pending = {}
+
+        def repair(body):
+            for hole in pending.pop(body, []):
+                try:
+                    self.open_mouth(hole)
+                except (RuntimeError, Failed) as e:
+                    self.log.append("%s: could not check the hole's mouth (%s)" % (hole["name"], str(e)[:80]))
+
         for f in self.r["features"]:
+            # A copy inherits any film covering a bore. Finish the source
+            # first, outside the rollback range of the copy itself.
+            if f["type"] == "copy":
+                repair(f["source"])
             before = tl.count
             breathe()
             if f["type"] in ("fillet", "chamfer") and self.spent() > 0.62:
@@ -1378,6 +1391,8 @@ class Builder(construct.Construct):
                     if sk:
                         sk.isLightBulbOn = False
                 Show.now.look()
+                if f["type"] == "hole":
+                    pending.setdefault(f.get("body", 0), []).append(f)
             except Exception as e:
                 for k in range(tl.count - 1, before - 1, -1):       # no stray sketches or planes
                     try:
@@ -1387,12 +1402,8 @@ class Builder(construct.Construct):
                 failed.append(dict(id=f["id"], name=f["name"], type=f["type"], error=str(e) or type(e).__name__,
                                    trace=traceback.format_exc()[-900:]))
         self.bundle([f for f in self.r["features"] if f["name"].split(" (")[0] in ("Slit", "Slits")], "Slits")
-        for f in self.r["features"]:
-            if f["type"] == "hole" and f["id"] not in {x["id"] for x in failed}:
-                try:
-                    self.open_mouth(f)
-                except (RuntimeError, Failed) as e:
-                    self.log.append("%s: could not check the hole's mouth (%s)" % (f["name"], str(e)[:80]))
+        for body in list(pending):
+            repair(body)
         return failed
 
     def bundle(self, fs, name):

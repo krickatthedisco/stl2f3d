@@ -401,10 +401,11 @@ def one(path, a, ready, at):
     if not rec["features"]:
         raise Stopped("no features were recognised; this looks like a sculpted or scanned shape", 1)
     from . import verify
-    from .convert import loss
+    from .convert import loss, by_coverage
     from .mesh import load
     os.makedirs(HOME, exist_ok=True)
     best, clean, hung, mark = None, 0, [], uuid.uuid4().hex[:12]       # its own names: an earlier part may still be on its way in Fusion
+    builds = []
     plan, k = Ways(rec, others, budget=a.patience), -1
     while True:
         step = plan.next()
@@ -471,8 +472,10 @@ def one(path, a, ready, at):
         # as in the search: steps count as well as what is off; then the cleaner body and the history that built completely
         score = (-round(loss(dev["within"] if dev else 0, variant.get("cost", len(variant["features"])), good, dev["max"] if dev else 9.0), 1), -thin if good else 0, -round(dev["max"], 2) if dev else -99,
                  not res["failed"], -len(variant["features"]))
-        if best is None or score > best[0]:
-            best = (score, res, dev, variant, tmp, good)
+        builds.append((score, res, dev, variant, tmp, good))
+        # Preserve all saved attempts. An intermediate one may win after the
+        # best measured coverage rises and disqualifies a shorter history.
+        best = by_coverage(builds, lambda x: x[2], lambda x: x[0], reverse=True)[0]
         if good:
             clean += 1
             if thin <= 2 or clean >= 3:

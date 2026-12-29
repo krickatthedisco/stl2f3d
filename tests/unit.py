@@ -718,6 +718,23 @@ def test_radius_from_the_corners():
             assert owner.exact_radius(part, dict(ent=line, size=2 * r, up=1, level=5.0, side=1)) is None
 
 
+def test_coverage_budget():
+    from stl2f3d.convert import histories
+    def item(cost, within):
+        return ((cost,), 0, (dict(deviation=None if within is None else dict(within=within)),))
+    a, b, c = item(1, .98), item(3, .99), item(20, 1.)
+    assert histories([a, b, c])[0] == b
+    assert histories([c, b, a])[0] == b
+    assert histories([a, b], peak=1.)[0] == b
+    assert histories([item(0, None), item(1, .9899), c])[0] == c
+    assert histories([]) == []
+    from stl2f3d.convert import by_coverage
+    builds = [(5, None), (4, dict(within=.91)), (3, dict(within=.966)), (2, dict(within=.975))]
+    rank = lambda pool: by_coverage(pool, lambda b: b[1], lambda b: b[0], reverse=True)[0]
+    assert rank(builds) == builds[2]
+    assert rank(builds[::-1]) == builds[2]
+
+
 if __name__ == "__main__":
     bad = 0
     for n, f in list(globals().items()):
