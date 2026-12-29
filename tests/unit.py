@@ -493,15 +493,21 @@ def box(x0, y0, x1, y1):
     return [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
 
 
-def test_openings_are_free_and_trimming_is_not():
-    from stl2f3d import manner
-    plate = step("new", box(0, 0, 60, 40), 0, 10)
-    points = lambda *cuts: manner.fine(*manner.chopped([plate, *cuts], verify.simulate([plate, *cuts], 1)[0].volume()))
-    for cut in (step("cut", circle(5, 20, 20), 0, 10), step("cut", box(10, 10, 50, 30), 8, 2), step("cut", box(-1, 18, 30, 22), 0, 10), step("cut", box(20, -1, 30, 41), 7, 3),
-                step("cut", [[58, -1], [61, -1], [61, 2]], 0, 10)):
-        assert points(cut) < 0.2
-    for cut in (step("cut", [[40, -1], [61, -1], [61, 20]], 0, 10), step("cut", box(30, -1, 61, 41), 5, 5), step("cut", box(-1, 30, 61, 41), 5, 5.1)):
-        assert points(cut) > 2
+def test_arcs_sit_on_their_ends():
+    from stl2f3d.loops import seat
+    for turn in (1, -1):
+        e = dict(t="arc", a=np.array([4.75, 0.0]), b=np.array([0.0, 4.68 * turn]), c=np.array([0.0, 0.0]), r=4.7, ccw=turn > 0)
+        assert seat(e) and not seat(e)
+        assert abs(np.hypot(*(e["a"] - e["c"])) - e["r"]) < 1e-9 and abs(np.hypot(*(e["b"] - e["c"])) - e["r"]) < 1e-9 and np.hypot(*e["c"]) < 0.1
+    e = dict(t="arc", a=np.array([20.0, 0.0]), b=np.array([-19.9999, 0.0]), c=np.array([0.0, 0.0]), r=20.0, ccw=True)
+    assert seat(e) and np.hypot(*e["c"]) < 1e-4 and abs(e["r"] - 20) < 1e-3      # a half circle stays where it is
+
+
+def test_accuracy_comes_first():
+    from stl2f3d.convert import histories, loss
+    item = lambda steps, within: ((loss(within, steps, False),), 0, (dict(deviation=dict(within=within)),))
+    long, short, equal = item(20, .97), item(5, .96), item(6, .9685)
+    assert histories([short, long])[0] is long and histories([long, equal])[0] is equal
 
 
 def test_corners_go_into_the_sketch():
@@ -563,9 +569,8 @@ def test_one_curve_for_many_facets():
             assert have == kinds and curves.two_way(q, Q) < 0.045 and q.area * mesh.area2(Q) > 0, (have, kinds)
 
 
-def test_boss_first_and_from_above():
-    """A round opening that a boss closes again is drawn after the boss, even if the two overlap by a hair; and a window that
-    was cut from the side, shaving the wall of the plate, is cut from above"""
+def test_boss_first():
+    """A round opening that a boss closes again is drawn after the boss, even if the two overlap by a hair"""
     from stl2f3d import manner
     from stl2f3d.loops import Loop
     rect = lambda x0, y0, x1, y1: Loop([dict(t="line", a=np.array(a, float), b=np.array(b, float)) for a, b in
@@ -576,10 +581,7 @@ def test_boss_first_and_from_above():
     ext = lambda op, q, pl, d: dict(type="extrude", op=op, loops=[q], plane=pl, dir=1, distance=float(d), body=0, on_face=False)
     F = [ext("new", rect(-40, -26, 40, 31), top(10.0), 2.5), ext("cut", ring(-12, 0, 9.5), top(10.0), 2.5), ext("join", ring(-12, 0, 12), top(7.0), 3.0),
          ext("cut", rect(6, -14, 30, -9), side, 16)]
-    V = 12000.0
-    G = manner.from_above(F, V)
-    assert manner.fine(*manner.chopped(F, V)) > 1 and manner.fine(*manner.chopped(G, V)) < 0.1 and G[3]["plane"]["n"] == [0.0, 0.0, 1.0]
-    G = manner.in_order(G)
+    G = manner.in_order(F)
     assert [f["op"] for f in G] == ["new", "join", "cut", "cut"]
     a, b = verify.simulate(F, 1)[0], verify.simulate(G, 1)[0]
     assert abs(a.volume() - b.volume()) < 5
@@ -611,9 +613,9 @@ def test_few_points_for_a_wing():
 
 
 def test_long_histories():
-    """Few steps win over a few percent, but a bare turned shape does not win over an impeller with its blades"""
+    """A few percent win over a few steps, and a bare turned shape does not win over an impeller with its blades"""
     from stl2f3d.convert import loss
-    assert loss(0.90, 8, False) < loss(0.97, 60, False)
+    assert loss(0.97, 24, False) < loss(0.95, 8, False)
     assert loss(0.94, 186, False, 3.4) < loss(0.69, 1, False, 11.8)
     all_of = [loss(0.95, n, False) for n in range(1, 400)]
     assert all(a < b for a, b in zip(all_of, all_of[1:]))           # one more step never makes it better
@@ -734,14 +736,14 @@ def test_coverage_budget():
     from stl2f3d.convert import histories
     def item(cost, within):
         return ((cost,), 0, (dict(deviation=None if within is None else dict(within=within)),))
-    a, b, c = item(1, .98), item(3, .99), item(20, 1.)
+    a, b, c = item(1, .98), item(3, .998), item(20, 1.)
     assert histories([a, b, c])[0] == b
     assert histories([c, b, a])[0] == b
     assert histories([a, b], peak=1.)[0] == b
-    assert histories([item(0, None), item(1, .9899), c])[0] == c
+    assert histories([item(0, None), item(1, .9969), c])[0] == c
     assert histories([]) == []
     from stl2f3d.convert import by_coverage
-    builds = [(5, None), (4, dict(within=.91)), (3, dict(within=.966)), (2, dict(within=.975))]
+    builds = [(5, None), (4, dict(within=.91)), (3, dict(within=.973)), (2, dict(within=.975))]
     rank = lambda pool: by_coverage(pool, lambda b: b[1], lambda b: b[0], reverse=True)[0]
     assert rank(builds) == builds[2]
     assert rank(builds[::-1]) == builds[2]

@@ -576,8 +576,13 @@ def plain(x):
 
 
 def serialise(feats):
+    from .loops import seat
     index, out = {}, []
     for f in feats:
+        for q in [*f.get("loops", ()), *f.get("loops2", ()), *f.get("path_loops", ()), *(x for k in f.get("mids", ()) for x in k["loops"])]:
+            for e in q.ents:
+                if e["t"] == "arc":               # Fusion bends a sketch whose arcs do not end on their circles
+                    seat(e)
         g = {k: v for k, v in f.items() if k not in ("loops", "loops2", "path_loops", "mids", "piece", "residual", "after", "of")}
         g["id"] = len(out)
         index[id(f)] = g["id"]
@@ -793,25 +798,17 @@ def round_bar(r):
 
 
 def by_coverage(items, deviation, preference, peak=0.0, reverse=False):
-    """Allow one percentage point for a better history, measured from the best
-    coverage across all attempts. Pairwise comparisons can drift at every step."""
+    """The most accurate history comes first. Only what is within 0.3 points of the best one counts as equal, and there the
+    shorter one wins. Measured from the best of all attempts: pairwise comparisons can drift at every step."""
     def coverage(x):
         return (deviation(x) or {}).get("within", 0.)
     peak = max(peak, max(map(coverage, items), default=0.))
     ordered = sorted(items, key=preference, reverse=reverse)
-    return sorted(ordered, key=lambda x: peak - coverage(x) > .01 + 1e-12)
+    return sorted(ordered, key=lambda x: peak - coverage(x) > .003 + 1e-12)
 
 
 def histories(items, preference=lambda x: x[:2], peak=0.0):
     return by_coverage(items, lambda x: x[2][0]["deviation"], preference, peak)
-
-
-def bars_first(found):
-    """[(rating, number, result)], a round bar told as a circle swept along a line first: that is how it was most likely
-    drawn. Another way has to be clearly better, as if it had 6 points less."""
-    if not any(round_bar(x[2]) for x in found):
-        return found
-    return [x if round_bar(x[2]) else ((round(x[0][0] + 6, 2), *x[0][1:]), *x[1:]) for x in found]
 
 
 def best_history(m, path, unit_name, max_angle, limit, R, warnings, log, budget, hint=None):
@@ -973,7 +970,6 @@ def _history(m, path, unit_name, max_angle, limit, R, warnings, log, budget, hin
                 for w, r in pooled(args, [x[2] for x in both], PIECED, left(0.22 * budget), log):
                     both.append((rate(r[0], limit), len(ways), r))
                     ways.append(w)
-            both = bars_first(both)
             _, k, first = histories(both)[0]
             start = ways[k]
             done = [x for x in both if x[2] is not first]
@@ -1006,7 +1002,7 @@ def _history(m, path, unit_name, max_angle, limit, R, warnings, log, budget, hin
     soft = start[0][len(start[0].rstrip("~")):]
     found, more = [(rate(first[0], limit), 0, first)], []
     patched = sum(bool(f.get("residual")) for f in first[2]) >= 3      # it fits, but only with a lot of patching
-    clumsy = found[0][0][0] > 1.5 and any(f["type"] == "loft" for f in first[2])       # right, but two plain steps may do instead
+    clumsy = found[0][0][0] > 5 * STEP and any(f["type"] == "loft" for f in first[2])       # right, but two plain steps may do instead
     if found[0][0][1] or patched or clumsy:
         # Not there yet: work out other complete histories (another build direction, or leftovers
         # treated differently), check each one like the first, and keep the best.
@@ -1037,7 +1033,7 @@ def _history(m, path, unit_name, max_angle, limit, R, warnings, log, budget, hin
             for w, r in pooled(args, [x[2] for x in found + done], [(q, k + 4) for q, k in PIECED], left(0.2 * budget), log):
                 more.append(w)
                 found.append((rate(r[0], limit), len(more), r))
-    found = histories(bars_first(found), peak=peak)
+    found = histories(found, peak=peak)
     best = found[0][2][0]
     k = found[0][1]
     if (start if not k else more[k - 1])[0].lstrip("=") not in SKINS and time.time() < t0 + budget - 30 and (best["slivers"] or best["longest"] > 13 or len(best["features"]) > 9 or patched):
@@ -1071,17 +1067,19 @@ def straightened(path, unit_name, R):
     return Mesh((m.V - c) @ np.array(R).T + c, m.F)
 
 
+STEP = 0.1                                       # points for one step; what is "plain enough" is counted in steps too
+
+
 def loss(within, steps, right, worst=9.0):
-    """What is wrong with a history, in points: one for each percent of surface that is off, and a third of one for each
-    step to read. A person would rather have ten plain steps that are nearly right than forty slices that are. One
-    that is right everywhere may take more steps and still comes first: a missing groove or shoulder covers next to
-    nothing of the surface, but the part is useless without it. Where nothing is further off than a third of a millimetre
-    (worst), nothing is missing either: then the way it is made counts for more."""
+    """What is wrong with a history, in points: one for each percent of surface that is off, and a tenth of one for each step.
+    Accuracy decides, and the length only between histories that fit about equally well, as in the published methods. One
+    that is right everywhere comes first: a missing groove covers next to nothing of the surface, but the part is useless
+    without it. Where nothing is further off than a third of a millimetre (worst), nothing is missing either."""
     if right:
-        return min(17.9, 0.3 * min(steps, 55) + 0.02 * max(0, steps - 55))
+        return min(17.9, STEP * min(steps, 55) + 0.02 * max(0, steps - 55))
     if steps > 40:                                # a long history is a bad one, but not worse than one that is a quarter wrong
         steps = 40 + 27 * (1 - np.exp((40 - steps) / 60))
-    return 100 * (1 - within) + 0.3 * steps + (8 if worst < 0.35 and within > 0.985 else 18)
+    return 100 * (1 - within) + STEP * steps + (8 if worst < 0.35 and within > 0.985 else 18)
 
 
 def rate(rec, limit):
@@ -1326,10 +1324,10 @@ def search(args, variants, patience=1e9):
 
                         # the plainest way of reading it knows most about what things are for: let it finish
                         first = any(variants[q][:2] in (("first", 0), ("@first", 0)) for _, q, _ in busy.values())
-                        if points < 1.5:
+                        if points < 5 * STEP:
                             deadline = min(deadline, now + first * max(10., now - begun))
                         else:
-                            factor = 0.5 if points < 3 else 1.
+                            factor = 0.5 if points < 10 * STEP else 1.
                             deadline = min(
                                 deadline,
                                 now + max(15., factor * (now - begun))
@@ -1461,7 +1459,7 @@ def attempt(m, path, unit_name, max_angle, limit, R, warnings, mode, pick, tell,
         if solid is not None and not solid.is_empty():
             feats = manner.bare(manner.halfway(feats, solid, r.tol), abs(m.volume), solid)
             feats = manner.marks(feats, m, solid, abs(m.volume), r.tol)
-    feats = manner.as_holes(manner.in_order(manner.from_above(feats, abs(m.volume), r.bodies), r.bodies), r.bodies)
+    feats = manner.as_holes(manner.in_order(feats, r.bodies), r.bodies)
     curves.lighter(feats)
     real_openings(feats, r.bodies)
     plain_feats, half = feats, semantics.mirrors(feats)
@@ -1511,9 +1509,7 @@ def attempt(m, path, unit_name, max_angle, limit, R, warnings, mode, pick, tell,
                    rotation=None if R is None else R.tolist(), bodies=r.bodies, features=serialise(feats),
                    unexplained=r.unexplained, deviation=dev, complete=ok, warnings=warnings)
         out["cost"], out["slivers"] = round(float(retell.cost(feats, m.volume)), 1), sum(retell.sliver(f, m.volume) for f in feats)
-        chops, waste = manner.chopped(feats, abs(m.volume), r.bodies)
-        out["cost"], out["way"] = round(out["cost"] + manner.fine(chops, waste) / 0.3, 1), mode      # a third of a point is a step
-        out["chops"], out["waste"] = chops, round(waste, 2)
+        out["way"] = mode
         out["longest"] = max([len(q.ents) for f in feats for q in retell.loops_of(f)] or [0])
         return plain(out)
 

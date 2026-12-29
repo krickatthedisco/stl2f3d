@@ -195,7 +195,7 @@ class Hand:
             bars, out = out, []
             # drawing one properly takes long: only those that put the most right (and few corners, where two are equal)
             solids = [air.prism(*q) for q in bars]
-            worth = [100 * (self.far(self.P, b, NEAR) < NEAR).mean() - manner.fine(*manner.spare(b, self.b, np.asarray(q[1], float), self.volume)) - 0.02 * sum(len(shells.straight(np.asarray(p, float), 0.06)) for p in q[0].to_polygons())
+            worth = [100 * (self.far(self.P, b, NEAR) < NEAR).mean() - 0.02 * sum(len(shells.straight(np.asarray(p, float), 0.06)) for p in q[0].to_polygons())
                      for q, b in zip(bars, solids)]
             order = np.argsort(worth)[::-1]
             for q in [bars[k] for k in order[:3] if worth[k] > worth[order[0]] - 8]:
@@ -219,9 +219,7 @@ class Hand:
         rows = []
         for fs, H in out:
             hit = self.far(self.P, H, NEAR) < NEAR
-            # a block that has to be trimmed from all sides is a poor start, however much of the outside is right on it
-            chop = manner.fine(*manner.spare(H, self.b, np.asarray(fs[0]["plane"]["n"], float), self.volume)) if fs[0]["type"] == "extrude" else 0.0
-            rows.append((100 * hit.mean() - POINT * cost(fs, self.volume) - chop, fs, H, hit))
+            rows.append((100 * hit.mean() - POINT * cost(fs, self.volume), fs, H, hit))
             trace("  base", kind, round(rows[-1][0], 1), "right %.1f%%" % (100 * hit.mean()), [f["type"] for f in fs], "sections", sum(1 + len(f.get("mids", [])) for f in fs))
         if not rows:
             return None
@@ -584,14 +582,9 @@ class Hand:
                 got = list(self.bars(q, op))      # the bigger ones; the rest may come up once those are done
                 size = [min((x[4] ^ q).volume() / max(q.volume(), 1e-9), 1) for x in got]
                 self.seen[key] = [got[i] for i in np.argsort([-s for s in size])[:14] if size[i] > 0.02]
-            def trimmed(d, bar, q=q):
-                """What it costs that this cuts off the outside instead of making an opening"""
-                share = manner.trims(q, H.original_id(), d) if op == "cut" else 0.0
-                return share * manner.fine(1.0, min((q ^ bar).volume() / self.volume, 1.0))
             for c, d, l0, l1, bar in self.seen[key]:
                 corners = sum(len(shells.straight(np.asarray(p, float), 0.06)) for p in c.to_polygons())
                 gain = 100 * self.won(X, bar) / n
-                gain -= trimmed(d, bar)           # so it still counts when the step is drawn and weighed again
                 rows.append((gain - POINT * (1 + 0.08 * min(corners, 30)), gain, op, c, d, l0, l1, bar))
             # a straight bar may be nearly all of it: then there is no need to look for anything fancier
             if any(b[4].volume() < 1.03 * q.volume() and (b[4] ^ q).volume() > 0.97 * q.volume() for b in self.seen[key]):
@@ -607,12 +600,12 @@ class Hand:
                     # one between two sketches may be simplified a little: a socket in a flared foot is cut afterwards
                     if ((bar ^ self.b) if op == "cut" else (bar - self.b)).volume() < (0.03 if fs[0].get("mids") else 0.1) * bar.volume():
                         fs = [dict(f, op=op) for f in fs]
-                        gain = 100 * self.won(X, bar) / n - trimmed(fs[0]["plane"]["n"], bar)
+                        gain = 100 * self.won(X, bar) / n
                         rows.append((gain - POINT * cost(fs, self.volume), gain, op, fs, "ready", 0, 0, bar))
             if q.volume() > 0.004 * self.volume:  # a bore with steps and cones in it, or a turned boss
                 for fs, bar, deep in self.lathe(q, key, hit):
                     fs = [dict(f, op=op) for f in fs]
-                    gain = 100 * (self.won(X, bar) - int((hit & deep).sum())) / n - trimmed(fs[0]["axis"], bar)      # less what it spoils
+                    gain = 100 * (self.won(X, bar) - int((hit & deep).sum())) / n      # less what it spoils
                     rows.append((gain - POINT * cost(fs, self.volume), gain, op, fs, "ready", 0, 0, bar))
             # perhaps the leftover is a shape of its own, a drilled hole say
             if (key, "own") not in self.seen:

@@ -298,7 +298,7 @@ if you may share it.
 | `stl2f3d/hand.py` | Builds a history the way a person does: a first body, then whatever step mends most, and at the end every step that is not needed is dropped again |
 | `stl2f3d/puzzle.py`, `tiles.py` | Searches whole histories at once, with the steps of all the others to choose from (see below) |
 | `stl2f3d/relief.py` | Knurls and treads: unrolls the skin of a turned part and finds what repeats |
-| `stl2f3d/manner.py` | Judges how a history is made: built up or chopped off, corners in the sketch, bosses before openings |
+| `stl2f3d/manner.py` | How a history is told: the order of its steps, corners in the sketch, bosses before openings |
 | `stl2f3d/curves.py` | One arc or spline where the mesh has many short lines |
 | `stl2f3d/shells.py`, `skins.py`, `blades.py`, `rods.py`, `tube_hull.py` | Lofted skins and hollows; hubs with blades; round bars led along their centre line; hulls with flanges, decks and forks |
 | `stl2f3d/toothed.py`, `hardware.py`, `helix.py` | Gears, pulleys, sprockets and knobs; names of bought parts; threads and coils |
@@ -318,10 +318,9 @@ The two halves talk through a job folder, `%USERPROFILE%\.stl2f3d`. Nothing is s
   program works out others side by side (another build direction, cutting the solid into
   blocks that are each drawn from their best side, treating leftovers differently), checks
   each against the mesh and keeps the simplest one that fits.
-- A part is built up, not chopped out of a block: outlines are sketched with their curves and extruded, one on top of or
-  beside the other; then come holes, pockets and slots, then the edges are rounded. A cut that trims the outside of what was
-  made before costs a history as much as two percent of the surface being wrong, and more the more it throws away. What tells it from an
-  opening is what it leaves: the walls of an opening are new and face each other.
+- Accuracy comes first. How long a history is only decides between those that fit equally well, to within 0.3 points of the surface.
+  The order is the one Autodesk teaches: the main solid, what is added to it, pockets and holes, and the edges at the end. Earlier
+  versions charged extra for cuts and for every step; measured in Fusion on 37 parts, they were 1.2 points less accurate on average, most of it on a few parts.
 - Every outline is drawn by several curve fitters, and the plainest drawing that stays within 0.05 mm everywhere is taken. The rounded
   corners of an outline are arcs in its sketch; fillets are for edges.
 - A body whose outline grows evenly from one flat face to another is two sketches and a loft, and so is an opening that changes from

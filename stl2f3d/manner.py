@@ -1,108 +1,10 @@
-"""How a part is made, not only what comes out.
+"""How a history is told: the order of the steps, and what is drawn in which sketch.
 
-A designer sketches the outline that is wanted, curves and all, and extrudes it; then the next one on top of that. Holes
-and pockets are cut, edges are rounded at the end. Nobody starts from a block that is too large and trims it from all
-sides, and nobody draws an outline with sharp corners to round each of them by a fillet of its own afterwards."""
+The order is the one Autodesk teaches: the main solid first, then what is added to it, then pockets and holes, fillets and
+chamfers at the end. How accurate a history is always comes first; what is here may not change the shape."""
 import numpy as np
 
 from .loops import Loop, rot
-
-CHOP, WASTE = 2.0, 8.0                            # points for a cut that trims the outside, and for cutting off as much as the part has
-
-
-# ------------------------------------------------------------------ built up, or chopped off?
-
-def ramp(x, lo, hi):
-    t = min(max((x - lo) / (hi - lo), 0.0), 1.0)
-    return t * t * (3 - 2 * t)
-
-
-def trims(R, mark, n):
-    """Was this piece trimmed off the outside (1), or cut out as a hole, a pocket or a slot (0)? What it leaves are walls: in an
-    opening they are new, and they face each other; a trim takes much of the old outside with it and leaves one side.
-    (Which walls are old is my measure; looking at whether the new ones face each other is Codex's.)"""
-    g = R.to_mesh64()
-    V, F = np.asarray(g.vert_properties)[:, :3], np.asarray(g.tri_verts).astype(int)
-    n = np.asarray(n, float) / max(np.linalg.norm(n), 1e-12)
-    w = np.cross(V[F[:, 1]] - V[F[:, 0]], V[F[:, 2]] - V[F[:, 0]])
-    side = w - (w @ n)[:, None] * n               # caps count for nothing, slopes for what is upright in them
-    area = np.linalg.norm(side, axis=1)
-    old = np.zeros(len(F), bool)
-    runs = np.asarray(g.run_index).astype(int) // 3
-    for a, b, i in zip(runs[:-1], runs[1:], np.asarray(g.run_original_id)):
-        old[a:b] = i == mark
-    share, new = float(area[old].sum() / max(area.sum(), 1e-12)), float(area[~old].sum())
-    if new < 1e-9:
-        return 1.0 if share > 0.8 else 0.0
-    one = float(np.linalg.norm(side[~old].sum(0))) / new        # 0: the new walls face each other, 1: they all look one way
-    return max(ramp(share, 0.12, 0.52) * (0.15 + 0.85 * ramp(one, 0.25, 0.85)), ramp(share, 0.6, 0.9))
-
-
-def removed(H, G, n, volume):
-    """What a step that turns the body H into G trims off the outside: (how much of a trimming cut it is, share of the part)"""
-    A = H.as_original()
-    marks, waste = [], 0.0
-    for q in (A - G).decompose():
-        v = q.volume() / volume
-        if v > 2e-4:                              # each piece by itself: a cut may bore through one boss and shave another
-            t = trims(q, A.original_id(), n)
-            marks.append(t * ramp(v, 2e-4, 6e-3))  # a small bevel is no crime
-            waste += t * v
-    marks.sort(reverse=True)
-    return (min(marks[0] + 0.2 * sum(marks[1:]), 2.0) if marks else 0.0), waste
-
-
-def chopped(feats, volume, bodies=1):
-    """How much of the history trims what was made before, as a number of cuts, and what it throws away, as a share of the part"""
-    from .verify import simulate
-    count, waste = 0.0, 0.0
-    for body in range(bodies):
-        mine = [f for f in feats if f.get("body", 0) == body]
-        copy = {id(f): dict(f, body=0) for f in mine}
-        for g in copy.values():
-            if g.get("of"):
-                g["of"] = [copy.get(id(q), q) for q in g["of"]]
-        # a notch that goes all round a rim is a design of its own, however much of the rim it takes
-        repeated = {id(q) for g in copy.values() if g["type"].startswith("pattern") for q in g["of"]}
-        H, before = None, []
-        for f in copy.values():
-            k = f["type"]
-            if k in ("fillet", "chamfer", "thread"):
-                continue
-            before.append(f)
-            try:                                  # a plain Shell looks at the block it hollows out
-                G = simulate(before, 1) if k == "shell" else simulate([f], 1, start=[H] if H is not None else None)
-            except (ValueError, RuntimeError, KeyError, AttributeError, IndexError, StopIteration):
-                break
-            if not G:
-                break
-            G = G[0]
-            seeds = [q for q in f.get("of") or [f] if q.get("op") == "cut" and q["type"] not in ("hole", "shell") and id(q) not in repeated]
-            if H is not None and seeds:
-                axes = [q["axis"] if q["type"] == "revolve" else q["plane"]["n"] for q in seeds if q["type"] == "revolve" or "plane" in q]
-                got = [removed(H, G, n, max(abs(volume), 1e-9)) for n in {tuple(np.round(np.abs(a), 4)): a for a in axes}.values()]
-                if got:
-                    a, b = min(got, key=lambda q: fine(*q))
-                    count, waste = count + a, waste + b
-            H = G
-    return round(count, 2), float(waste)
-
-
-def spare(H, b, n, volume):
-    """The same for a body somebody means to start from: what is too much of it, and has to be trimmed off"""
-    A = H.as_original()
-    k, waste = 0.0, 0.0
-    for q in (A - b).decompose():
-        v = q.volume() / volume
-        if v > 1e-3:
-            t = trims(q, A.original_id(), n)
-            k, waste = k + t * ramp(v, 1e-3, 6e-3), waste + t * v
-    return min(k, 4.0), waste
-
-
-def fine(chops, waste):
-    """Points for the way it is made"""
-    return CHOP * chops + WASTE * min(waste, 1.5)
 
 
 # ------------------------------------------------------------------ corners into the sketch
@@ -296,50 +198,6 @@ def thin(H, most=0.015):
     return all(q.volume() < 1e-4 or min(np.ptp(np.array(q.bounding_box()).reshape(2, 3), axis=0)) < most for q in H.decompose())
 
 
-def from_above(feats, volume, bodies=1):
-    """A box can be cut out from three sides, and the same box is left missing. Where it was cut from a side that makes it look
-    like trimming, or simply not along the way the body was made, it is drawn on the plane the body was drawn on."""
-    from .verify import simulate
-    if bodies != 1 or not feats or "plane" not in feats[0]:
-        return feats
-    n0 = np.asarray(feats[0]["plane"]["n"], float)
-    used = {id(q) for f in feats for q in f.get("of") or ()}
-    now, whole = None, None
-    for i, f in enumerate(feats):
-        if f["type"] != "extrude" or f.get("op") != "cut" or id(f) in used or f.get("of") or "until" in f or f.get("taper") or len(f["loops"]) != 1:
-            continue
-        E, pl = f["loops"][0].ents, f["plane"]
-        u, v, n, o = (np.asarray(pl[k], float) for k in "uvno")
-        if len(E) != 4 or any(e["t"] != "line" for e in E) or abs(n @ n0) > 0.01:
-            continue
-        P = np.array([o + e["a"][0] * u + e["a"][1] * v for e in E])
-        a, b = P[1] - P[0], P[3] - P[0]
-        if np.linalg.norm(P[0] + a + b - P[2]) > 1e-4 or abs(a @ b) > 1e-6 * np.linalg.norm(a) * np.linalg.norm(b) or \
-                max(abs(a @ n0) / np.linalg.norm(a), abs(b @ n0) / np.linalg.norm(b)) < 0.99999:
-            continue
-        P = np.vstack([P, P + float(f.get("dir", 1)) * f["distance"] * n])
-        h = P @ n0
-        w = a if abs(a @ n0) < abs(b @ n0) else b
-        u2 = w / np.linalg.norm(w)
-        v2 = np.cross(n0, u2)
-        x, y = P @ u2, P @ v2
-        c = [(x.min(), y.min()), (x.max(), y.min()), (x.max(), y.max()), (x.min(), y.max())]
-        q = Loop([dict(t="line", a=np.array(c[k]), b=np.array(c[(k + 1) % 4])) for k in range(4)], np.array(c))
-        g = dict(f, loops=[q], dir=1, distance=float(h.max() - h.min()), on_face=False,
-                 plane=dict(n=n0.tolist(), u=u2.tolist(), v=v2.tolist(), o=(n0 * h.min()).tolist(), offset=float(h.min())))
-        g.pop("through", None)
-        new = feats[:i] + [g] + feats[i + 1:]
-        try:
-            if now is None:
-                now, whole = fine(*chopped(feats, volume, bodies)), simulate(feats, 1)[0]
-            H, cost = simulate(new, 1)[0], fine(*chopped(new, volume, bodies))
-            if cost < now - 0.1 and thin(H - whole) and thin(whole - H):
-                feats, now = new, cost
-        except (ValueError, RuntimeError, KeyError, IndexError, AttributeError, TypeError):
-            continue
-    return feats
-
-
 def apart(H, A):
     """How much two bodies differ"""
     return (H - A).volume() + (A - H).volume()
@@ -451,8 +309,7 @@ def bare(feats, volume, solid, bodies=1):
                 if q.get("of"):
                     q["of"] = [swap.get(id(x), x) for x in q["of"]]
             H = simulate([q for q in new if q["type"] not in blends], 1)
-            if len(H) == 1 and apart(H[0], solid) <= wrong + 1e-3 * abs(volume) and len(H[0].decompose()) <= len(whole.decompose()) and \
-                    fine(*chopped(new, volume)) <= fine(*chopped(feats, volume)) + 0.05:
+            if len(H) == 1 and apart(H[0], solid) <= wrong + 1e-3 * abs(volume) and len(H[0].decompose()) <= len(whole.decompose()):
                 return bare(new, volume, solid, bodies)
     except (ValueError, RuntimeError, KeyError, IndexError, AttributeError, TypeError):
         return feats

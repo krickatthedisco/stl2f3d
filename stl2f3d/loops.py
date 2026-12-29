@@ -72,6 +72,22 @@ def meet(p, q, t, tol, far):
     return foot(q, foot(p, t))
 
 
+def seat(e):
+    """An arc whose ends were moved after it was fitted: put its centre where both ends lie on the circle. -> was that needed"""
+    a, b, c = (np.asarray(e[k], float) for k in "abc")
+    if max(abs(np.hypot(*(a - c)) - e["r"]), abs(np.hypot(*(b - c)) - e["r"])) < 1e-6:
+        return False
+    long = np.hypot(*(b - a))
+    if long < 1e-9:
+        return False
+    # to where both ends are equally far away, by the shortest way; the radius follows. (Keeping the radius instead would throw the
+    # centre of a half circle about for a hair's difference)
+    u = (b - a) / long
+    e["c"] = c + u * (((a + b) / 2 - c) @ u)
+    e["r"] = float(np.hypot(*(a - e["c"])))
+    return True
+
+
 class Loop:
     """ents: dicts t=line(a,b) | arc(a,b,c,r,ccw) | circle(c,r) | spline(pts)."""
 
@@ -84,6 +100,8 @@ class Loop:
             if e["t"] == "spline" and e.pop("raw", False):
                 e["pts"] = thin(np.asarray(e["pts"]), e["tol"], e.get("closed", False))
                 e.pop("_line", None)
+                self.__dict__.pop("_poly", None)
+            elif e["t"] == "arc" and seat(e):
                 self.__dict__.pop("_poly", None)
         return self
 

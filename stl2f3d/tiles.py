@@ -11,7 +11,7 @@ from .loops import arc_angles
 from .mesh import area2, frame
 from .retell import cost
 
-STEP = 0.3                                        # points for a step, as in puzzle.py
+STEP = 0.3                                        # points for a step: a shape made up here has to earn more than one that was seen
 trace = lambda *a: None
 
 
