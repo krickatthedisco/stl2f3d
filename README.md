@@ -326,7 +326,11 @@ The two halves talk through a job folder, `%USERPROFILE%\.stl2f3d`. Nothing is s
   corners of an outline are arcs in its sketch; fillets are for edges.
 - A body whose outline grows evenly from one flat face to another is two sketches and a loft, and so is an opening that changes from
   a circle to a slot. Both sketches are drawn with the same curves in the same order, and with few points: Fusion's lofts twist
-  or waver otherwise, even where the sketches look perfect.
+  or waver otherwise, even where the sketches look perfect. Where the outline is smooth all round, guide rails join the corners
+  that belong together.
+- An outline is read halfway up its walls, where no rounded rim frays it, and sides that run into arcs are made tangent: Fusion
+  rounds an edge like that in one go, and stops at every kink otherwise. A rim is rounded before anything is put on it.
+- Letters and numbers are one sketch and one shallow cut.
 - Radii are measured on the corners of the mesh, which lie on the true surface; its triangles cut across.
 - Then the best of all of them is put together. Thousands of points are placed a hair inside and a hair outside the
   surface, and each asks only one question: is it in the part? To a step a designer could take (any outline seen at any
