@@ -769,6 +769,51 @@ def test_coverage_budget():
     assert rank(builds[::-1]) == builds[2]
 
 
+def test_bevel_end():
+    from scipy.spatial import ConvexHull
+    from stl2f3d.bevels import finish_bevels
+    # Extrusion with an inset front face. The diagonal corner is 2 mm wide.
+    outline = np.array([[0,0], [8,0], [10,2], [10,10], [0,10]], float)
+    inset = outline + [[.4,.4], [.4-.4*np.sqrt(2),.4], [-.4,.4*np.sqrt(2)-.4], [-.4,-.4], [.4,-.4]]
+    v = np.vstack([np.column_stack((q,np.full(len(q),z))) for q,z in
+                   [(inset,0), (outline,.4), (outline,6)]])
+    hull = ConvexHull(v)
+    f = hull.simplices.copy()
+    a,b,c = v[f].transpose(1,0,2)
+    rev = (np.cross(b-a,c-a)*hull.equations[:,:3]).sum(1) < 0
+    f[rev] = f[rev,::-1]
+    m = mesh.Mesh(v,f)
+    big = dict(type="chamfer", size=2., size2=2., edges=[dict(p=[10,0,3],check=[9,1,3])])
+    small = dict(type="chamfer", size=.4, size2=.4, edges=[])
+    finish_bevels(m,[small,big])
+    assert not small["edges"]
+    for _ in range(2):
+        finish_bevels(m,[big,small])
+    edge, = small["edges"]
+    assert np.allclose(edge["p"], [9,1,0])
+
+
+def test_opposed_bores():
+    from stl2f3d.recognize import group_holes
+    from stl2f3d.semantics import patterns
+
+    def pair(clear=lambda *args: True, **override):
+        first = dict(type="hole", kind="simple", diameter=3., depth=5., tip_angle=180.,
+                     through=True, through_all=True, points=[[0.,0.,5.]], dir=[0.,0.,-1.])
+        first.update(override)
+        other = dict(first, points=[[10.,0.,0.], [20.,0.,0.]], dir=[0.,0.,1.])
+        return group_holes([first, other], clear)
+
+    h, = patterns(pair())
+    assert h["points"] == [[0.,0.,5.], [10.,0.,5.], [20.,0.,5.]]
+    assert h["layout"]["kind"] == "grid"
+    assert len(pair(clear=lambda p, d, r: p[0] < 15)) == 2
+    assert len(pair(clear=None)) == 2
+    assert len(pair(kind="countersink", cs_diameter=6.)) == 2
+    assert len(pair(through=False, through_all=False)) == 2
+    assert len(pair(tip_angle=118.)) == 2
+
+
 def test_drill_sections():
     import runpy
     section = runpy.run_path(os.path.join(os.path.dirname(__file__), "..", "addin", "STL2F3D", "drill.py"))["section"]

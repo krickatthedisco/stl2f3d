@@ -927,6 +927,39 @@ class Builder(construct.Construct):
         self.log.append("%s: made with circular cuts instead of a Hole feature (%s)" % (f["name"], why or "wrong side"))
         self.hole_as_cuts(f)
 
+    def dimension_drill(self, sk, vertices, profile, name):
+        """One dimension per distinct radius or depth, aligned points for shared levels."""
+        g, dims = sk.geometricConstraints, sk.sketchDimensions
+        o = af.DimensionOrientations
+        anchor = vertices[0]
+        a, b = anchor.geometry, vertices[1].geometry
+        if min(abs(b.x-a.x), abs(b.y-a.y)) > 1e-7:
+            self.free.append(name)
+            return
+        radial_x = abs(b.x-a.x) > abs(b.y-a.y)
+        anchor.isFixed = True
+        for column in (0, 1):
+            horizontal = radial_x == (column == 0)
+            orientation = o.HorizontalDimensionOrientation if horizontal else o.VerticalDimensionOrientation
+            align = g.addVerticalPoints if horizontal else g.addHorizontalPoints
+            levels = {profile[0][column]: anchor}
+            for vertex, coordinates in zip(vertices[1:], profile[1:]):
+                value = coordinates[column]
+                try:
+                    if value in levels:
+                        align(levels[value], vertex)
+                    else:
+                        q = vertex.geometry
+                        offset = .15 * (1 + len(levels))
+                        at = P3((a.x+q.x)/2, a.y-offset, 0) if horizontal else P3(a.x-offset, (a.y+q.y)/2, 0)
+                        dims.addDistanceDimension(anchor, vertex, orientation, at)
+                        levels[value] = vertex
+                except RuntimeError:
+                    # Fusion may have inferred the same alignment while joining the lines.
+                    pass
+        if not sk.isFullyConstrained:
+            self.free.append(name)
+
     def hole_as_revolves(self, f):
         """Cut the exact half-section around each bore axis, retaining pattern sources."""
         from .drill import section
@@ -950,9 +983,12 @@ class Builder(construct.Construct):
             lines = sk.sketchCurves.sketchLines
             pts = [sk.modelToSketchSpace(pt(add(add(p, u, r), d, z))) for r, z in profile]
             first = edge = lines.addByTwoPoints(pts[0], pts[1])
+            vertices = [first.startSketchPoint, first.endSketchPoint]
             for q in pts[2:]:
                 edge = lines.addByTwoPoints(edge.endSketchPoint, q)
+                vertices.append(edge.endSketchPoint)
             axis = lines.addByTwoPoints(edge.endSketchPoint, first.startSketchPoint)
+            self.dimension_drill(sk, vertices, profile, sk.name)
             if sk.profiles.count != 1:
                 raise Failed("Drill section did not close")
             inp = rv.createInput(sk.profiles.item(0), axis, af.FeatureOperations.CutFeatureOperation)

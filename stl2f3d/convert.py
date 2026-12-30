@@ -1530,6 +1530,13 @@ def _attempt(m, path, unit_name, max_angle, limit, R, warnings, mode, pick, tell
                                bbox=[m.V.min(0).tolist(), m.V.max(0).tolist()], unit=unit_name),
                    rotation=None if R is None else R.tolist(), bodies=r.bodies, features=serialise(feats),
                    unexplained=r.unexplained, deviation=dev, complete=ok, warnings=warnings)
+        if r.bodies == 1 and os.getenv("STL2F3D_GRAPH") == "1":
+            from .bevels import finish_bevels
+            # Serialisation shares edge lists with the search. Keep alternatives independent.
+            for feature in out["features"]:
+                if feature["type"] == "chamfer":
+                    feature["edges"] = list(feature["edges"])
+            finish_bevels(m, out["features"])
         out["cost"], out["slivers"] = round(float(retell.cost(feats, m.volume)), 1), sum(retell.sliver(f, m.volume) for f in feats)
         out["way"] = mode
         out["longest"] = max([len(q.ents) for f in feats for q in retell.loops_of(f)] or [0])
