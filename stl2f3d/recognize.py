@@ -1516,6 +1516,15 @@ class Recognizer:
         if depth == 0:
             self.top = Mesh(m.V, m.F, m.label.copy()), list(regs)
         holes, rest = [], []
+        if depth == 0 and op == "join" and self.only is None and not tail and self.mode == "first" and getattr(self, "graph_enabled", False):
+            from .facegraph import peel
+            m, replay = peel(self, m, regs)
+            if replay:
+                self.graph_used = True
+            holes = [f for f in replay if f["type"] == "hole"]
+            restored = [f for f in replay if f["type"] != "hole"]
+        else:
+            restored = []
         for p in split(m, regs, op):
             self.pieces += 1
             fs = self.piece(p, depth)
@@ -1524,6 +1533,7 @@ class Recognizer:
             for f in fs:
                 (holes if f["type"] == "hole" or f.get("after") == "hole" else rest).append(f)
         if depth == 0:
+            rest += restored
             rest = semantics.patterns(semantics.ribs(semantics.shells(semantics.corner_rounds(rest))))
             holes = semantics.patterns(group_holes(holes))
         return rest + (holes if depth == 0 else group_holes(holes)) + tail

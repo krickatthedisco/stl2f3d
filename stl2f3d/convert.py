@@ -945,7 +945,7 @@ def _history(m, path, unit_name, max_angle, limit, R, warnings, log, budget, hin
         tried = set(ways)
     if toothed.likely(m):                         # gears, belt pulleys, sprockets: the wheel first, then its teeth
         known = toothed.standard(m)               # a ring of equal notches may be simpler to tell as one outline
-        ways = [("@first", 0), ("@hand", 0), ("@=first", 0), ("@hand", 2), ("@divide", 0), ("@hand", 1)] if known else [("@first", 0), ("first", 0), ("@hand", 0)]
+        ways = [("@first", 0), ("@hand", 0), ("@=first", 0), ("@hand", 2), ("@divide", 0), ("@hand", 1)] if known else [("@first", 0), ("first", 0), ("@hand", 0), ("relief", 0)]
         both = histories([(rate(r[0], limit), k, r) for k, r in enumerate(search(args, ways, left(0.5 * budget))) if r is not None])
         if both and ((both[0][2][0]["deviation"] or {}).get("within", 0) > 0.9 if known else not both[0][0][2]):
             _, k, best = both[0]
@@ -1392,6 +1392,25 @@ def thinned(m):
 
 
 def attempt(m, path, unit_name, max_angle, limit, R, warnings, mode, pick, tell, log):
+    args = (m, path, unit_name, max_angle, limit, R, warnings, mode, pick, tell, log)
+    if mode == "first" and pick == 0 and tell is None and os.getenv("STL2F3D_GRAPH") == "1":
+        # Isolate any relabeling from the original history and alternate searches.
+        trial = copy.copy(m)
+        trial.label = None if m.label is None else m.label.copy()
+        used = []
+        try:
+            candidate = _attempt(trial, *args[1:], graph=used)
+            if not used:
+                return candidate
+            if candidate and candidate[0]["complete"] and candidate[0]["deviation"]["max"] <= limit:
+                return candidate
+            log("Graph reconstruction outside tolerance, retrying original history")
+        except (ArithmeticError, ValueError, RuntimeError, IndexError, KeyError, AssertionError) as exc:
+            log("Graph attempt failed, retrying original history: %s" % exc)
+    return _attempt(*args)
+
+
+def _attempt(m, path, unit_name, max_angle, limit, R, warnings, mode, pick, tell, log, graph=None):
     """One complete history. tell: how to look for a better way of telling it (see retell.py)."""
     warnings, upto, pool, end = list(warnings), None, getattr(m, "pool", ()), getattr(m, "end", 9e99)
     if pool:                                      # it must not travel back with the answer
@@ -1418,6 +1437,7 @@ def attempt(m, path, unit_name, max_angle, limit, R, warnings, mode, pick, tell,
             return None
         m, upto, mode = got[0], got[1], mode.lstrip("=")
     r = Recognizer(m, max_angle, log, mode, pick)
+    r.graph_enabled = graph is not None
     r.bare, r.pool, r.end = upto is not None, pool, end
     if mode in SKINS:                             # skins lofted through outlines or led round an axis
         if solids(m) > 1:                         # these look at one body as a whole
@@ -1431,6 +1451,8 @@ def attempt(m, path, unit_name, max_angle, limit, R, warnings, mode, pick, tell,
         r.name()
     else:
         feats = dress_up_last(r.run())
+        if graph is not None and getattr(r, "graph_used", False):
+            graph.append(True)
         redrawn(feats, r.tol)
     numbers.share(feats)
     if tell is not None:

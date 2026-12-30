@@ -867,6 +867,9 @@ class Builder(construct.Construct):
             top = (R - r) / math.tan(math.radians(f["cs_angle"] / 2))
             rings.append(((R + r) / 2, top / 2))
         rings.append((r, (top + f["depth"]) / 2))
+        if not f.get("through") and 0 < f.get("tip_angle", 180) < 179.9:
+            tip = r / math.tan(math.radians(f["tip_angle"] / 2))
+            rings.append((r / 2, f["depth"] + tip / 2))
         out = []
         for p in f["points"]:
             for rad, h in rings:
@@ -917,18 +920,56 @@ class Builder(construct.Construct):
                     return self.finish(f, feat)
                 if feat:
                     feat.deleteMe()
+        if f["kind"] == "countersink" or (not f.get("through") and f.get("tip_angle", 180) < 179.9):
+            self.hole_as_revolves(f)
+            self.log.append("%s: made with revolved cuts (%s)" % (f["name"], why or "wrong side"))
+            return
         self.log.append("%s: made with circular cuts instead of a Hole feature (%s)" % (f["name"], why or "wrong side"))
         self.hole_as_cuts(f)
+
+    def hole_as_revolves(self, f):
+        """Cut the exact half-section around each bore axis, retaining pattern sources."""
+        from .drill import section
+        try:
+            profile = section(f)
+        except ValueError as exc:
+            raise Failed(str(exc)) from exc
+        d = f["dir"]
+        ref = [1, 0, 0] if abs(d[0]) < .9 else [0, 1, 0]
+        u = add(ref, d, -dot(ref, d))
+        length = math.sqrt(dot(u, u))
+        u = [x / length for x in u]
+        n = [u[1]*d[2]-u[2]*d[1], u[2]*d[0]-u[0]*d[2], u[0]*d[1]-u[1]*d[0]]
+        rv = self.root.features.revolveFeatures
+        group = []
+        for p in f["points"]:
+            pl = dict(o=p, u=u, v=d, n=n, offset=dot(n, p))
+            sk = self.root.sketches.addWithoutEdges(self.plane(pl, f["name"]))
+            sk.name = f["name"] + " section"
+            sk.isVisible = False
+            lines = sk.sketchCurves.sketchLines
+            pts = [sk.modelToSketchSpace(pt(add(add(p, u, r), d, z))) for r, z in profile]
+            first = edge = lines.addByTwoPoints(pts[0], pts[1])
+            for q in pts[2:]:
+                edge = lines.addByTwoPoints(edge.endSketchPoint, q)
+            axis = lines.addByTwoPoints(edge.endSketchPoint, first.startSketchPoint)
+            if sk.profiles.count != 1:
+                raise Failed("Drill section did not close")
+            inp = rv.createInput(sk.profiles.item(0), axis, af.FeatureOperations.CutFeatureOperation)
+            inp.setAngleExtent(False, deg(360))
+            inp.participantBodies = self.parts(f)
+            feat = rv.add(inp)
+            if feat and not self.hole_ok(self.hole_probe(dict(f, points=[p]))):
+                feat.deleteMe()
+                raise Failed("Revolved cut missed the drill section")
+            group.append(self.finish(f, feat))
+        self.groups[f["id"]] = group
 
     def hole_as_cuts(self, f):
         """Last resort: concentric circles cut to their depths."""
         steps = [(f["diameter"], f["depth"])]
         if f["kind"] == "counterbore":
             steps.append((f["cb_diameter"], f["cb_depth"]))
-        elif f["kind"] == "countersink":
-            raise Failed("the countersink could not be placed")
-        if f.get("tip_angle", 180) < 179.9:
-            self.log.append("%s: made without the point of the drill" % f["name"])
         pl, group = f["plane"], []
         ex = self.root.features.extrudeFeatures
         for dia, depth in steps:

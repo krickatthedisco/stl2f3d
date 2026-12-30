@@ -77,6 +77,26 @@ def test_distances():
     assert who.max() < len(m.F)
 
 
+def test_degenerate_edges():
+    # The nearest point is on the surviving edge, not necessarily its first endpoint.
+    a = np.zeros((3, 3))
+    p = np.tile([.5, 1., 0.], (3, 1))
+    ab = np.array([[1.,0,0], [0.,0,0], [0.,0,0]])
+    assert np.allclose(verify._exact(p, a, ab, ab[[1,0,2]]), [1., 1., np.sqrt(1.25)])
+
+
+def test_gpu_distance_parity():
+    if os.getenv("STL2F3D_OPENCL") != "1":
+        return
+    from stl2f3d.opencl_distance import distances
+    rows = np.random.default_rng(17).normal(size=(4, 50000, 3))
+    rows[3, :500] = rows[2, :500] + 1e-9 * rows[3, :500]
+    rows[3, 500:1000] = 0.
+    actual = distances(*rows)
+    if actual is not None:
+        np.testing.assert_allclose(actual, verify._exact(*rows), atol=1e-8, rtol=1e-8)
+
+
 def test_needle():
     """A point on a triangle that is a millionth of a hair wide"""
     one = lambda *v: np.array([v], float)
@@ -747,6 +767,90 @@ def test_coverage_budget():
     rank = lambda pool: by_coverage(pool, lambda b: b[1], lambda b: b[0], reverse=True)[0]
     assert rank(builds) == builds[2]
     assert rank(builds[::-1]) == builds[2]
+
+
+def test_drill_sections():
+    import runpy
+    section = runpy.run_path(os.path.join(os.path.dirname(__file__), "..", "addin", "STL2F3D", "drill.py"))["section"]
+    hole = dict(kind="simple", diameter=4, depth=8, tip_angle=118)
+    apex = 8 + 2 / np.tan(np.radians(59))
+    assert np.allclose(section(hole), [(0,-.1), (2,-.1), (2,8), (0,apex)])
+    step = dict(hole, kind="counterbore", cb_diameter=8, cb_depth=3)
+    assert np.allclose(section(step)[2:], [(4,3), (2,3), (2,8), (0,apex)])
+    sink = dict(hole, kind="countersink", cs_diameter=8, cs_angle=90, through=True)
+    assert np.allclose(section(sink)[2:], [(4,0), (2,2), (2,8), (0,8)])
+    raises(ValueError, section, dict(step, cb_depth=9))
+    raises(ValueError, section, dict(sink, cs_angle=0))
+
+
+def test_split_bore():
+    from copy import deepcopy
+    from stl2f3d.facegraph import join_cylinder_patches, peel
+    from stl2f3d.recognize import Recognizer
+    from stl2f3d.segment import Segmenter
+
+    tool = md.Manifold.cylinder(12, 2, 2, 64).translate((5, 5, -1))
+    g = (CUBE - tool).to_mesh64()
+    m = mesh.Mesh(g.vert_properties[:, :3], g.tri_verts)
+    seg = Segmenter(m, 31, None)
+    regs = seg.run()
+    wall, = [i for i, r in enumerate(regs) if r.kind == "cyl"]
+    other = deepcopy(regs[wall])
+    other.surf.a *= -1
+    other.faces = np.flatnonzero((m.label == wall) & (m.V[m.F, 0].mean(1) < 5))
+    assert len(other.faces)
+    m.label[other.faces] = len(regs)
+    regs[wall].faces = np.flatnonzero(m.label == wall)
+    regs.append(other)
+    before = m.label.copy()
+    rec = Recognizer(m)
+    rec.tol = seg.tol
+    healed, features = peel(rec, m, regs)
+    h, = features
+    assert h["kind"] == "simple" and abs(h["diameter"] - 4) < .01
+    assert abs(healed.volume - 1000) < .01 and np.array_equal(before, m.label)
+    other.surf.c[0] += .2
+    assert join_cylinder_patches(m, regs) is m
+    other.surf.c[0] -= .2
+    other.sign = 1
+    assert join_cylinder_patches(m, regs) is m
+
+
+def test_face_graph():
+    from manifold3d import Manifold as Solid
+    from stl2f3d.mesh import Mesh
+    from stl2f3d.recognize import Recognizer
+    from stl2f3d.verify import simulate, compare
+
+    def check(solid, expected):
+        g = solid.to_mesh64()
+        m = Mesh(g.vert_properties[:, :3], g.tri_verts)
+        logs = []
+        rec = Recognizer(m, log=logs.append)
+        rec.graph_enabled = True
+        fs = rec.run()
+        actual = [s.split()[2] for s in logs if s.startswith('graph peel')]
+        print(actual, [f['type'] for f in fs])
+        assert sorted(actual) == sorted(expected)
+        rebuilt = simulate(fs,1)[0].to_mesh64()
+        result = compare(m, Mesh(rebuilt.vert_properties[:, :3],rebuilt.tri_verts))
+        assert result['max'] < .1, result
+
+    base = Solid.cube((30,25,8))
+    box = Solid.cube((6,5,5)).translate((9,7,5))
+    boss = Solid.cube((6,5,5)).translate((9,7,7))
+    bore = Solid.cylinder(12,2,2,64).translate((5,5,-1))
+    check(base, [])
+    check(base - box, ['cut'])
+    check(base + boss, ['join'])
+    check(base - bore - bore.translate((15,0,0)), ['simple','simple'])
+    check(base + boss - bore, ['simple','join'])
+    recess = Solid.cylinder(4, 3, 3, 64).translate((5,5,6))
+    taper = Solid.cylinder(2, 2, 4, 64).translate((5,5,7))
+    check(base - bore - recess, ['counterbore'])
+    check(base - bore - taper, ['countersink'])
+    check(base + recess, [])
+    check(base - bore.translate((0,0,4)), ['simple'])
 
 
 if __name__ == "__main__":
