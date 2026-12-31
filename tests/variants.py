@@ -12,11 +12,11 @@ if __name__ == "__main__":
     rec = attempt(load(path)[0], path, "mm", 31.0, 0.1, None, [], "first", 0, None, lambda s: None)[0]
     kinds = [[(f["name"], sorted({c["t"] for c in f["sketch"]["curves"]})) for f in q["features"] if "sketch" in f]
              for q in rec.get("alternatives", [])]
-    assert [("Base", ["line"]), ("Boss", ["circle"])] in kinds, "a round boss on a straight side is its own cylinder: %s" % kinds
+    assert [("Extrude New Body", ["line"]), ("Extrude Join", ["circle"])] in kinds, "a round boss on a straight side is its own cylinder: %s" % kinds
 
     # a rounding that reaches the rounded rim of an opening has to come after it
-    block = dict(type="extrude", op="new", id=1, name="Base")
-    cut = dict(type="extrude", op="cut", id=2, name="Pocket")
+    block = dict(type="extrude", op="new", id=1, name="Extrude New Body")
+    cut = dict(type="extrude", op="cut", id=2, name="Extrude Cut")
     edge = lambda x, host: dict(p=[x, 0, 0], host=host)
     big = dict(type="fillet", size=5.5, size2=5.5, vertical=False, id=3, name="Fillet 5.5", edges=[edge(0, 1)])
     small = dict(type="fillet", size=2.0, size2=2.0, vertical=False, id=4, name="Fillet 2", edges=[edge(5, 2), edge(40, 1)])

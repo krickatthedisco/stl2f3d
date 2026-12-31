@@ -175,7 +175,7 @@ The exit code is 0 when everything matches, 1 when something is worth a look, 2 
 ### Reading the result
 
     bracket: 6 features, 1 body
-       1. Base                   extrude       new, sketch of 8 lines + 2 arcs, 10 mm
+       1. Extrude New Body       extrude       new, sketch of 8 lines + 2 arcs, 10 mm
        2. Counterbore D5.5       hole          4 x D5.5, through, grid layout
        ...
     Fusion: 6 of 6 features, 11 timeline steps, 3.3 s

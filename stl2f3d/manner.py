@@ -5,6 +5,7 @@ chamfers at the end. How accurate a history is always comes first; what is here 
 import numpy as np
 
 from .loops import Loop, rot
+from .semantics import CALLED, called
 
 
 # ------------------------------------------------------------------ corners into the sketch
@@ -300,10 +301,10 @@ def bare(feats, volume, solid, bodies=1):
                 continue
             new = [dict(q, op="new") if k == 0 else dict(q, op="join") if q.get("op") == "new" else q for k, q in enumerate(order)]
             for q in new[1:]:
-                if q.get("name", "").split(" (")[0] == "Base":
-                    q["name"] = "Boss"
+                if q.get("name", "").split(" (")[0] in CALLED:
+                    q["name"] = called(q)
             if "name" in new[0]:
-                new[0]["name"] = "Base"
+                new[0]["name"] = called(new[0])
             swap = {id(a): b for a, b in zip(order, new)}
             for q in new:
                 if q.get("of"):
@@ -599,12 +600,12 @@ def in_order(feats, bodies=1):
 
 
 def numbered(feats):
-    """The plain names again, counted in the new order: the first body is the Base"""
+    """The plain names again, counted in the new order"""
     n, out = {}, []
     for f in feats:
         base = f.get("name", "").split(" (")[0]
-        if base in ("Base", "Boss", "Pocket"):
-            base = "Base" if f.get("op") == "new" else "Boss" if f.get("op") == "join" else "Pocket"
+        if base in CALLED:
+            base = called(f)
             n[base] = n.get(base, 0) + 1
             f["name"] = base if n[base] == 1 else "%s (%d)" % (base, n[base])
         out.append(f)

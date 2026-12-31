@@ -333,115 +333,88 @@ class Tiles:
 
         return out
 
-    def add_oblique_trims(self, deadline, most=36):
-        """Extended cutting solids beginning at observed oblique faces."""
-        from .loops import Loop
-
+    def flat_faces(self, share=0.05):
+        """[(normal, offset, area)] of the large flat faces, the largest first"""
         m = self.m
-        T = m.V[m.F]
-        centre = T.mean(axis=1)
+        d = np.einsum("ij,ij->i", m.V[m.F].mean(1), m.N)
+        key, at = np.unique(np.c_[np.round(m.N, 2), np.round(d / 0.05)], axis=0, return_inverse=True)
+        area = np.bincount(at.reshape(-1), weights=m.area)
+        out = []
+        for k in np.argsort(-area)[:40]:
+            on = np.abs(m.N @ key[k][:3]) > 0
+            on = (at.reshape(-1) == k) & on
+            n = (m.N[on] * m.area[on][:, None]).sum(0)
+            n = n / np.linalg.norm(n)
+            off = float(np.average(m.V[m.F[on]].mean(1) @ n, weights=m.area[on]))
+            if any(n @ q > 0.9998 and abs(off - o) < 0.08 for q, o, _ in out):
+                continue
+            same = (m.N @ n > 0.9998) & (np.abs(d - off) < 0.08)
+            if m.area[same].sum() > share * m.area.sum():
+                out.append((n, off, float(m.area[same].sum())))
+        return sorted(out, key=lambda q: -q[2])
 
-        # Preserve the outward sign. Opposite sides of the part are
-        # different cutting opportunities.
-        normal_key = np.round(m.N, 3)
-        offsets = np.einsum("ij,ij->i", centre, m.N)
+    def trim(self, n, off, d):
+        """What lies beyond a face, as one straight cut that is drawn square to the walls along d"""
+        from .loops import Loop
+        e = np.cross(n, d)
+        e = e / np.linalg.norm(e)
+        w = np.cross(e, n)
+        X, far = self.m.V, round(0.3 * self.m.diag + 1)     # the outline goes on past the part, where the end is steep
+        up, a, b = float((X @ n).max()) + far, float((X @ w).min()) - far, float((X @ w).max()) + far
+        lo, hi = float((X @ e).min()) - 1, float((X @ e).max()) + 1
+        u, v = frame(e)
+        P = np.array([[q @ u, q @ v] for q in (w * a + n * off, w * b + n * off, w * b + n * up, w * a + n * up)])
+        P = P if area2(P) > 0 else P[::-1].copy()
+        t = lambda x: [float(y) for y in x]
+        return dict(type="extrude", op="join", body=0, dir=1, distance=round(hi - lo, 2), on_face=False,
+                    plane=dict(n=t(e), u=t(u), v=t(v), o=t(e * lo), offset=lo),
+                    loops=[Loop([dict(t="line", a=P[i], b=P[(i + 1) % 4]) for i in range(4)], P)])
 
-        keys = np.c_[
-            normal_key,
-            np.round(offsets / 0.025)
-        ]
+    def add_slanted_slabs(self, deadline):
+        """A plate whose ends are not square to its walls: its outline, extruded once along the walls, and a cut along each end.
+        The outline is that of the part between the two faces, without what stands on them."""
+        from . import curves
+        from .retell import shadow
+        m, made, total = self.m, 0, self.m.area.sum()
+        flats = self.flat_faces()
 
-        _, inv = np.unique(keys, axis=0, return_inverse=True)
-        inv = inv.reshape(-1)
-
-        areas = np.bincount(inv, weights=m.area)
-        order = np.argsort(-areas, kind="stable")
-
-        made = 0
-        diag = float(np.linalg.norm(self.hi - self.lo))
-
-        for group in order[:160]:
-            if time.time() >= deadline or made >= most:
+        def put(f):
+            """Its number among the ready steps"""
+            from . import verify
+            old = len(self.ready)
+            self.register_tool(f, deadline + 2, 0.0)
+            if len(self.ready) > old:
+                return len(self.ready) - 1
+            bits = np.packbits(self.inside(verify.simulate([dict(f, op="new")], 1)[0])).tobytes()
+            return next((k for k, q in enumerate(self.ready) if q[0].tobytes() == bits), None)
+        for s in sorted(self.sides, key=lambda s: -m.area[np.abs(m.N @ s.d) < 0.02].sum())[:12]:
+            if m.area[np.abs(m.N @ s.d) < 0.02].sum() < 0.25 * total:
                 break
-
-            if areas[group] < max(0.25, 0.00025 * m.area.sum()):
-                break
-
-            ids = np.flatnonzero(inv == group)
-
-            if not len(ids):
+            up = [q for q in flats if 0.3 < q[0] @ s.d][:2]
+            down = [q for q in flats if 0.3 < -q[0] @ s.d][:2]
+            if not up or not down:                # the walls of something else
                 continue
-
-            d = (m.N[ids] * m.area[ids, None]).sum(axis=0)
-            norm = np.linalg.norm(d)
-
-            if norm < 1e-10:
-                continue
-
-            d /= norm
-
-            # Axis-aligned trimming is already well represented.
-            if np.abs(d).max() > 0.99999:
-                continue
-
-            u, v = frame(d)
-            X = T[ids].reshape(-1, 3)
-            z = float(np.median(X @ d))
-
-            if np.ptp(X @ d) > 0.05:
-                continue
-
-            Q = np.c_[X @ u, X @ v]
-            lo, hi = Q.min(axis=0), Q.max(axis=0)
-            size = hi - lo
-
-            if size.min() < 0.12:
-                continue
-
-            pl = dict(
-                n=d.tolist(),
-                u=u.tolist(),
-                v=v.tolist(),
-                o=(z * d).tolist(),
-                offset=z
-            )
-
-            reach = float((self.P @ d).max() - z + 0.5)
-
-            if reach <= 0.05:
-                continue
-
-            for margin, distance in (
-                (0.2, min(reach, max(1.0, size.min()))),
-                (0.5 * size.min(), reach),
-                (0.25 * diag, reach)
-            ):
-                if time.time() >= deadline or made >= most:
-                    break
-
-                a, b = lo - margin
-                c, e = hi + margin
-
-                P = np.array([
-                    [a, b], [c, b], [c, e], [a, e]
-                ], float)
-
-                q = Loop([
-                    dict(t="line", a=P[i], b=P[(i + 1) % 4])
-                    for i in range(4)
-                ], P)
-
-                f = dict(
-                    type="extrude",
-                    plane=pl,
-                    loops=[q],
-                    dir=1,
-                    distance=float(distance),
-                    on_face=False
-                )
-
-                made += int(self.register_tool(f, deadline))
-
+            for t in up:
+                for b in down:
+                    ends = [q for q in (t, b) if abs(q[0] @ s.d) < 0.9998]
+                    if not ends or time.time() > deadline:
+                        continue
+                    body = self.b
+                    for n, off, _ in (t, b):
+                        body = body.trim_by_plane((-n).tolist(), -off + 0.02)
+                    if body.is_empty():
+                        continue
+                    rings = [np.asarray(p, float) for p in shadow(body, s.d)[0].simplify(0.01).to_polygons()]
+                    q = curves.drawn(max(rings, key=area2), 1e-3, 0.06)
+                    if q is None or q.area <= 0 or len(q.ents) > 60:
+                        continue
+                    X = np.asarray(body.to_mesh64().vert_properties)[:, :3] @ s.d
+                    lo, hi = np.floor(X.min() * 2 - 0.2) / 2, np.ceil(X.max() * 2 + 0.2) / 2
+                    base = put(dict(type="extrude", op="join", body=0, plane=self.tool_plane(s, lo), loops=[q], dir=1, distance=float(hi - lo), on_face=False))
+                    cuts = [put(self.trim(n, off, s.d)) for n, off, _ in ends]
+                    if base is not None:
+                        made += 1
+                        self.known.append([(("ready", base), True)] + [(("ready", k), False) for k in cuts if k is not None])
         return made
 
     def add_drafts(self, deadline, most=36):
@@ -1378,7 +1351,8 @@ class Tiles:
             ("plates", self.add_plate_lofts, 0.22),
             ("bores", self.add_nozzle_bores, 0.14),
             ("bars", self.add_arc_bars, 0.08),
-            ("webs", self.add_webs, 0.22),
+            ("slabs", self.add_slanted_slabs, 0.08),
+            ("webs", self.add_webs, 0.14),
             ("drafts", self.add_drafts, 0.10),
             ("revolves", self.add_local_revolves, 0.10),
             ("lofts", self.add_section_lofts, 0.14),

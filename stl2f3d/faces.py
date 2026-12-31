@@ -83,6 +83,34 @@ def of_solid(b):
     return count(Mesh(np.asarray(g.vert_properties)[:, :3], np.asarray(g.tri_verts).astype(int)))
 
 
+def sides(P):
+    """Faces that stand on an outline, by the same rule: a curve is one of them, however many points it has"""
+    P = np.asarray(P, float)
+    d = np.roll(P, -1, 0) - P
+    long = np.hypot(*d.T)
+    P = P[long > 1e-6]
+    if len(P) < 3:
+        return len(P)
+    for tol in (0.004, FLAT):                     # first what is only a point on a line, then the hairs
+        d = np.roll(P, -1, 0) - P
+        long = np.maximum(np.hypot(*d.T), 1e-12)
+        d = d / long[:, None]
+        before = np.roll(d, 1, 0)
+        turn = np.abs(before[:, 0] * d[:, 1] - before[:, 1] * d[:, 0])
+        ahead = (before * d).sum(1) > 0
+        off = turn * np.minimum(long, np.roll(long, 1))
+        keep = ~(ahead & (off < 0.004))
+        if keep.all() or keep.sum() < 3:
+            break
+        P = P[keep]
+    d = np.roll(P, -1, 0) - P
+    long = np.maximum(np.hypot(*d.T), 1e-12)
+    d, a = d / long[:, None], np.roll(long, 1)
+    crease = (np.roll(d, 1, 0) * d).sum(1) < SMOOTH
+    step = (np.maximum(long, a) > ALIKE * np.minimum(long, a)) & (np.maximum(long, a) > 0.02 * long.sum())
+    return max(1, int((crease | step).sum()))
+
+
 _part = {}                                        # the original is counted once
 
 

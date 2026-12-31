@@ -5,6 +5,15 @@ from .mesh import area2
 from .segment import nice
 
 
+def called(f):
+    """A step's name in Fusion's own words: the command, and its operation"""
+    kind = dict(extrude="Extrude", loft="Loft", revolve="Revolve", sweep="Sweep", coil="Coil", twist="Twisted Extrude").get(f["type"], "Extrude")
+    return kind + " " + dict(new="New Body", join="Join").get(f.get("op"), "Cut")
+
+
+CALLED = {called(dict(type=t, op=o)) for t in ("extrude", "loft", "revolve", "sweep", "coil", "twist") for o in ("new", "join", "cut")}
+
+
 def _to3(pl, q):
     return np.array(pl["o"]) + q[0] * np.array(pl["u"]) + q[1] * np.array(pl["v"])
 

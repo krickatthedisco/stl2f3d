@@ -2398,8 +2398,8 @@ class Recognizer:
         n = {}
         for i, f in enumerate(self.features):
             t = f["type"]
-            if t in ("mirror", "shell", "sweep", "twist", "coil", "pattern_rect", "pattern_circ", "thread"):
-                base = {"shell": "Shell", "sweep": "Sweep", "twist": "Twisted Extrusion", "mirror": "Mirror", "coil": "Coil", "pattern_rect": "Rectangular Pattern",
+            if t in ("mirror", "shell", "pattern_rect", "pattern_circ", "thread"):
+                base = {"shell": "Shell", "mirror": "Mirror", "pattern_rect": "Rectangular Pattern",
                         "pattern_circ": "Circular Pattern", "thread": "Thread"}[t]
                 if t == "thread":
                     base += " " + (f["standard"] or "D%g x %g" % (f["major"], f["pitch"])) + (" LH" if f["left_hand"] else "")
@@ -2408,12 +2408,8 @@ class Recognizer:
                 base += " D%g" % round(f["diameter"], 3)
             elif t in ("fillet", "chamfer"):
                 base = "%s %g" % (t.capitalize(), round(f["size"], 3))
-            elif f["op"] == "new":
-                base = "Base"
             else:
-                base = "Rib" if f.get("role") == "rib" else {"join": "Boss", "cut": "Pocket"}[f["op"]]
-                if t == "revolve":
-                    base = {"join": "Revolve", "cut": "Revolve Cut"}[f["op"]]
+                base = semantics.called(f)
             base = f.get("title") or base         # what it is, where that is known
             n[base] = n.get(base, 0) + 1
             f["name"] = base if n[base] == 1 else "%s (%d)" % (base, n[base])

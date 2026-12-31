@@ -583,9 +583,9 @@ def test_biggest_shape_first():
     G = manner.in_order(F)
     assert [f["name"] for f in G] == ["block", "lip", "pin", "groove", "hole"] and [f["op"] for f in G] == ["new", "join", "join", "cut", "cut"], [f["name"] for f in G]
     assert abs(verify.simulate(F, 1)[0].volume() - verify.simulate(G, 1)[0].volume()) < 20
-    for f, name in zip(F, ("Base", "Boss", "Boss (2)", "Pocket", "Pocket (2)")):
+    for f, name in zip(F, ("Extrude New Body", "Extrude Join", "Extrude Join (2)", "Extrude Cut", "Extrude Cut (2)")):
         f["name"] = name
-    assert [f["name"] for f in manner.in_order(F)] == ["Base", "Boss", "Boss (2)", "Pocket", "Pocket (2)"]
+    assert [f["name"] for f in manner.in_order(F)] == ["Extrude New Body", "Extrude Join", "Extrude Join (2)", "Extrude Cut", "Extrude Cut (2)"]
 
 
 def test_faces():
@@ -618,6 +618,27 @@ def test_bar_along_an_arc():
     assert f["type"] == "sweep" and [e["t"] for e in f["loops"][0].ents] == ["line"] * 6 and f["path"][0]["t"] == "arc"
     H = verify.simulate([dict(f, op="new")], 1)[0]
     assert (H - b).volume() + (b - H).volume() < 0.01 * b.volume()
+
+
+def test_plate_with_slanted_ends():
+    """One outline extruded along its walls and two ends that are not square to them, with a block on top"""
+    from stl2f3d import puzzle
+    C = md.CrossSection.square((30, 16)).offset(4, md.JoinType.Round, 2, 48)
+    b = md.Manifold.extrude(C, 40).translate((0, 0, -20))
+    tilt = lambda a: np.array([np.sin(np.radians(a)), 0, np.cos(np.radians(a))])
+    plate = b.trim_by_plane((-tilt(15)).tolist(), -9.0).trim_by_plane(tilt(-8).tolist(), -8.0)
+    block = md.Manifold.cube((8, 8, 9)).translate((4, 4, 2))
+    g = (plate + block).to_mesh64()
+    m = mesh.Mesh(np.asarray(g.vert_properties)[:, :3], np.asarray(g.tri_verts).astype(int))
+    z = puzzle.Puzzle(m, time.time() + 60, 1e-3)
+    z.library()
+    assert z.add_slanted_slabs(time.time() + 20)
+    z.pack()
+    along = [q for q in z.known if abs(z.ready[q[0][0][1]][3][0]["plane"]["n"][2]) > 0.999]
+    best = min(along, key=lambda q: z.lost([(t, add, z.bits(t)) for t, add in q]))
+    F = [dict(f, op="new" if i == 0 else "cut") for i, (t, _) in enumerate(best) for f in z.ready[t[1]][3]]
+    H = verify.simulate(F, 1)[0]
+    assert len(F) == 3 and len(F[0]["loops"][0].ents) == 8 and (plate - H).volume() + (H - plate).volume() < 0.01 * plate.volume(), [len(f["loops"][0].ents) for f in F]
 
 
 def test_faces_before_accuracy():

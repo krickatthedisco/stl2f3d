@@ -328,7 +328,7 @@ def bites(feats):
                         lp = L2.Loop(bite, None)
                         lp.raw = lp.polygon(0.05)
                         late.append(dict(type="extrude", op="cut", plane=pl, loops=[lp], dir=f["dir"], distance=f["distance"],
-                                         on_face=True, body=f["body"], name="Pocket", late=True))
+                                         on_face=True, body=f["body"], name="Extrude Cut", late=True))
                         p["b"], q["a"] = way[0].copy(), way[-1].copy()
                         E[k:k + 1] = [dict(t="line", a=a, b=b) for a, b in zip(way, way[1:])]
                         continue
@@ -429,7 +429,7 @@ def _ledges(feats, found, look, m):
         for z0, z1, pl, waste in run:
             pl = dict(pl, o=[float(x) for x in np.asarray(pl["n"], float) * z0], offset=round(float(z0), 10))
             out.append(dict(type="extrude", op="cut", plane=pl, loops=[waste], dir=1, distance=float(z1 - z0), on_face=False,
-                            body=body, name="Pocket", late=True))
+                            body=body, name="Extrude Cut", late=True))
     rename(out)
     return out
 
@@ -505,7 +505,7 @@ def bumps(feats):
             w = L2.Loop(E, None)
             w.raw = w.polygon(0.05)
             g["loops"] = [w] + f["loops"][1:]
-            out += [dict(f, op="join", loops=[q], on_face=False, name="Boss") for q in more]
+            out += [dict(f, op="join", loops=[q], on_face=False, name="Extrude Join") for q in more]
     if not found:
         return None
     for g in out:
@@ -635,7 +635,7 @@ def convert(path, unit_name="mm", align=True, max_angle=31.0, limit=0.1, log=lam
     def recipe(p):
         def make(feats, dev, ok):
             for f in feats:
-                f.setdefault("name", "Boss" if f.get("op") == "join" else "Pocket")
+                f.setdefault("name", semantics.called(f))
             q = dict(out[-1][0], features=serialise(feats), deviation=dict(dev, volume=round(p.volume, 3)), complete=ok, unexplained=[], alternatives=[],
                      bodies=1, cost=round(float(retell.cost(feats, p.volume)), 1), slivers=0, longest=0)
             return plain(q)
