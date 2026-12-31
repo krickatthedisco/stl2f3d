@@ -62,6 +62,67 @@ def slots(q, other, hair=0.02):
     return (thin, whole) if A is None else (whole, thin)
 
 
+def arc_in(X, rng, size, tries=400):
+    """The large circle that most of an evenly sampled outline lies on -> (centre, radius) or None"""
+    n, best = len(X), (0.12 * len(X), None)
+    for _ in range(tries):
+        w = int(rng.integers(max(6, n // 12), max(8, n // 4)))
+        p = X[(int(rng.integers(n)) + np.array([0, w // 2, w])) % n]
+        A = np.c_[2 * p, np.ones(3)]
+        if abs(np.linalg.det(A)) < 1e-6 * size ** 2:
+            continue
+        s = np.linalg.solve(A, (p ** 2).sum(1))
+        r = float(np.sqrt(max(s[2] + s[:2] @ s[:2], 0)))
+        if not 0.3 * size < r < 30 * size:
+            continue
+        on = np.abs(np.hypot(*(X - s[:2]).T) - r) < 0.03
+        if on.sum() > best[0]:
+            best = on.sum(), on
+    if best[1] is None:
+        return None
+    p = X[best[1]]
+    s = np.linalg.lstsq(np.c_[2 * p, np.ones(len(p))], (p ** 2).sum(1), rcond=None)[0]
+    return s[:2], float(np.sqrt(s[2] + s[:2] @ s[:2]))
+
+
+def arc_bar(b, V, d, u, v, c, r, outline):
+    """The sweep of a section that is the same at most places round the axis d through c, or None"""
+    import manifold3d as md
+    x = np.c_[V @ u, V @ v] - c
+    mid = np.arctan2(*x.mean(0)[::-1])
+    w = (np.arctan2(x[:, 1], x[:, 0]) - mid + np.pi) % (2 * np.pi) - np.pi
+    if np.ptp(w) > 5.5 or np.ptp(w) * r < 3 * np.ptp(np.hypot(*x.T)):       # all the way round is a revolve, a stub no bar
+        return None
+    far = np.hypot(*x.T)
+    point = c[0] * u + c[1] * v
+    radial = lambda a: np.cos(a) * u + np.sin(a) * v
+    cuts = []
+    for a in mid + w.min() + np.ptp(w) * np.linspace(0.07, 0.93, 9):
+        e = radial(a)
+        n = np.cross(e, d)
+        s = b.transform(np.c_[np.array([e, d, n]), np.array([-point @ e, 0.0, -point @ n])].astype(float)).slice(0.0)
+        s = s ^ md.CrossSection.square((far.max() - far.min() + 2, 1e4)).translate((far.min() - 1, -5e3))
+        cuts.append(max(s.decompose(), key=lambda q: q.area()) if not s.is_empty() else None)
+    cuts = [q for q in cuts if q is not None]
+    alike = lambda p, q: (p ^ q).area() > 0.97 * max(p.area(), q.area())
+    votes = [sum(alike(p, q) for q in cuts) for p in cuts]
+    if not votes or max(votes) < 5:
+        return None
+    rings = [np.asarray(p, float) for p in cuts[int(np.argmax(votes))].simplify(0.004).to_polygons()]
+    if len(rings) != 1 or len(rings[0]) > 200:
+        return None
+    a, z = mid + w.max(), mid + w.min()           # the section stands at one end and is led to the other
+    e, n = radial(a), np.cross(radial(a), d)
+    at = lambda q: (point + r * radial(q) + d * h).tolist()
+    h = float(rings[0][:, 1].mean())
+    g = outline(rings[0], [float(point @ e), 0.0])
+    if g is None or len(g.ents) > 40:
+        return None
+    off = float(point @ n)
+    return dict(type="sweep", op="join", body=0, loops=[g], plane=dict(n=n.tolist(), u=e.tolist(), v=np.asarray(d, float).tolist(), o=(n * off).tolist(), offset=off),
+                path=[dict(t="arc", a=at(a), b=at(z), mid=at((a + z) / 2), c=(point + d * h).tolist(), r=r)])
+
+
 class Tiles:
     def tool_plane(self, s, z):
         """Recipe plane in the exact coordinate system of a Side."""
@@ -657,6 +718,33 @@ class Tiles:
                         ):
                             continue
 
+        return made
+
+    def add_arc_bars(self, deadline):
+        """A bar that keeps its section all along an arc: one outline and one sweep, instead of a slab for every change of it"""
+        import manifold3d as md
+        from .turned import outline
+        made, size = 0, float((self.hi - self.lo).max())
+        for d in [s.d for s in self.sides][:6]:
+            u, v = frame(d)
+            t = self.b.transform(np.c_[np.array([u, v, d]), np.zeros(3)].astype(float))
+            box = t.bounding_box()
+            seen = []
+            for share in (0.3, 0.5, 0.75):
+                if time.time() > deadline:
+                    return made
+                for q in t.slice(box[2] + share * (box[5] - box[2])).to_polygons():
+                    q = np.asarray(q, float)
+                    n = np.maximum((np.linalg.norm(np.roll(q, -1, 0) - q, axis=1) / (size / 300)).astype(int), 1)
+                    if n.sum() < 60:
+                        continue
+                    X = np.vstack([a + (b - a) * np.linspace(0, 1, k, endpoint=False)[:, None] for a, b, k in zip(q, np.roll(q, -1, 0), n)])
+                    got = arc_in(X, self.rng, size)
+                    if got is None or any(np.hypot(*(got[0] - c)) < 0.02 * r for c, r in seen):
+                        continue
+                    seen.append(got)
+                    f = arc_bar(self.b, self.m.V, d, u, v, *got, outline)
+                    made += bool(f) and bool(self.register_tool(f, deadline + 2))
         return made
 
     def add_section_lofts(self, deadline, most=52):
@@ -1288,7 +1376,8 @@ class Tiles:
 
         generators = [
             ("plates", self.add_plate_lofts, 0.22),
-            ("bores", self.add_nozzle_bores, 0.22),
+            ("bores", self.add_nozzle_bores, 0.14),
+            ("bars", self.add_arc_bars, 0.08),
             ("webs", self.add_webs, 0.22),
             ("drafts", self.add_drafts, 0.10),
             ("revolves", self.add_local_revolves, 0.10),

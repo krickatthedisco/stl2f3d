@@ -595,7 +595,20 @@ def in_order(feats, bodies=1):
             return feats
     except (ValueError, RuntimeError, KeyError, IndexError, AttributeError, TypeError):
         return feats
-    return out + tail
+    return numbered(out) + tail
+
+
+def numbered(feats):
+    """The plain names again, counted in the new order: the first body is the Base"""
+    n, out = {}, []
+    for f in feats:
+        base = f.get("name", "").split(" (")[0]
+        if base in ("Base", "Boss", "Pocket"):
+            base = "Base" if f.get("op") == "new" else "Boss" if f.get("op") == "join" else "Pocket"
+            n[base] = n.get(base, 0) + 1
+            f["name"] = base if n[base] == 1 else "%s (%d)" % (base, n[base])
+        out.append(f)
+    return out
 
 
 def md_sum(solids):

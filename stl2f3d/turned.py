@@ -136,8 +136,8 @@ def body(m):
     return (fs, verify.simulate([dict(fs[0], op="new"), *fs[1:]], 1)[0]) if fs else None
 
 
-def ring(P, a, c):
-    """One outline revolved"""
+def outline(P, shift):
+    """The plainest lines and arcs through a section, moved by shift -> Loop or None"""
     from . import loops as L
     # a long side is a straight one: with points along it, so that no arc is led through its two ends and bulges in between
     d = np.hypot(*(np.roll(P, -1, 0) - P).T)
@@ -149,12 +149,19 @@ def ring(P, a, c):
     E = L.plainest(P, 0.012)
     if not E:
         return None
+    put = lambda p: np.asarray(p, float) + shift
+    g = L.Loop([{k: put(v) if k in ("a", "b", "c", "pts") else v for k, v in q.items()} for q in E], P + shift).tidy()
+    return g if g.area >= 0 else None
+
+
+def ring(P, a, c):
+    """One outline revolved"""
     e, _ = frame(a)
     n = np.cross(e, a)
     off, c0 = float(c @ n), float(c @ e)
-    put = lambda p: np.asarray(p, float) + [c0, 0]
-    g = L.Loop([{k: put(v) if k in ("a", "b", "c", "pts") else v for k, v in q.items()} for q in E], P + [c0, 0]).tidy()
-    if g.area < 0:
+    P = np.asarray(P, float)
+    g = outline(P, [c0, 0])
+    if g is None:
         return None
     z = P[:, 1]
     return dict(type="revolve", op="join", body=0, plane=dict(n=n.tolist(), u=e.tolist(), v=a.tolist(), o=(n * off).tolist(), offset=off), loops=[g],

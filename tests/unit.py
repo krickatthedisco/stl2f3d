@@ -583,6 +583,9 @@ def test_biggest_shape_first():
     G = manner.in_order(F)
     assert [f["name"] for f in G] == ["block", "lip", "pin", "groove", "hole"] and [f["op"] for f in G] == ["new", "join", "join", "cut", "cut"], [f["name"] for f in G]
     assert abs(verify.simulate(F, 1)[0].volume() - verify.simulate(G, 1)[0].volume()) < 20
+    for f, name in zip(F, ("Base", "Boss", "Boss (2)", "Pocket", "Pocket (2)")):
+        f["name"] = name
+    assert [f["name"] for f in manner.in_order(F)] == ["Base", "Boss", "Boss (2)", "Pocket", "Pocket (2)"]
 
 
 def test_faces():
@@ -597,6 +600,24 @@ def test_faces():
     assert [n(block), n(pin), n(block - pin.translate((10, 10, 0))), n(slot), n(M.sphere(5, 48))] == [6, 3, 7, 10, 1]
     # walls that overlap by a hair, as simulated steps do, are still one face
     assert n(block + M.cube((5.002, 20.004, 5)).translate((-.002, -.002, 4.99))) == 8
+
+
+def test_bar_along_an_arc():
+    """A bent bar is one outline and one sweep, not a stack of slabs"""
+    from stl2f3d import tiles, turned
+    L = md.CrossSection([np.array([[60, 0], [72, 0], [72, 4], [64, 4], [64, 10], [60, 10]], float)])
+    b = md.Manifold.revolve(L, 360, 50.0)
+    g = b.to_mesh64()
+    m = mesh.Mesh(np.asarray(g.vert_properties)[:, :3], np.asarray(g.tri_verts).astype(int))
+    q = np.asarray(b.slice(2.0).to_polygons()[0], float)
+    n = np.maximum((np.linalg.norm(np.roll(q, -1, 0) - q, axis=1) / 0.2).astype(int), 1)
+    X = np.vstack([a + (c - a) * np.linspace(0, 1, k, endpoint=False)[:, None] for a, c, k in zip(q, np.roll(q, -1, 0), n)])
+    c, r = tiles.arc_in(X, np.random.default_rng(1), np.ptp(m.V, axis=0).max())
+    assert np.hypot(*c) < 0.05 and min(abs(r - 60), abs(r - 72)) < 0.05
+    f = tiles.arc_bar(b, m.V, *np.eye(3)[[2, 0, 1]], c, r, turned.outline)
+    assert f["type"] == "sweep" and [e["t"] for e in f["loops"][0].ents] == ["line"] * 6 and f["path"][0]["t"] == "arc"
+    H = verify.simulate([dict(f, op="new")], 1)[0]
+    assert (H - b).volume() + (b - H).volume() < 0.01 * b.volume()
 
 
 def test_faces_before_accuracy():
