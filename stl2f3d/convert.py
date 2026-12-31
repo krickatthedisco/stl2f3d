@@ -1133,20 +1133,20 @@ BUDGET = int(os.environ.get("STL2F3D_THINK") or 400)          # seconds for one 
 UNTIL = float("inf")                              # when the attempt that runs in this process will be cut off
 
 
-def timely(want):
+def timely(want, m):
     """No more time for one way of telling a part than is left for it: one that is cut off in the middle hands in nothing at all.
-    What it finds still has to be rounded and checked."""
-    return min(want, max(6.0, 0.8 * (UNTIL - time.time())))
+    What it finds still has to be rounded and checked, and with many triangles that takes long."""
+    return min(want, max(6.0, 0.75 * (UNTIL - time.time()) - 6e-4 * len(m.F)))
 
 
-SKINS = dict(relief=lambda r, m, tol, pick: relief.relief(r, m, tol, pick, timely(min(90, 0.35 * BUDGET))),
-             wing=lambda r, m, tol, pick: wings.wing(r, m, tol, pick, timely(min(300, 0.45 * BUDGET))),
-             shell=lambda r, m, tol, pick: shells.shell(r, m, tol, pick, timely(min(200, 0.33 * BUDGET))),
+SKINS = dict(relief=lambda r, m, tol, pick: relief.relief(r, m, tol, pick, timely(min(90, 0.35 * BUDGET), m)),
+             wing=lambda r, m, tol, pick: wings.wing(r, m, tol, pick, timely(min(300, 0.45 * BUDGET), m)),
+             shell=lambda r, m, tol, pick: shells.shell(r, m, tol, pick, timely(min(200, 0.33 * BUDGET), m)),
              blades=lambda r, m, tol, pick: blades.impeller(r, m, tol),
              rods=lambda r, m, tol, pick: rods.rods(r, m, tol),
-             hand=lambda r, m, tol, pick: hand.model(r, m, tol, pick, timely(min(300, 0.4 * BUDGET))),
-             hull=lambda r, m, tol, pick: tube_hull.tube_hull(r, m, tol, pick, timely(min(400, 0.48 * BUDGET))),
-             puzzle=lambda r, m, tol, pick: puzzle.model(r, m, tol, pick, timely(min(300, 0.35 * BUDGET, r.end - time.time())), r.pool),
+             hand=lambda r, m, tol, pick: hand.model(r, m, tol, pick, timely(min(300, 0.4 * BUDGET), m)),
+             hull=lambda r, m, tol, pick: tube_hull.tube_hull(r, m, tol, pick, timely(min(400, 0.48 * BUDGET), m)),
+             puzzle=lambda r, m, tol, pick: puzzle.model(r, m, tol, pick, timely(min(300, 0.35 * BUDGET, r.end - time.time()), m), r.pool),
              story=retell.outright)
 
 

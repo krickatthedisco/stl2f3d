@@ -57,6 +57,18 @@ def place(P, X):
     return np.r_[0, np.cumsum(n)][k] + t[r, k] * n[k], g[r, k]
 
 
+def beside(P, X, reach):
+    """Which of the points X may lie within reach of the closed outline P: all that do, and a few more. Much quicker than place()"""
+    from scipy.spatial import cKDTree
+    d = np.roll(P, -1, 0) - P
+    n = np.hypot(*d.T)
+    step = max(0.2, float(n.sum()) / 4000)
+    k = np.maximum(1, np.ceil(n / step)).astype(int)
+    i = np.repeat(np.arange(len(P)), k)
+    t = (np.arange(len(i)) - np.repeat(np.cumsum(k) - k, k) + 0.5) / k[i]
+    return np.isfinite(cKDTree(P[i] + t[:, None] * d[i]).query(X, distance_upper_bound=0.5 * step + reach + 1e-6)[0])
+
+
 def on_corners(P, X):
     """An outline through the corners X of the walls it was cut from: a cut between two uneven rims
     only meets the facets, the corners lie on the true curve."""
@@ -185,17 +197,19 @@ def plain(cs, err=3e-3, short=0.01):
 def sharpened(cs, m, a, u, v, lo, hi):
     """The outlines led through the part's own corners wherever they run along its walls."""
     import manifold3d as md
+    from scipy.spatial import cKDTree
     H = m.V @ a
     X = np.unique(np.round(m.V[(H > lo - 0.01) & (H < hi + 0.01)] @ np.c_[u, v], 5), axis=0)
     out = []
     for P in cs.to_polygons():
         P = np.asarray(P, float)
         if len(X):
-            s, off = place(P, X)
-            Y, s = X[off < 0.015], s[off < 0.015]
+            Z = X[beside(P, X, 0.015)]
+            s, off = place(P, Z) if len(Z) else (np.zeros(0), np.zeros(0))
+            Y, s = Z[off < 0.015], s[off < 0.015]
             a0, a1 = P - np.roll(P, 1, 0), np.roll(P, -1, 0) - P
             bend = np.abs(np.arctan2(a0[:, 0] * a1[:, 1] - a0[:, 1] * a1[:, 0], (a0 * a1).sum(1)))
-            free = np.min(np.hypot(*np.moveaxis(P[:, None] - Y[None], 2, 0)), axis=1, initial=9) > 0.05
+            free = cKDTree(Y).query(P)[0] > 0.05 if len(Y) else np.ones(len(P), bool)
             keep = free & (bend > np.radians(25))        # corners in the open air
             x0 = np.r_[0, np.cumsum(np.hypot(*a1.T))][:-1]
             Q = np.vstack([Y, P[keep]])[np.argsort(np.r_[s, x0[keep]])]

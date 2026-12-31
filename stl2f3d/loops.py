@@ -647,17 +647,26 @@ def thin(P, err, closed=False):
     dens = np.convolve(pad, np.ones(2 * k + 1) / (2 * k + 1), "valid")
     cum = np.r_[0, np.cumsum((dens[1:] + dens[:-1]) / 2)]
     m = 5 if closed else 4
+
+    def off(p, A, B):                             # how far these points are from the polyline
+        w = p[:, None] - A[None]
+        u = np.clip((w * B).sum(2) / np.maximum((B * B).sum(1), 1e-30), 0, 1)
+        return np.sqrt(((w - u[..., None] * B) ** 2).sum(2)).min(1)
+    worst = None
     while True:
         T = np.interp(np.linspace(0, cum[-1], m + (1 if closed else 0)), cum, t)
         Q = fx(T)
         Q[0], Q[-1] = P[0], P[-1]
         D = spline_curve(Q, 24, closed)
         A, B = D[:-1], np.diff(D, axis=0)
-        w = P[:, None] - A[None]
-        u = np.clip((w * B).sum(2) / np.maximum((B * B).sum(1), 1e-30), 0, 1)
-        d = np.sqrt(((w - u[..., None] * B) ** 2).sum(2)).min(1)
-        if d.max() < err or m >= min(n, 180):
+        # the points that were furthest off last time tell most of the time that it is not enough yet
+        if m >= min(n, 180):
             return Q
+        if worst is None or off(P[worst], A, B).max() < err:
+            d = off(P, A, B)
+            if d.max() < err:
+                return Q
+            worst = np.unique(np.r_[np.argsort(d)[-16:], np.arange(0, n, max(1, n // 16))])
         m += 1 if m < 40 else 6
 
 
