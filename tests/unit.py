@@ -605,6 +605,21 @@ def test_faces():
     assert n(block + M.cube((5.002, 20.004, 5)).translate((-.002, -.002, 4.99))) == 8
 
 
+def test_no_hole_is_missing():
+    """Two small holes in a large plate and a blind one from the side: a history without them gets them, a pin is none"""
+    from stl2f3d import bores
+    M = md.Manifold
+    plate = M.cube((80, 50, 6)) + M.cylinder(10, 4, 4, 48).translate((20, 25, 5))
+    b = plate - M.cylinder(8, 1, 1, 32).translate((60, 10, -1)) - M.cylinder(8, 1, 1, 32).translate((60, 40, -1)) - M.cylinder(12, 1.5, 1.5, 32).rotate((0, 90, 0)).translate((-1, 40, 3))
+    g = b.to_mesh64()
+    m = mesh.Mesh(np.asarray(g.vert_properties)[:, :3], np.asarray(g.tri_verts).astype(int))
+    F = [step("new", box(0, 0, 80, 50), 0, 6, "plate"), step("join", circle(4, 20, 25), 6, 9, "pin")]
+    G = bores.drill(F, m)
+    assert len(bores.bores(m)) == 3 and sorted(len(f["loops"]) for f in G[2:]) == [1, 2], [len(f["loops"]) for f in G]
+    H = verify.simulate(G, 1)[0]
+    assert (H - b).volume() + (b - H).volume() < 3 and not bores.lacking(bores.bores(m), H) and len(bores.drill(G, m)) == len(G)
+
+
 def test_bar_with_bent_ends():
     """An oval bar, bent at both ends and cut flat there: one profile led along line, arc, line, arc, line"""
     from stl2f3d import along

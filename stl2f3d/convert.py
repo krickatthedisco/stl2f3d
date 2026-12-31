@@ -7,7 +7,7 @@ import sys
 import tempfile
 import time
 import numpy as np
-from . import __version__, air, blades, constrain, curves, faces, hand, hardware, manner, numbers, puzzle, relief, retell, rings, rods, semantics, sharpen, shells, toothed, tube_hull, twins, unrounded, verify, wings
+from . import __version__, air, blades, bores, constrain, curves, faces, hand, hardware, manner, numbers, puzzle, relief, retell, rings, rods, semantics, sharpen, shells, toothed, tube_hull, twins, unrounded, verify, wings
 from .mesh import Mesh, load
 from .flush import flush
 from .recognize import SLACK, Recognizer
@@ -1507,6 +1507,8 @@ def _attempt(m, path, unit_name, max_angle, limit, R, warnings, mode, pick, tell
         if solid is not None and not solid.is_empty():
             feats = manner.bare(manner.halfway(feats, solid, r.tol), abs(m.volume), solid)
             feats = manner.marks(feats, m, solid, abs(m.volume), r.tol)
+    if r.bodies == 1 and not teeth:
+        feats = bores.drill(feats, m)             # no hole may be missing, however little of the surface it is
     feats = manner.as_holes(manner.in_order(feats, r.bodies), r.bodies)
     curves.lighter(feats)
     real_openings(feats, r.bodies)

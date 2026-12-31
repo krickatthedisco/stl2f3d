@@ -352,6 +352,27 @@ def matched(P, n=240):
     return c + r[:, None] * np.c_[np.cos(g), np.sin(g)]
 
 
+def fine(e, per=24, close=0.015, most=120):
+    """How many points one side of an outline needs so that the straight pieces between them stay this close to it"""
+    if e["t"] == "line":
+        return per
+    if e["t"] == "arc":
+        from .loops import arc_angles
+        turn, r = abs(arc_angles(e)[1]), e["r"]
+        need = turn / np.sqrt(8 * close / max(r, 1e-9))
+    elif e["t"] == "spline":
+        from .loops import spline_curve
+        P = np.asarray(spline_curve(np.asarray(e["pts"], float), 12, e.get("closed", False)))
+        d = np.diff(P, axis=0)
+        w = np.unwrap(np.arctan2(d[:, 1], d[:, 0]))
+        L = np.hypot(*d.T)
+        bend = np.abs(np.gradient(w)) / np.maximum(L, 1e-9)
+        need = L.sum() * np.sqrt(np.percentile(bend, 95) / (8 * close))
+    else:
+        return per
+    return int(np.clip(np.ceil(need), per, most))
+
+
 def in_step(loops, per=24):
     """The same number of points on every outline, matched the way a loft matches them: corner to
     corner where the outlines are built alike, else by direction from the centre."""
@@ -360,6 +381,8 @@ def in_step(loops, per=24):
     out = []
     if len(kinds[0]) > 1 and all(sorted(k) == sorted(kinds[0]) for k in kinds):
         first = None
+        same = max(max(fine(e, per) for e in q.ents) for q in loops)          # as many on all sides: which is which is only known below
+        count = [same if any(e["t"] != "line" for e in loops[0].ents) else per] * len(loops[0].ents)
         for q in loops:
             E = q.ents if q.area > 0 else None
             if E is None:
@@ -379,7 +402,7 @@ def in_step(loops, per=24):
             pts = []
             for i in range(len(E)):
                 e = E[(i + r) % len(E)]
-                t = np.linspace(0, 1, per, endpoint=False)[:, None]
+                t = np.linspace(0, 1, count[i], endpoint=False)[:, None]
                 if e["t"] == "line":
                     pts.append(e["a"] + t * (e["b"] - e["a"]))
                 elif e["t"] == "arc":

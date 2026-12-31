@@ -161,24 +161,83 @@ class Rails:
         for c, i in enumerate(self.run):
             _, at, L = self.B[i]
             x = self.S[:, c]
-            sides.append([at(np.linspace(a, a + (b - a) % L, 33)) for a, b in zip(x, np.roll(x, -1))])
+            sides.append([at(np.linspace(a, a + (b - a) % L, 129)) for a, b in zip(x, np.roll(x, -1))])
 
         def bow(q):
             d = q[-1] - q[0]
             return np.abs((q - q[0]) @ np.array([d[1], -d[0]])).max() / max(np.hypot(*d), 1e-9)
         curved = [np.percentile([bow(s[j]) for s in sides], 80) > max(0.05, 4e-4 * self.size) for j in range(K)]
+        some = [sides[k] for k in sorted({0, len(sides) // 2, len(sides) - 1})]
+        marks = [points([s[j] for s in some]) if curved[j] else None for j in range(K)]
         out = []
         for i, s in zip(self.run, sides):
             ents = []
             for j, q in enumerate(s):
                 if curved[j]:
-                    ents.append(dict(t="spline", a=q[0].copy(), b=q[-1].copy(), pts=q[::8].copy()))
+                    ents.append(dict(t="spline", a=q[0].copy(), b=q[-1].copy(), pts=q[marks[j]].copy(), full=q, marks=marks[j]))
                 else:
                     ents.append(dict(t="line", a=q[0].copy(), b=q[-1].copy()))
             w = Loop(ents, None)
-            w.raw = w.step = np.vstack([q[:-1] for q in s])        # as many points on every section, corner to corner
+            w.raw = w.step = np.vstack([q[:-1:4] for q in s])      # as many points on every section, corner to corner
             out.append((float(self.zs[i]), w))
         return out
+
+
+def points(curves, close=0.03, most=27):
+    """Which of its points a side needs so that a curve as Fusion draws it follows it in every section: closer together where it bends. The
+    same ones in all of them, or the loft twists. Five evenly spaced ones cut off whatever bends quickly"""
+    n = len(curves[0]) - 1
+    dense = np.zeros(n)
+    for q in curves:
+        d = np.diff(q, axis=0)
+        L = np.hypot(*d.T)
+        w = np.unwrap(np.arctan2(d[:, 1], d[:, 0]))
+        w = np.convolve(np.pad(w, 4, mode="edge"), np.ones(9) / 9, "valid")          # a step of a few hundredths is no bend
+        dense += L / L.sum() + 0.5 * np.sqrt(np.abs(np.gradient(w)) * L / L.sum())
+    c = np.r_[0, np.cumsum(dense)] / dense.sum()
+    at = [0, n // 4, n // 2, 3 * n // 4, n]
+    for k in (5, 7, 9, 11, 14, 17, 21, most):
+        at = np.unique(np.r_[0, np.round(np.interp(np.linspace(0, 1, k), c, np.arange(n + 1))).astype(int), n]).tolist()
+        if all(fitted(q, at, 2)[1] < close for q in curves):
+            break
+    return at
+
+
+def settled(q):
+    """The outline of a section with its curves laid as close as they go. That takes a moment, so only those get it that are drawn"""
+    for e in q.ents:
+        if e.get("marks") is not None:
+            e["pts"] = fitted(e.pop("full"), e.pop("marks"))[0]
+    return q
+
+
+def fitted(q, at, turns=3):
+    """The points of a spline that runs as close to all of q as it can, instead of exactly through a few of them and past the others
+    -> (points, largest distance)"""
+    from scipy.interpolate import CubicSpline
+    q, at = np.asarray(q, float), np.asarray(at)
+    P, n = q[at].copy(), len(q)
+    along = np.r_[0, np.cumsum(np.hypot(*np.diff(q, axis=0).T))]
+    off = 9e9
+    for turn in range(turns + 1):
+        s = np.r_[0, np.cumsum(np.sqrt(np.maximum(np.hypot(*np.diff(P, axis=0).T), 1e-12)))]          # as in loops.spline_curve
+        if turn == 0:
+            x = np.interp(along, along[at], s)
+        else:                                     # where on the curve each of them is nearest
+            t = np.linspace(0, s[-1], 16 * len(at))
+            C = CubicSpline(s, P, bc_type="not-a-knot" if len(P) > 3 else "natural")(t)
+            u, e = C[:-1], np.diff(C, axis=0)
+            f = np.clip(((q[:, None] - u) * e).sum(2) / np.maximum((e * e).sum(1), 1e-18), 0, 1)
+            D = np.hypot(*(u + f[..., None] * e - q[:, None]).transpose(2, 0, 1))
+            k = D.argmin(1)
+            off = float(D.min(1).max())
+            if turn == turns or off < 1e-3:
+                break
+            x = np.maximum.accumulate(t[k] + f[np.arange(n), k] * (t[k + 1] - t[k]))
+        B = CubicSpline(s, np.eye(len(at)), bc_type="not-a-knot" if len(P) > 3 else "natural")(x)
+        rest = q - B[:, [0, -1]] @ P[[0, -1]]     # the ends stay: there the next side begins
+        P[1:-1] = np.linalg.lstsq(B[:, 1:-1], rest, rcond=None)[0]
+    return P, off
 
 
 def smooth_part(z, M):
@@ -418,6 +477,8 @@ def fit(sections, plane, op, z0, z1, close, step=None):
     least = min(e for e, *_ in tried)
     off, pick, k = next(t for t in tried if t[0] <= max(close, 1.15 * least))
     S = [sections[k] for k in pick]
+    for _, q in S + [sections[1], sections[-2]]:
+        settled(q)
     at = [z0 if i == 0 else z1 if i == len(S) - 1 else S[i][0] for i in range(len(S))]
     ends = []
     for e, z in ((0, z0), (-1, z1)):              # the end sections were measured a little further in

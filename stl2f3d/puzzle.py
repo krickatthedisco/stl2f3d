@@ -333,7 +333,9 @@ class Puzzle(Tiles):
         s.price += [STEP + LINE * min(200, k) for k in n]
         s.n += [k + 1 for k in n]                 # one face for each side, and one at the end
         over = self.shade(s.d)
-        s.m += [sum(sides(p, over) for p in c.to_polygons()) + 1 for c in s.cs[old:]]
+        for c in s.cs[old:]:                      # a round hole leaves its wall and nothing else
+            k = [sides(p, over) for p in c.to_polygons()]
+            s.m.append(sum(k) + (max(k, default=0) > 1))
         s.A = A if s.A is None else np.vstack([s.A, A])
 
     def shade(self, d):
@@ -346,8 +348,10 @@ class Puzzle(Tiles):
 
     def cut_faces(self, group):
         """Faces that ready steps leave where they are cut out"""
-        n = 1
+        n = max((len(q.ents) for f in group for q in loops_of(f)), default=0) > 1
         for f in group:
+            if f["type"] == "hole":
+                n += len(f["points"]) * (1 + (f["kind"] != "simple") + (not f.get("through")))
             for q in loops_of(f):
                 P = q.polygon(0.02)
                 if f["type"] == "extrude":        # from the plane of its sketch into the directions of frame()
@@ -798,7 +802,7 @@ def finish_off(z, teller, feats, until):
                 before, after = (H - z.b).volume() + (z.b - H).volume(), (G - z.b).volume() + (z.b - G).volume()
                 if before - after < 0.5 * abs(H.volume() - G.volume()) or before - after < 2e-5 * z.b.volume():
                     continue                      # it does as much harm as good
-                n = 2 + sum(sides(q.polygon(0.02)) for q in loops_of(f)) if f["type"] != "hole" else 2 * len(f["points"])
+                n = 2 + sum(sides(q.polygon(0.02)) for q in loops_of(f)) if f["type"] != "hole" else len(f["points"])
                 if n > room:
                     continue
                 out.append(f)
