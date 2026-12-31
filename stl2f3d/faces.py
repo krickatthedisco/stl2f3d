@@ -120,10 +120,13 @@ def shape(m, made, solid, feats):
     key = (len(m.F), round(float(m.area.sum()), 6), round(float(m.volume), 6))
     if key not in _part:
         _part[key] = count(m)
-    first = next(f for f in feats if f["type"] not in ("fillet", "chamfer"))
-    try:
-        one = simulate([dict(first, body=0, op="new")], 1)[0]
-        share = float((one ^ solid).volume() / max(solid.volume(), 1e-9))
-    except (ValueError, RuntimeError, IndexError, KeyError):
-        share = 0.0
-    return dict(part=_part[key], made=count(made), edges=sum(len(f.get("edges", [])) for f in feats if f["type"] in ("fillet", "chamfer")), pieces=sum(f.get("op") in ("new", "join") and "of" not in f and not f.get("mark") for f in feats), first=round(share, 3))
+    adds = [f for f in feats if f.get("op") in ("new", "join") and "of" not in f and f["type"] not in ("fillet", "chamfer")]
+    shares = [0.0]
+    for f in adds[:12]:
+        try:
+            one = simulate([dict(f, body=0, op="new")], 1)[0]
+            shares.append(float((one ^ solid).volume() / max(solid.volume(), 1e-9)))
+        except (ValueError, RuntimeError, IndexError, KeyError):
+            shares.append(0.0)
+    share = shares[1] if len(shares) > 1 else 0.0
+    return dict(part=_part[key], made=count(made), edges=sum(len(f.get("edges", [])) for f in feats if f["type"] in ("fillet", "chamfer")), pieces=sum(f.get("op") in ("new", "join") and "of" not in f and not f.get("mark") for f in feats), first=round(share, 3), biggest=round(max(shares), 3))

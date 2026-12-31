@@ -336,7 +336,7 @@ class Puzzle(Tiles):
         _, one, which = np.unique(h, return_index=True, return_inverse=True)
         self.v = np.bincount(which.reshape(-1), self.w[use]) * (N / len(use))
         one = use[one]
-        self.t = self.T[one]
+        self.t, self.sizes = self.T[one], {}
         for s in self.sides:
             s.pack(one)
         self.R = np.array([q[1][one] for q in self.ready], np.float32).reshape(-1, len(one))
@@ -366,9 +366,27 @@ class Puzzle(Tiles):
         """About as many faces this line makes"""
         return float(sum(self.n[q[0][1]] if q[0][0] == "ready" else self.sides[q[0][0]].n[q[0][1]] for q in line))
 
+    def scrap(self, line):
+        """Points for a history that cannot begin with its biggest shape, because something is cut before that would harm it"""
+        adds = [(self.size(q), i) for i, q in enumerate(line) if q[1]]
+        if len(adds) < 2:
+            return 0.0
+        big, at = max(adds, key=lambda q: (q[0], -q[1]))
+        first = adds[0][0]
+        if not at or big < 1.15 * first:
+            return 0.0
+        harm = any(not q[1] and float(self.v[q[2] & line[at][2] & self.t].sum()) > 0.15 for q in line[:at])
+        return 1.5 + 4.0 * (big - first) / max(big, 1e-9) if harm else 0.0
+
+    def size(self, q):
+        """How much of the part a step fills"""
+        if q[0] not in self.sizes:
+            self.sizes[q[0]] = float(self.v[q[2] & self.t].sum())
+        return self.sizes[q[0]]
+
     def lost(self, line):
         S, seen, c, last = np.zeros(len(self.t), bool), set(), 0.0, None
-        c += self.over * max(0.0, self.faces(line) - self.budget) + max(0, sum(bool(q[1]) for q in line) - 5)
+        c += self.over * max(0.0, self.faces(line) - self.budget) + max(0, sum(bool(q[1]) for q in line) - 5) + self.scrap(line)
         for q in line:
             S, t = self.done(S, q), q[0]
             c += self.price(t)

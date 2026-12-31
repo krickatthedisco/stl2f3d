@@ -1079,7 +1079,7 @@ STEP = 0.1                                       # points for one step; what is 
 
 def absurd(rec):
     """Points for what nobody would draw: more faces than the part has, a part glued together from many pieces, a first step
-    that is only a scrap of it. Twice the faces cost as much as thirty percent of the surface. Too few are a sign as well:
+    that is only a scrap of it, or smaller than what is added later. Twice the faces cost as much as thirty percent of the surface. Too few are a sign as well:
     then something small is missing, which covers next to nothing of the surface. And where more than a tenth of the surface is
     off, it is another part, however tidy: there every percent counts twice."""
     f = rec.get("faces") or {}
@@ -1088,7 +1088,8 @@ def absurd(rec):
     more = f["made"] / (1.1 * f["part"] + 3)
     wrong = 100 * max(0.0, 0.9 - (rec.get("deviation") or {}).get("within", 0.0))
     less = (0.85 * f["part"] - 3) / max(1, f["made"] + f.get("edges", 0))
-    return round(wrong + 30 * float(np.log2(max(1.0, more))) + 15 * float(np.log2(max(1.0, less))) + 1.0 * max(0, f["pieces"] - 5) + 8 * max(0.0, 0.4 - f["first"]), 2)
+    return round(wrong + 30 * float(np.log2(max(1.0, more))) + 15 * float(np.log2(max(1.0, less))) + 1.0 * max(0, f["pieces"] - 5) + 8 * max(0.0, 0.4 - f["first"]) +
+                 12 * max(0.0, 0.85 * f.get("biggest", 0.0) - f["first"]), 2)
 
 
 def loss(within, steps, right, worst=9.0):
