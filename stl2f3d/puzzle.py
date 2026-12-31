@@ -18,7 +18,7 @@ import time
 import numpy as np
 from . import air, shells
 from .mesh import area2, frame
-from .faces import allowed, count as count_faces, sides
+from .faces import count as count_faces, sides
 from .retell import cost, drilled, loops_of, shadow, ways
 from .tiles import Tiles
 
@@ -75,7 +75,7 @@ class Puzzle(Tiles):
         self.w = np.r_[np.full(2 * count, 50.0 / count), np.full(len(loose), 40.0 / len(loose))]
         self.lo, self.hi = lo, hi
         self.sides, self.ready, self.known, self.shades = [], [], [], {}
-        self.budget = allowed(count_faces(m))
+        self.budget = max(6, count_faces(m))      # not what the rating allows: measured three times on 14 parts, that made it worse
         self.over, self.room, self.count = 30 / np.log(2) / self.budget, self.budget, {}
 
     def block(self):
