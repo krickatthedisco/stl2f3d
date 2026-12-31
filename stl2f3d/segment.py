@@ -1026,6 +1026,15 @@ def turned(m, regs, tol):
             out = (m.N[fs] * W[m.F[fs]].mean(1)).sum(1) @ m.area[fs]
             q.sign = 1 if out > 0 else -1
             new.append(q)
+        # A near-complete band may leave slivers outside the two rings.
+        # Keep their original surface and orientation when renumbering.
+        for k in odd:
+            src = regs[k]
+            rest = src.faces[~two[src.faces]]
+            if len(rest):
+                residual = Region(src.surf, rest)
+                residual.sign = src.sign
+                new.append(residual)
         dead |= set(odd)
     if not new:
         return regs

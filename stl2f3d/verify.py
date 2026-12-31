@@ -1,4 +1,5 @@
 """Closed-loop check: rebuild the recipe and measure it against the STL."""
+import os
 import numpy as np
 from .mesh import Mesh
 from .segment import basis, unit
@@ -19,7 +20,7 @@ def _exact(P, A, AB, AC):
     q = ((W - s[..., None] * AB - t[..., None] * AC) ** 2).sum(-1)
     e = np.minimum(np.minimum(edge(W, AB, d11), edge(W, AC, d22)), edge(W - AB, AC - AB, ((AC - AB) ** 2).sum(-1)))
     inside = (s >= 0) & (t >= 0) & (s + t <= 1)
-    thin = det < 1e-11 * d11 * d22                # a needle: the digits do not suffice for that, but they do for its normal
+    thin = (det < 1e-11 * d11 * d22) | (d11 == 0) | (d22 == 0)                # a needle: the digits do not suffice for that, but they do for its normal
     if np.any(thin):
         w, x, y = (np.broadcast_to(v, W.shape)[thin] for v in (W, AB, AC))
         n = np.cross(x, y)
@@ -111,7 +112,13 @@ def _search(P, net, who=None, out=None, cap=None):
                 own, k = own[ok], k[ok]
                 for a in range(0, len(own), 200000):
                     x, y = own[a:a + 200000], k[a:a + 200000]
-                    D = _exact(P[x], A[y], AB[y], AC[y])
+                    rows = P[x], A[y], AB[y], AC[y]
+                    D = None
+                    if len(x) >= 16384 and os.getenv("STL2F3D_OPENCL") == "1":
+                        from .opencl_distance import distances
+                        D = distances(*rows)
+                    if D is None:
+                        D = _exact(*rows)
                     at = np.r_[0, np.nonzero(np.diff(x))[0] + 1]
                     low = np.minimum.reduceat(D, at)
                     hit = np.nonzero(D == np.repeat(low, np.diff(np.r_[at, len(x)])))[0]

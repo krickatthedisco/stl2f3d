@@ -11,7 +11,7 @@ import adsk
 import adsk.core
 import adsk.fusion
 
-from . import builder, construct, panel
+from . import builder, construct, drill, panel
 
 HOME = os.path.join(os.path.expanduser("~"), ".stl2f3d")
 JOBS = os.path.join(HOME, "jobs")
@@ -71,7 +71,7 @@ class JobHandler(adsk.core.CustomEventHandler):
                 continue
             if job.get("run") not in stopped:
                 try:
-                    renew(construct, builder)
+                    renew(construct, drill, builder)
                     adsk.stl2f3d_job = path[:-len(".job.json")]
                     res = builder.build(job["recipe"], job.get("f3d"), job.get("mesh"), job.get("close", False))
                 except builder.Cancelled:
@@ -209,7 +209,7 @@ def run(context):
         os.makedirs(JOBS, exist_ok=True)
         adsk.stl2f3d_guarded = True                 # builds may now let events through
         tidy()
-        for m in (construct, builder, panel):
+        for m in (construct, drill, builder, panel):
             importlib.reload(m)
             read[m.__name__] = os.path.getmtime(m.__file__)
         a, ui = app(), app().userInterface

@@ -547,9 +547,10 @@ class Builder(construct.Construct):
         else:
             inp.setOneSideExtent(dist, side)
         self.limit(inp, f)
-        e = self.finish(f, ex.add(inp))
-        # a step that was made apart and combined ends in a Combine, which has no distance of its own
-        d = af.DistanceExtentDefinition.cast(e.extentOne) if hasattr(e, "extentOne") else None
+        e = ex.add(inp)
+        self.finish(f, e)
+        # A separate tool is consumed by Combine. Its extrusion owns the distance.
+        d = af.DistanceExtentDefinition.cast(e.extentOne)
         if d:
             self.param(f, d.distance, "depth" if f["op"] == "cut" else "height")
 
@@ -868,6 +869,9 @@ class Builder(construct.Construct):
             top = (R - r) / math.tan(math.radians(f["cs_angle"] / 2))
             rings.append(((R + r) / 2, top / 2))
         rings.append((r, (top + f["depth"]) / 2))
+        if not f.get("through") and 0 < f.get("tip_angle", 180) < 179.9:
+            tip = r / math.tan(math.radians(f["tip_angle"] / 2))
+            rings.append((r / 2, f["depth"] + tip / 2))
         out = []
         for p in f["points"]:
             for rad, h in rings:
@@ -918,18 +922,92 @@ class Builder(construct.Construct):
                     return self.finish(f, feat)
                 if feat:
                     feat.deleteMe()
+        if f["kind"] == "countersink" or (not f.get("through") and f.get("tip_angle", 180) < 179.9):
+            self.hole_as_revolves(f)
+            self.log.append("%s: made with revolved cuts (%s)" % (f["name"], why or "wrong side"))
+            return
         self.log.append("%s: made with circular cuts instead of a Hole feature (%s)" % (f["name"], why or "wrong side"))
         self.hole_as_cuts(f)
+
+    def dimension_drill(self, sk, vertices, profile, name):
+        """One dimension per distinct radius or depth, aligned points for shared levels."""
+        g, dims = sk.geometricConstraints, sk.sketchDimensions
+        o = af.DimensionOrientations
+        anchor = vertices[0]
+        a, b = anchor.geometry, vertices[1].geometry
+        if min(abs(b.x-a.x), abs(b.y-a.y)) > 1e-7:
+            self.free.append(name)
+            return
+        radial_x = abs(b.x-a.x) > abs(b.y-a.y)
+        anchor.isFixed = True
+        for column in (0, 1):
+            horizontal = radial_x == (column == 0)
+            orientation = o.HorizontalDimensionOrientation if horizontal else o.VerticalDimensionOrientation
+            align = g.addVerticalPoints if horizontal else g.addHorizontalPoints
+            levels = {profile[0][column]: anchor}
+            for vertex, coordinates in zip(vertices[1:], profile[1:]):
+                value = coordinates[column]
+                try:
+                    if value in levels:
+                        align(levels[value], vertex)
+                    else:
+                        q = vertex.geometry
+                        offset = .15 * (1 + len(levels))
+                        at = P3((a.x+q.x)/2, a.y-offset, 0) if horizontal else P3(a.x-offset, (a.y+q.y)/2, 0)
+                        dims.addDistanceDimension(anchor, vertex, orientation, at)
+                        levels[value] = vertex
+                except RuntimeError:
+                    # Fusion may have inferred the same alignment while joining the lines.
+                    pass
+        if not sk.isFullyConstrained:
+            self.free.append(name)
+
+    def hole_as_revolves(self, f):
+        """Cut the exact half-section around each bore axis, retaining pattern sources."""
+        from .drill import section
+        try:
+            profile = section(f)
+        except ValueError as exc:
+            raise Failed(str(exc)) from exc
+        d = f["dir"]
+        ref = [1, 0, 0] if abs(d[0]) < .9 else [0, 1, 0]
+        u = add(ref, d, -dot(ref, d))
+        length = math.sqrt(dot(u, u))
+        u = [x / length for x in u]
+        n = [u[1]*d[2]-u[2]*d[1], u[2]*d[0]-u[0]*d[2], u[0]*d[1]-u[1]*d[0]]
+        rv = self.root.features.revolveFeatures
+        group = []
+        for p in f["points"]:
+            pl = dict(o=p, u=u, v=d, n=n, offset=dot(n, p))
+            sk = self.root.sketches.addWithoutEdges(self.plane(pl, f["name"]))
+            sk.name = f["name"] + " section"
+            sk.isVisible = False
+            lines = sk.sketchCurves.sketchLines
+            pts = [sk.modelToSketchSpace(pt(add(add(p, u, r), d, z))) for r, z in profile]
+            first = edge = lines.addByTwoPoints(pts[0], pts[1])
+            vertices = [first.startSketchPoint, first.endSketchPoint]
+            for q in pts[2:]:
+                edge = lines.addByTwoPoints(edge.endSketchPoint, q)
+                vertices.append(edge.endSketchPoint)
+            axis = lines.addByTwoPoints(edge.endSketchPoint, first.startSketchPoint)
+            self.dimension_drill(sk, vertices, profile, sk.name)
+            if sk.profiles.count != 1:
+                raise Failed("Drill section did not close")
+            inp = rv.createInput(sk.profiles.item(0), axis, af.FeatureOperations.CutFeatureOperation)
+            inp.setAngleExtent(False, deg(360))
+            inp.participantBodies = self.parts(f)
+            feat = rv.add(inp)
+            if feat and not self.hole_ok(self.hole_probe(dict(f, points=[p]))):
+                feat.deleteMe()
+                raise Failed("Revolved cut missed the drill section")
+            group.append(self.finish(f, feat))
+        self.groups[f["id"]] = group
 
     def hole_as_cuts(self, f):
         """Last resort: concentric circles cut to their depths."""
         steps = [(f["diameter"], f["depth"])]
         if f["kind"] == "counterbore":
             steps.append((f["cb_diameter"], f["cb_depth"]))
-        elif f["kind"] == "countersink":
-            raise Failed("the countersink could not be placed")
-        if f.get("tip_angle", 180) < 179.9:
-            self.log.append("%s: made without the point of the drill" % f["name"])
         pl, group = f["plane"], []
         ex = self.root.features.extrudeFeatures
         for dia, depth in steps:
@@ -1172,7 +1250,7 @@ class Builder(construct.Construct):
             if abs(dot(p, f["plane"]["n"]) - f["plane"]["offset"]) > 0.01:
                 continue
             e, was = self.made[f["id"]], self.bulk(g)
-            if not hasattr(e, "extentOne"):
+            if not hasattr(e, "extentOne"):  # Combine has no editable extrusion extent.
                 continue
             try:
                 one = e.extentOne.distance.expression
@@ -1439,6 +1517,62 @@ class Builder(construct.Construct):
             return inp
         self.repeat(f, pf, make)
 
+    def replay_step(self, f, tl, before):
+        """Retry a failed boolean as an independent tool and a native combine."""
+        self.who = None
+        loose, count = len(self.free), len(self.order)
+        try:
+            getattr(self, f["type"])(f)
+            return
+        except (RuntimeError, Failed) as exc:
+            if not isinstance(exc, NoTarget):
+                if (f["type"] not in ("extrude", "loft") or f.get("op") not in ("join", "cut")
+                        or len(self.parts(f)) != 1 or len(self.order) != count
+                        or not any(key in str(exc) for key in ("ASM_EDGECOIN", "ASM_INCONS_VERT", "ASM_BAD_COIN", "ASM_BODY_VERTEX_CRUMBLE"))):
+                    raise
+            reason = str(exc).splitlines()[0][:100] if str(exc) else type(exc).__name__
+            clear = (f["type"] == "loft" and f.get("op") == "cut" and
+                     "ASM_BODY_VERTEX_CRUMBLE" in str(exc) and not f.get("rails"))
+        for k in range(tl.count-1, before-1, -1):
+            try:
+                tl.item(k).entity.deleteMe()
+            except (RuntimeError, AttributeError):
+                pass
+        if tl.count != before:
+            raise Failed("Could not roll back the failed step: " + reason)
+        del self.free[loose:]
+        if clear:
+            a, b = f["plane"], f["plane2"]
+            if (a["n"] == b["n"] and abs(b["offset"]-a["offset"]) >= .5
+                    and not f.get("on_face") and not f.get("closed")):
+                # Move the end sections clear of a coincident vertex. Keep the
+                # interior stations fixed and retain the original for Combine.
+                def shift(pl, delta):
+                    return dict(pl, offset=pl["offset"]+delta,
+                                o=[x+delta*n for x,n in zip(pl["o"],pl["n"])])
+                dz = .006 if b["offset"] > a["offset"] else -.006
+                retry = dict(f, plane=shift(a,-dz), plane2=shift(b,dz))
+                if "distance" in f:
+                    retry["distance"] = f["distance"]+.012
+                self.log.append("%s: retrying loft with 0.006 mm end clearance" % f["name"])
+                try:
+                    self.loft(retry)
+                    return
+                except (RuntimeError, Failed):
+                    if len(self.order) != count:
+                        raise
+                    for k in range(tl.count-1, before-1, -1):
+                        tl.item(k).entity.deleteMe()
+                    if tl.count != before:
+                        raise Failed("Could not roll back the extended loft")
+                    del self.free[loose:]
+        self.log.append("%s: retrying with a separate tool (%s)" % (f["name"], reason))
+        self.who = "apart"
+        try:
+            getattr(self, f["type"])(f)
+        finally:
+            self.who = None
+
     def run(self):
         failed = []
         self.who = None
@@ -1464,20 +1598,7 @@ class Builder(construct.Construct):
                 failed.append(dict(id=f["id"], name=f["name"], type=f["type"], trace="", error="left out, because the build took too long"))
                 continue
             try:
-                for self.who in (None, "apart"):
-                    try:
-                        getattr(self, f["type"])(f)
-                        break
-                    except NoTarget as e:
-                        if self.who == "apart":
-                            raise
-                        for k in range(tl.count - 1, before - 1, -1):
-                            try:
-                                tl.item(k).entity.deleteMe()
-                            except (RuntimeError, AttributeError):
-                                pass
-                        self.log.append("%s: tried again (%s)" % (f["name"], str(e)[:60]))
-                self.who = None
+                self.replay_step(f, tl, before)
                 if self.r.get("trace"):                 # for looking into a build that comes out wrong
                     mine = self.bodies.get(f.get("body"), [])
                     self.log.append("after %s: %d bodies in the design; body %s: %s" % (

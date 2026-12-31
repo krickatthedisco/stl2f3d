@@ -77,6 +77,26 @@ def test_distances():
     assert who.max() < len(m.F)
 
 
+def test_degenerate_edges():
+    # The nearest point is on the surviving edge, not necessarily its first endpoint.
+    a = np.zeros((3, 3))
+    p = np.tile([.5, 1., 0.], (3, 1))
+    ab = np.array([[1.,0,0], [0.,0,0], [0.,0,0]])
+    assert np.allclose(verify._exact(p, a, ab, ab[[1,0,2]]), [1., 1., np.sqrt(1.25)])
+
+
+def test_gpu_distance_parity():
+    if os.getenv("STL2F3D_OPENCL") != "1":
+        return
+    from stl2f3d.opencl_distance import distances
+    rows = np.random.default_rng(17).normal(size=(4, 50000, 3))
+    rows[3, :500] = rows[2, :500] + 1e-9 * rows[3, :500]
+    rows[3, 500:1000] = 0.
+    actual = distances(*rows)
+    if actual is not None:
+        np.testing.assert_allclose(actual, verify._exact(*rows), atol=1e-8, rtol=1e-8)
+
+
 def test_needle():
     """A point on a triangle that is a millionth of a hair wide"""
     one = lambda *v: np.array([v], float)
@@ -747,6 +767,238 @@ def test_coverage_budget():
     rank = lambda pool: by_coverage(pool, lambda b: b[1], lambda b: b[0], reverse=True)[0]
     assert rank(builds) == builds[2]
     assert rank(builds[::-1]) == builds[2]
+
+
+def test_bevel_end():
+    from scipy.spatial import ConvexHull
+    from stl2f3d.bevels import finish_bevels
+    # Extrusion with an inset front face. The diagonal corner is 2 mm wide.
+    outline = np.array([[0,0], [8,0], [10,2], [10,10], [0,10]], float)
+    inset = outline + [[.4,.4], [.4-.4*np.sqrt(2),.4], [-.4,.4*np.sqrt(2)-.4], [-.4,-.4], [.4,-.4]]
+    v = np.vstack([np.column_stack((q,np.full(len(q),z))) for q,z in
+                   [(inset,0), (outline,.4), (outline,6)]])
+    hull = ConvexHull(v)
+    f = hull.simplices.copy()
+    a,b,c = v[f].transpose(1,0,2)
+    rev = (np.cross(b-a,c-a)*hull.equations[:,:3]).sum(1) < 0
+    f[rev] = f[rev,::-1]
+    m = mesh.Mesh(v,f)
+    big = dict(type="chamfer", size=2., size2=2., edges=[dict(p=[10,0,3],check=[9,1,3])])
+    small = dict(type="chamfer", size=.4, size2=.4, edges=[])
+    finish_bevels(m,[small,big])
+    assert not small["edges"]
+    for _ in range(2):
+        finish_bevels(m,[big,small])
+    edge, = small["edges"]
+    assert np.allclose(edge["p"], [9,1,0])
+
+
+def test_split_bevel_strip():
+    from scipy.spatial import ConvexHull
+    from stl2f3d.bevels import strips
+    profile = np.array([[0.,0.], [4.,0.], [5.,1.], [5.,4.], [0.,4.]])
+    v = np.vstack([np.column_stack((profile, np.full(5, z))) for z in (0, 6)])
+    hull = ConvexHull(v)
+    f = hull.simplices.copy()
+    a,b,c = v[f].transpose(1,0,2)
+    rev = (np.cross(b-a,c-a)*hull.equations[:,:3]).sum(1) < 0
+    f[rev] = f[rev,::-1]
+    # Split every triangle at its centroid. Both support rails remain continuous.
+    ids = np.arange(len(f)) + len(v)
+    refined = np.vstack([np.column_stack((f[:,i], f[:,(i+1)%3], ids)) for i in range(3)])
+    vertices = np.vstack((v, v[f].mean(1)))
+    strip, = strips(mesh.Mesh(vertices,refined))
+    assert np.allclose(strip[0], [5.,0.,3.]) and abs(strip[2]-1) < 1e-7
+    assert not list(strips(mesh.Mesh(vertices,refined[:-1])))
+
+
+def test_flat_section_centroid():
+    from stl2f3d.skins import centre
+    assert np.allclose(centre(np.array([[0.,0.],[1.,1.],[2.,2.]])), [1,1])
+
+
+def test_opposed_bores():
+    from stl2f3d.recognize import group_holes
+    from stl2f3d.semantics import patterns
+
+    def pair(clear=lambda *args: True, **override):
+        first = dict(type="hole", kind="simple", diameter=3., depth=5., tip_angle=180.,
+                     through=True, through_all=True, points=[[0.,0.,5.]], dir=[0.,0.,-1.])
+        first.update(override)
+        other = dict(first, points=[[10.,0.,0.], [20.,0.,0.]], dir=[0.,0.,1.])
+        return group_holes([first, other], clear)
+
+    h, = patterns(pair())
+    assert h["points"] == [[0.,0.,5.], [10.,0.,5.], [20.,0.,5.]]
+    assert h["layout"]["kind"] == "grid"
+    assert len(pair(clear=lambda p, d, r: p[0] < 15)) == 2
+    assert len(pair(clear=None)) == 2
+    assert len(pair(kind="countersink", cs_diameter=6.)) == 2
+    assert len(pair(through=False, through_all=False)) == 2
+    assert len(pair(tip_angle=118.)) == 2
+
+
+def test_drill_sections():
+    import runpy
+    section = runpy.run_path(os.path.join(os.path.dirname(__file__), "..", "addin", "STL2F3D", "drill.py"))["section"]
+    hole = dict(kind="simple", diameter=4, depth=8, tip_angle=118)
+    apex = 8 + 2 / np.tan(np.radians(59))
+    assert np.allclose(section(hole), [(0,-.1), (2,-.1), (2,8), (0,apex)])
+    step = dict(hole, kind="counterbore", cb_diameter=8, cb_depth=3)
+    assert np.allclose(section(step)[2:], [(4,3), (2,3), (2,8), (0,apex)])
+    sink = dict(hole, kind="countersink", cs_diameter=8, cs_angle=90, through=True)
+    assert np.allclose(section(sink)[2:], [(4,0), (2,2), (2,8), (0,8)])
+    raises(ValueError, section, dict(step, cb_depth=9))
+    raises(ValueError, section, dict(sink, cs_angle=0))
+
+
+def test_split_bore():
+    from copy import deepcopy
+    from stl2f3d.facegraph import join_cylinder_patches, peel
+    from stl2f3d.recognize import Recognizer
+    from stl2f3d.segment import Segmenter
+
+    tool = md.Manifold.cylinder(12, 2, 2, 64).translate((5, 5, -1))
+    g = (CUBE - tool).to_mesh64()
+    m = mesh.Mesh(g.vert_properties[:, :3], g.tri_verts)
+    seg = Segmenter(m, 31, None)
+    regs = seg.run()
+    wall, = [i for i, r in enumerate(regs) if r.kind == "cyl"]
+    other = deepcopy(regs[wall])
+    other.surf.a *= -1
+    other.faces = np.flatnonzero((m.label == wall) & (m.V[m.F, 0].mean(1) < 5))
+    assert len(other.faces)
+    m.label[other.faces] = len(regs)
+    regs[wall].faces = np.flatnonzero(m.label == wall)
+    regs.append(other)
+    before = m.label.copy()
+    rec = Recognizer(m)
+    rec.tol = seg.tol
+    healed, features = peel(rec, m, regs)
+    h, = features
+    assert h["kind"] == "simple" and abs(h["diameter"] - 4) < .01
+    assert abs(healed.volume - 1000) < .01 and np.array_equal(before, m.label)
+    other.surf.c[0] += .2
+    assert join_cylinder_patches(m, regs) is m
+    other.surf.c[0] -= .2
+    other.sign = 1
+    assert join_cylinder_patches(m, regs) is m
+
+
+def test_face_graph():
+    from manifold3d import Manifold as Solid
+    from stl2f3d.mesh import Mesh
+    from stl2f3d.recognize import Recognizer
+    from stl2f3d.verify import simulate, compare
+
+    def check(solid, expected):
+        g = solid.to_mesh64()
+        m = Mesh(g.vert_properties[:, :3], g.tri_verts)
+        logs = []
+        rec = Recognizer(m, log=logs.append)
+        rec.graph_enabled = True
+        fs = rec.run()
+        actual = [s.split()[2] for s in logs if s.startswith('graph peel')]
+        print(actual, [f['type'] for f in fs])
+        assert sorted(actual) == sorted(expected)
+        rebuilt = simulate(fs,1)[0].to_mesh64()
+        result = compare(m, Mesh(rebuilt.vert_properties[:, :3],rebuilt.tri_verts))
+        assert result['max'] < .1, result
+
+    base = Solid.cube((30,25,8))
+    box = Solid.cube((6,5,5)).translate((9,7,5))
+    boss = Solid.cube((6,5,5)).translate((9,7,7))
+    bore = Solid.cylinder(12,2,2,64).translate((5,5,-1))
+    check(base, [])
+    check(base - box, ['cut'])
+    check(base + boss, ['join'])
+    check(base - bore - bore.translate((15,0,0)), ['simple','simple'])
+    check(base + boss - bore, ['simple','join'])
+    recess = Solid.cylinder(4, 3, 3, 64).translate((5,5,6))
+    taper = Solid.cylinder(2, 2, 4, 64).translate((5,5,7))
+    check(base - bore - recess, ['counterbore'])
+    check(base - bore - taper, ['countersink'])
+    check(base + recess, [])
+    check(base - bore.translate((0,0,4)), ['simple'])
+
+
+def test_opposed_pockets():
+    from stl2f3d.pockets import pockets, align_loft
+    def ring(points):
+        return dict(points=points, curves=[dict(t="line",a=i,b=(i+1)%len(points))
+                    for i in range(len(points))], constraints=[], dims=[])
+    square = [[1,1],[3,1],[3,3],[1,3]]
+    tool = ring(square)
+    base = ring([[0,0],[4,0],[4,4],[0,4]])
+    base["points"].extend(square[::-1])
+    base["curves"].extend(dict(t="line",a=4+i,b=4+(i+1)%4) for i in range(4))
+    def pad(s,z,h,op):
+        pl = dict(u=[1,0,0],v=[0,1,0],n=[0,0,1],o=[0,0,z],offset=z)
+        return dict(type="extrude",op=op,body=0,plane=pl,dir=1,distance=h,sketch=s)
+    fs = [pad(tool,2,5,"new"),pad(base,0,10,"join"),dict(type="fillet",edges=[dict(host=1)])]
+    got = pockets(fs)
+    assert [f["distance"] for f in got[:3]] == [10,2,3]
+    assert got[2]["dir"] == -1 and got[2]["plane"]["offset"] == 10
+    assert got[-1]["edges"][0]["host"] == 0 and len(base["points"]) == 8
+    assert pockets(fs+[dict(type="mirror",of=[1])])[-1]["of"] == [1]
+    base["points"][4] = [1.1,3]
+    assert pockets(fs) is fs
+    loft = dict(type="loft",sketch=tool,sketch2=ring([[2,1],*square[1:],square[0]]))
+    align_loft(loft)
+    assert np.allclose(loft["sketch2"]["points"],square)
+    loft["sketch2"] = ring([[2,1.05],*square[1:],square[0]])
+    align_loft(loft)
+    assert len(loft["sketch2"]["points"]) == 5
+
+
+def test_fillet_chains():
+    from stl2f3d.manner import limit_chains
+    def rim(*hosts):
+        return dict(type="fillet",size=1,edges=[dict(host=h) for h in hosts])
+    fs = [rim(1),dict(type="extrude"),rim(1),rim(2,1),rim(3)]
+    limit_chains(fs)
+    assert [bool(f.get("solo")) for f in fs] == [False,False,True,True,False]
+
+
+
+def test_opposed_drills():
+    from types import SimpleNamespace
+    from stl2f3d.seats import seats
+    theta = np.arange(16)*(-np.pi/8)
+    ring = np.c_[np.cos(theta),np.sin(theta)]
+    square = [[-4,-4],[4,-4],[4,4],[-4,4]]
+    edges = [dict(t="line",a=j,b=(j+1)%4 if j<4 else 4+(j-3)%16) for j in range(20)]
+    s = dict(points=square+ring.tolist(),curves=edges,constraints=[],dims=[])
+    def pad(z,h,sketch,op):
+        pl = dict(n=[0,0,1],u=[1,0,0],v=[0,1,0],o=[0,0,z],offset=z)
+        return dict(type="extrude",dir=1,distance=h,plane=pl,sketch=sketch,body=0,op=op)
+    fs = [pad(0,10,s,"new"),pad(3,4,dict(points=[[0,0]],curves=[dict(t="circle",r=1,c=0)]),"join"),
+          dict(type="chamfer",size=.5,size2=.5,edges=[dict(host=0,p=[1,0,z]) for z in (0,10)])]
+    tip = 3+1/np.tan(np.deg2rad(59))
+    half = np.vstack([np.c_[r*ring,np.full(16,z)] for r,z in [(1.5,0),(1,.5),(1,3)]]+[[0,0,tip]])
+    source = SimpleNamespace(V=half)
+    assert seats(fs,source) is fs
+    source.V = np.vstack((half,half*[1,1,-1]+[0,0,10]))
+    got = seats(fs,source)
+    assert len(got[0]["sketch"]["points"])==4 and len(s["points"])==20
+    assert all(f["kind"]=="countersink" and f["depth"]==3 for f in got[1:])
+    assert got[2]["dir"]==[0,0,-1] and got[2]["plane"]["offset"]==-10
+
+
+def test_relief_span():
+    from types import SimpleNamespace
+    from stl2f3d.seats import extend_slopes
+    plane = dict(n=[1,0,0],u=[0,1,0],v=[0,0,1],o=[3,0,0],offset=3)
+    sketch = dict(points=[[0,0],[2,2],[2,4],[0,6]],
+                  curves=[dict(t="line",a=j,b=(j+1)%4) for j in range(4)])
+    fs = [dict(type="extrude",op="cut",dir=1,distance=5,plane=plane,sketch=sketch)]
+    source = SimpleNamespace(N=np.array([[0,-1,1],[0,-1,-1]])/np.sqrt(2),
+        F=np.arange(6).reshape(2,3),V=np.array([[1,0,0],[9,0,0],[1,2,2],[1,0,6],[9,0,6],[9,2,4]]))
+    got = extend_slopes(fs,source)
+    assert got[0]["distance"]==8 and got[0]["plane"]["offset"]==1 and plane["offset"]==3
+    source.V[3,0]=2
+    assert extend_slopes(fs,source) is fs
+
 
 
 if __name__ == "__main__":

@@ -1516,6 +1516,15 @@ class Recognizer:
         if depth == 0:
             self.top = Mesh(m.V, m.F, m.label.copy()), list(regs)
         holes, rest = [], []
+        if depth == 0 and op == "join" and self.only is None and not tail and self.mode == "first" and getattr(self, "graph_enabled", False):
+            from .facegraph import peel
+            m, replay = peel(self, m, regs)
+            if replay:
+                self.graph_used = True
+            holes = [f for f in replay if f["type"] == "hole"]
+            restored = [f for f in replay if f["type"] != "hole"]
+        else:
+            restored = []
         for p in split(m, regs, op):
             self.pieces += 1
             fs = self.piece(p, depth)
@@ -1524,9 +1533,10 @@ class Recognizer:
             for f in fs:
                 (holes if f["type"] == "hole" or f.get("after") == "hole" else rest).append(f)
         if depth == 0:
+            rest += restored
             rest = semantics.patterns(semantics.ribs(semantics.shells(semantics.corner_rounds(rest))))
-            holes = semantics.patterns(group_holes(holes))
-        return rest + (holes if depth == 0 else group_holes(holes)) + tail
+            holes = semantics.patterns(group_holes(holes, self.clear))
+        return rest + (holes if depth == 0 else group_holes(holes, self.clear)) + tail
 
     def piece(self, p, depth):
         m = p.mesh
@@ -2515,7 +2525,7 @@ def blend_features(edges):
     return out
 
 
-def group_holes(feats):
+def group_holes(feats, clear=None):
     """Identical holes drilled from the same plane become one multi-point feature."""
     out, tail = [], []
     keys = ("kind", "diameter", "depth", "tip_angle", "through", "through_all", "cs_diameter", "cs_angle",
@@ -2528,13 +2538,35 @@ def group_holes(feats):
             else:
                 tail.append(f)
             continue
-        d, q = np.array(f["dir"]), np.array(f["points"][0])
+        d = np.array(f["dir"])
         for g in out:
             same = all(g.get(k) == f.get(k) or isinstance(f.get(k), float) and isinstance(g.get(k), float)
                        and abs(g[k] - f[k]) < 3e-3 for k in keys)
-            if same and np.array(g["dir"]) @ d > PAR and abs((np.array(g["points"][0]) - q) @ d) < 5e-3:
-                g["points"].append(f["points"][0])
-                break
+            if not same or f.get("body") != g.get("body"):
+                continue
+            axis = np.asarray(g["dir"])
+            points = np.asarray(f["points"])
+            opposite = axis @ d < -PAR
+            if opposite:
+                # A plain through bore has two equivalent mouths. Check the new exit
+                # against the original solid before extending a cut in reverse.
+                if (clear is None or f.get("kind") != "simple" or not f.get("through_all")
+                        or not f.get("through") or f.get("tip_angle", 180) != 180
+                        or any(k in h for h in (f, g) for k in ("thread", "tap", "cs_diameter", "cb_diameter"))):
+                    continue
+                points = points + d * f["depth"]
+            elif axis @ d <= PAR:
+                continue
+            if np.max(abs((points - g["points"][0]) @ axis)) >= .005:
+                continue
+            if opposite:
+                exits = points + axis * g["depth"]
+                if (np.max(np.linalg.norm(exits - f["points"], axis=1)) > .005 or
+                        not all(clear(p - .001 * axis, axis, g["diameter"] / 2) for p in exits)):
+                    continue
+            g["points"].extend(points.tolist())
+            g.pop("layout", None)
+            break
         else:
             out.append(f)
     return out + tail
