@@ -18,7 +18,7 @@ import time
 import numpy as np
 from . import air, shells
 from .mesh import area2, frame
-from .faces import count as count_faces, sides
+from .faces import allowed, count as count_faces, sides
 from .retell import cost, drilled, loops_of, shadow, ways
 from .tiles import Tiles
 
@@ -74,8 +74,9 @@ class Puzzle(Tiles):
             self.T = self.inside(self.b)
         self.w = np.r_[np.full(2 * count, 50.0 / count), np.full(len(loose), 40.0 / len(loose))]
         self.lo, self.hi = lo, hi
-        self.sides, self.ready, self.known, self.shades = [], [], [], {}
-        self.budget = max(6, count_faces(m))      # not what the rating allows: measured three times on 14 parts, that made it worse
+        self.sides, self.ready, self.known, self.shades, self.failed = [], [], [], {}, set()
+        n = count_faces(m)                        # with all that the rating allows for every third start: better on average, while the
+        self.budget = max(6, n) if seed % 3 else allowed(n)              # best results come from the tighter ones
         self.over, self.room, self.count = 30 / np.log(2) / self.budget, self.budget, {}
 
     def block(self):
@@ -592,12 +593,20 @@ class Puzzle(Tiles):
         self.others = [line for _, line in seen[1:4]]
         return seen[0]
 
+    def give_up(self):
+        """Steps that turned out not to be drawable are not offered again"""
+        for t in self.failed:
+            if t[0] != "ready":
+                self.sides[t[0]].price[t[1]] = 1e3
+        n, self.failed = len(self.failed), set()
+        return n
+
     # ------------------------------------------------------------- drawing
     def drawn(self, line, teller):
         """Features for this line, or None"""
-        rows = [("ready", self.ready[t[1]][3], add) if t[0] == "ready" else ((t[0], t[2], t[3]), self.sides[t[0]].cs[t[1]], add) for t, add, *_ in line]
+        rows = [("ready", self.ready[t[1]][3], add, t) if t[0] == "ready" else ((t[0], t[2], t[3]), self.sides[t[0]].cs[t[1]], add, t) for t, add, *_ in line]
         out = []
-        for key, c, add in rows:
+        for key, c, add, t in rows:
             op = "join" if add else "cut"
             if not out and not add:               # the body this was to be cut from could not be drawn
                 return None
@@ -617,6 +626,7 @@ class Puzzle(Tiles):
             fs = self.sketch(teller, c, s.d, float(s.levels[key[1]]), float(s.levels[key[2]]), op)
             if fs is None:                        # without it the rest means something else
                 trace("  could not draw", key, round(c.area(), 1))
+                self.failed.add(t)
                 return None
             out += self.nested(fs) if out else fs     # the first one has nothing about it that its cuts could spoil
         return out
@@ -727,6 +737,8 @@ def model(rec, m, tol, pick=0, patience=120, pool=()):
         feats = z.drawn(line, h.teller) if line else None
         for other in z.others if not feats else ():
             feats = feats or z.drawn(other, h.teller)
+        if not feats and z.give_up() and turn < 2:
+            continue
         if not feats or not any(f.get("op") == "join" for f in feats):
             break
         try:
