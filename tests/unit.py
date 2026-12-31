@@ -626,6 +626,23 @@ def test_bevel_along_a_curve():
     assert abs(cuts[0]["distance"] - 2.4) < 0.1 and r["deviation"]["within"] > 0.99
 
 
+def test_rounded_corner_is_one_curve():
+    """A chain of short lines that keeps bending the same way becomes one arc or one curve; corners and polygons stay as they are"""
+    from stl2f3d import bends
+    from stl2f3d.loops import Loop
+    ring = lambda P: Loop([dict(t="line", a=np.array(a, float), b=np.array(b, float)) for a, b in zip(P, P[1:] + P[:1])], None)
+    w = np.radians(np.linspace(0, 90, 13))
+    box = lambda a, b: ring([(0, 0), (30, 0)] + [(20 + a * np.cos(t), 10 + b * np.sin(t)) for t in w] + [(0, 10 + b)])
+    for a, b, kind in ((10, 10, "arc"), (10, 8, "spline")):      # an ellipse is what a rounding looks like from the side
+        q = bends.rounded(box(a, b))
+        assert [e["t"] for e in q.ents].count("line") == 4 and [e["t"] for e in q.ents].count(kind) == 1, [e["t"] for e in q.ents]
+        assert abs(abs(q.area) - (300 + 20 * b + np.pi * a * b / 4)) < 0.6
+    gon = lambda n, r=20: ring([(r * np.cos(t), r * np.sin(t)) for t in 2 * np.pi * np.arange(n) / n])
+    assert bends.rounded(gon(12)) is None and bends.rounded(gon(6)) is None
+    notched = ring([(0, 0), (40, 0), (40, 10), (30, 14), (22, 20), (16, 28), (12, 38), (0, 38)])       # a facetted slope somebody drew
+    assert bends.rounded(notched) is None
+
+
 def test_no_hole_is_missing():
     """Two small holes in a large plate and a blind one from the side: a history without them gets them, a pin is none"""
     from stl2f3d import bores

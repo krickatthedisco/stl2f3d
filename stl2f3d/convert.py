@@ -7,7 +7,7 @@ import sys
 import tempfile
 import time
 import numpy as np
-from . import __version__, air, blades, bores, constrain, curves, faces, hand, hardware, manner, numbers, puzzle, relief, retell, rings, rods, semantics, sharpen, shells, toothed, tube_hull, twins, unrounded, verify, wings
+from . import __version__, air, bends, blades, bores, constrain, curves, faces, hand, hardware, manner, numbers, puzzle, relief, retell, rings, rods, semantics, sharpen, shells, toothed, tube_hull, twins, unrounded, verify, wings
 from .mesh import Mesh, load
 from .flush import flush
 from .recognize import SLACK, Recognizer
@@ -1527,6 +1527,8 @@ def _attempt(m, path, unit_name, max_angle, limit, R, warnings, mode, pick, tell
     if not any(f.get("op") in ("new", "join") for f in feats):
         return None                               # nothing but cuts: no body to begin with
     feats = from_a_body(feats)
+    if not teeth and not any(f["type"] in ("fillet", "chamfer") for f in feats):      # those know their curves by number
+        feats = bends.smooth(feats)[0]
     if r.bodies == 1:
         solid = air.solid_of(m)
         if solid is not None and not solid.is_empty():
