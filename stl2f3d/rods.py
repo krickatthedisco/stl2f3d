@@ -81,7 +81,9 @@ def middles(rim, r):
     if len(Q) > 60000:
         return None
     tree, P, D, W = cKDTree(Q), [], [], []
-    for q, near in zip(Q, tree.query_ball_point(Q, 0.4 * r)):
+    # all of them are neighbours, but not each has to be asked: a dozen or more point at the same middle
+    ask = Q[::max(1, len(Q) // 5000)]
+    for near in tree.query_ball_point(ask, 0.4 * r):
         if len(near) < 8:
             continue
         M = N[near]
