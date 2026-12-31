@@ -548,7 +548,8 @@ class Builder(construct.Construct):
             inp.setOneSideExtent(dist, side)
         self.limit(inp, f)
         e = self.finish(f, ex.add(inp))
-        d = af.DistanceExtentDefinition.cast(e.extentOne)
+        # a step that was made apart and combined ends in a Combine, which has no distance of its own
+        d = af.DistanceExtentDefinition.cast(e.extentOne) if hasattr(e, "extentOne") else None
         if d:
             self.param(f, d.distance, "depth" if f["op"] == "cut" else "height")
 
@@ -1171,6 +1172,8 @@ class Builder(construct.Construct):
             if abs(dot(p, f["plane"]["n"]) - f["plane"]["offset"]) > 0.01:
                 continue
             e, was = self.made[f["id"]], self.bulk(g)
+            if not hasattr(e, "extentOne"):
+                continue
             try:
                 one = e.extentOne.distance.expression
                 e.timelineObject.rollTo(True)
