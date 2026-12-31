@@ -127,6 +127,19 @@ class FaceGraph:
                     break
 
 
+def on_a_seat(graph,regs,rims):
+    """A bore that ends on the floor of a wider one round the same axis is half of a counterbore.
+    The wider one has no flat mouth here, or the two would have matched together: leave both to the search."""
+    for host,wall,_ in rims:
+        a=regs[wall].surf
+        around=[regs[i] for i in set(graph.neighbors[host])-{wall}]
+        if around and graph.kind[wall]=='cyl' and all(
+                r.kind=='cyl' and r.sign<0 and r.surf.r>a.r and abs(r.surf.a@a.a)>.999999
+                and np.linalg.norm(np.cross(r.surf.c-a.c,a.a))<.01 for r in around):
+            return True
+    return False
+
+
 def peel(rec,m,regs):
     from .recognize import Builder, Piece, Region, coaxial
     original = m
@@ -137,7 +150,7 @@ def peel(rec,m,regs):
         graph=FaceGraph(m,regs)
         for path,rims in sorted(graph.templates(),key=lambda x:-len(x[0]))+graph.prisms:
             mask=np.isin(m.label,path)
-            if mask.all():
+            if mask.all() or rims[0][1]!=-1 and on_a_seat(graph,regs,rims):
                 continue
             plug=Builder(m,np.flatnonzero(mask))
             local=list(regs)

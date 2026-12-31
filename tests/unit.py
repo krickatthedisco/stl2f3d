@@ -920,6 +920,9 @@ def test_face_graph():
     check(base - bore - taper, ['countersink'])
     check(base + recess, [])
     check(base - bore.translate((0,0,4)), ['simple'])
+    # a recess whose mouth climbs a wall has no flat rim: its bore is not taken away alone
+    wall = Solid.cube((4,25,20))
+    check(base + wall - bore - Solid.cylinder(30, 3, 3, 64).translate((5,5,5)), [])
 
 
 def test_opposed_pockets():
