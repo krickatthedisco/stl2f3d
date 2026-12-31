@@ -1,7 +1,7 @@
 """How a history is told: the order of the steps, and what is drawn in which sketch.
 
-The order is the one Autodesk teaches: the main solid first, then what is added to it, then pockets and holes, fillets and
-chamfers at the end. How accurate a history is always comes first; what is here may not change the shape."""
+The order is a person's: the biggest shape first, then what is added to it, large before small, then what is cut out, holes, and the
+edges at the end. What is here may not change the shape."""
 import numpy as np
 
 from .loops import Loop, rot

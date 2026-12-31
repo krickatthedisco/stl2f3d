@@ -322,7 +322,7 @@ The two halves talk through a job folder, `%USERPROFILE%\.stl2f3d`. Nothing is s
   each against the mesh and keeps the simplest one that fits.
 - The right faces come first. The faces of the part and of what was rebuilt are counted the same way (`faces.py`), and a history with
   twice as many faces has to fit thirty percent more of the surface to win. A part glued together from many pieces and a first step
-  that is only a scrap of it count against a history as well. After that accuracy decides, and between histories that are equally
+  that is only a scrap of it count against a history as well, and where more than a tenth of the surface is off, every percent counts twice. After that accuracy decides, and between histories that are equally
   good, to within 0.3 points, the shorter one.
 - The order is a person's: the biggest shape, what is added to it, large before small, then what is cut out, holes, and the edges
   at the end. A step only changes places where the part stays the same. If Fusion refuses an edge at the end, the program tries it earlier.
