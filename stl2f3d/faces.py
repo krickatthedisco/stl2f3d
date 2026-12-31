@@ -179,4 +179,5 @@ def shape(m, made, solid, feats):
         except (ValueError, RuntimeError, IndexError, KeyError):
             shares.append(0.0)
     share = shares[1] if len(shares) > 1 else 0.0
-    return dict(part=_part[key], made=count(made, solid), edges=sum(len(f.get("edges", [])) for f in feats if f["type"] in ("fillet", "chamfer")), pieces=sum(f.get("op") in ("new", "join") and "of" not in f and not f.get("mark") for f in feats), first=round(share, 3), biggest=round(max(shares), 3))
+    real = count(made, solid)
+    return dict(part=_part[key], made=real, films=max(0, count(made) - real), edges=sum(len(f.get("edges", [])) for f in feats if f["type"] in ("fillet", "chamfer")), pieces=sum(f.get("op") in ("new", "join") and "of" not in f and not f.get("mark") for f in feats), first=round(share, 3), biggest=round(max(shares), 3))

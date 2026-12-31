@@ -693,6 +693,14 @@ class Tiles:
 
         return made
 
+    def add_rods(self, deadline):
+        """Round bars and tubes that run through the part, bends and all: one sweep each"""
+        from . import rods
+        if not rods.some(self.m):
+            return 0
+        found = [f for f in rods.loose(self.m, deadline) if self.register_tool(f, deadline + 2)]
+        return len(found)
+
     def add_arc_bars(self, deadline):
         """A bar that keeps its section all along an arc: one outline and one sweep, instead of a slab for every change of it"""
         import manifold3d as md
@@ -1351,11 +1359,12 @@ class Tiles:
             ("plates", self.add_plate_lofts, 0.22),
             ("bores", self.add_nozzle_bores, 0.14),
             ("bars", self.add_arc_bars, 0.08),
+            ("rods", self.add_rods, 0.12),
             ("slabs", self.add_slanted_slabs, 0.08),
-            ("webs", self.add_webs, 0.14),
+            ("webs", self.add_webs, 0.10),
             ("drafts", self.add_drafts, 0.10),
             ("revolves", self.add_local_revolves, 0.10),
-            ("lofts", self.add_section_lofts, 0.14),
+            ("lofts", self.add_section_lofts, 0.12),
         ]
 
         counts = {}
@@ -1368,8 +1377,10 @@ class Tiles:
                 deadline = begun + allocation * (end - begun)
                 if name in ("plates", "bores"):   # they make the body and its openings: they get their time even if others were slow
                     deadline = max(deadline, min(time.time() + 4.0, self.until - 5.0))
+                if name == "rods":                # slow, but where there are any, nothing else can make them
+                    deadline = max(deadline, min(time.time() + 12.0, self.until - 15.0))
 
-                if time.time() >= end and name not in ("plates", "bores"):
+                if time.time() >= end and name not in ("plates", "bores", "rods"):
                     break
 
                 if time.time() >= deadline:

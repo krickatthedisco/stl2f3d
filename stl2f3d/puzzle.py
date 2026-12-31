@@ -49,6 +49,30 @@ class Side:
         self.now = self.A[:, one][:, self.order].astype(np.float32)
 
 
+def along_walls(m, least=0.35):
+    """Directions most of the walls run in, whatever the ends are like: a tilted bar has no flat face that would tell"""
+    X = m.V[m.F].mean(1)
+    X = X - np.average(X, axis=0, weights=m.area)
+    _, axes = np.linalg.eigh((X * m.area[:, None]).T @ X)
+    out = []
+    for d in axes.T[::-1]:
+        near = 0.35
+        for _ in range(40):                       # the direction as square as can be to as many normals as can be
+            c = np.abs(m.N @ d)
+            w = m.area * (c < near) / np.maximum(c, 1e-4)
+            if w.sum() <= 0:
+                break
+            new = np.linalg.eigh((m.N * w[:, None]).T @ m.N)[1][:, 0]
+            new = new * np.sign(new @ d or 1)
+            still, d, near = np.abs(new - d).max() < 1e-9, new, max(0.03, 0.8 * near)
+            if still and near <= 0.03:
+                break
+        share = m.area[np.abs(m.N @ d) < 0.004].sum() / m.area.sum()
+        if share > least and not any(abs(d @ q) > 1 - 1e-7 for q in out):
+            out.append(d * np.sign(d[np.abs(d).argmax()]))
+    return out
+
+
 class Puzzle(Tiles):
     def __init__(self, m, until, tol, seed=0, count=9000):
         from .verify import chord_error
@@ -94,7 +118,7 @@ class Puzzle(Tiles):
         import manifold3d as md
         m = self.m
         ds = [d for d in np.eye(3)]
-        for d in ways(m, 9) + self.leaning():
+        for d in along_walls(m) + ways(m, 9) + self.leaning():
             if not any(abs(d @ q) > 1 - 1e-7 for q in ds):
                 ds.append(d)
         for d in ds:

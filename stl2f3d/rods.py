@@ -469,6 +469,76 @@ def likely(m):
     return r is not None and 0.72 * r < thick < 1.02 * r
 
 
+def swept(m, rim, lines, r):
+    """The sweeps along the middle lines of round bars -> (features, the straight ones)"""
+    lines = [centred(rim, Q, r) for Q in lines]
+    straight, feats = [], []
+    sweep = lambda path: feats.append(dict(type="sweep", op="join", diameter=round(2 * r, 4), path=path, body=0))
+    for Q in lines:
+        Q = steady(steady(Q, r)[::-1], r)[::-1]
+        Q = np.vstack([longer(m, Q[0], unit(Q[0] - Q[min(3, len(Q) - 1)]), r), Q, longer(m, Q[-1], unit(Q[-1] - Q[-min(4, len(Q))]), r)])
+        o = Q.mean(0)
+        _, _, Vt = np.linalg.svd(Q - o, full_matrices=False)
+        side, up = np.abs((Q - o) @ Vt[1]).max(), np.abs((Q - o) @ Vt[2]).max()
+        if max(side, up) < 0.03:
+            t = (Q - o) @ Vt[0]
+            straight.append(Run(o + t.min() * Vt[0], o + t.max() * Vt[0], []))
+            continue
+        Q = Q[np.r_[True, np.linalg.norm(np.diff(Q, axis=0), axis=1) > 0.05 * r]]
+        if up < 0.04 + 0.04 * r:              # nobody bends a bar out of its plane by a hair
+            sweep(round_the_corner(skins.flat_path(Q, Vt[2], 0.02, r), r))
+        else:
+            sweep(cornered(Q, r) or [dict(t="spline", pts=skins.few_points(Q, 0.03 + 0.005 * r).tolist())])
+    for p in chains(straight, r):
+        sweep(drawn(p, r))
+    return feats, straight
+
+
+def some(m, share=0.3):
+    """Is enough of the surface round and bulging for a bar to be worth looking for?"""
+    tw = m.twin
+    h = np.nonzero((tw >= 0) & (np.arange(len(tw)) < tw))[0]
+    f, g = h // 3, tw[h] // 3
+    c = (m.N[f] * m.N[g]).sum(1)
+    X = m.V[m.F].mean(1)
+    keep = (((X[g] - X[f]) * m.N[f]).sum(1) < 0) & (c < np.cos(np.radians(1.5))) & (c > np.cos(np.radians(46)))
+    on = np.zeros(len(m.F), bool)
+    on[f[keep]], on[g[keep]] = True, True
+    on &= m.area < 0.02 * m.area.sum()            # not the flat faces that only end at a rounding
+    return m.area[on].sum() > share * m.area.sum()
+
+
+def loose(m, until, most=12):
+    """Round bars that are only a part of the part: every sweep that lies in it nearly everywhere, the longest first"""
+    from .verify import simulate
+    out, rim, b = [], rims(m), air.solid_of(m)
+    if rim is None or not len(rim[4]):
+        return out
+    for r in radius(m, rim[4], rim[2]):
+        lines = None
+        for turn in range(3):
+            if time.time() > until:
+                return out
+            C = middles(rim, r)
+            got = [smooth(Q) for Q in trace_lines(C, r)] if C is not None else []
+            if not got or len(got) > 60:
+                break
+            lines, before = got, r
+            r = neat(wall(rim, lines, r)) if turn < 2 else r
+            if abs(r - before) < 5e-4 * r:
+                break
+        for f in swept(m, rim, lines, r)[0] if lines else ():
+            if reach(f) < 4 * r or time.time() > until:
+                continue
+            try:
+                q = simulate([dict(f, op="new")], 1)[0]
+            except (ValueError, RuntimeError, IndexError):
+                continue
+            if not q.is_empty() and (q - b).volume() < 0.12 * q.volume():
+                out.append((q.volume(), f))
+    return [f for _, f in sorted(out, key=lambda x: -x[0])[:most]]
+
+
 def rods(rec, m, tol, patience=120, bare=False):
     """A complete history for a part made of round rods, or None."""
     until, best = time.time() + patience, None
@@ -487,26 +557,7 @@ def rods(rec, m, tol, patience=120, bare=False):
                 break
         if not lines:
             continue
-        lines = [centred(rim, Q, r) for Q in lines]
-        straight, feats = [], []
-        sweep = lambda path: feats.append(dict(type="sweep", op="join", diameter=round(2 * r, 4), path=path, body=0))
-        for Q in lines:
-            Q = steady(steady(Q, r)[::-1], r)[::-1]
-            Q = np.vstack([longer(m, Q[0], unit(Q[0] - Q[min(3, len(Q) - 1)]), r), Q, longer(m, Q[-1], unit(Q[-1] - Q[-min(4, len(Q))]), r)])
-            o = Q.mean(0)
-            _, _, Vt = np.linalg.svd(Q - o, full_matrices=False)
-            side, up = np.abs((Q - o) @ Vt[1]).max(), np.abs((Q - o) @ Vt[2]).max()
-            if max(side, up) < 0.03:
-                t = (Q - o) @ Vt[0]
-                straight.append(Run(o + t.min() * Vt[0], o + t.max() * Vt[0], []))
-                continue
-            Q = Q[np.r_[True, np.linalg.norm(np.diff(Q, axis=0), axis=1) > 0.05 * r]]
-            if up < 0.04 + 0.04 * r:              # nobody bends a bar out of its plane by a hair
-                sweep(round_the_corner(skins.flat_path(Q, Vt[2], 0.02, r), r))
-            else:
-                sweep(cornered(Q, r) or [dict(t="spline", pts=skins.few_points(Q, 0.03 + 0.005 * r).tolist())])
-        for p in chains(straight, r):
-            sweep(drawn(p, r))
+        feats, straight = swept(m, rim, lines, r)
         for f in feats:
             trace("  rod", round(r, 3), [(q["t"], round(q.get("r", 0), 2)) for q in f["path"]])
         feats, H, miss = weed(sorted(feats, key=lambda f: -reach(f)), b, until)
