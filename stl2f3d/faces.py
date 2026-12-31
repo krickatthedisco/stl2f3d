@@ -8,6 +8,24 @@ FLAT, SMOOTH, ALIKE = np.cos(np.radians(0.4)), np.cos(np.radians(24)), 2.6
 HAIR = 0.03                                       # mm: steps between walls that are meant to be one
 
 
+def across(m, patch, N, of, along, turns=24):
+    """Extent of the flat pieces `of`, in their own planes and square to the directions `along`"""
+    k = len(N)
+    u = np.cross(N, np.eye(3)[np.abs(N).argmin(1)])
+    u /= np.maximum(np.linalg.norm(u, axis=1), 1e-12)[:, None]
+    v = np.cross(N, u)
+    X, own = m.V[m.F.ravel()], np.repeat(patch, 3)
+    x, y = np.einsum("ij,ij->i", X, u[own]), np.einsum("ij,ij->i", X, v[own])
+    order = np.argsort(own, kind="stable")
+    start = np.searchsorted(own[order], np.arange(k))
+    w = np.arange(turns) * np.pi / turns
+    x, y = x[order], y[order]
+    span = np.stack([np.maximum.reduceat(x * np.cos(t) + y * np.sin(t), start) - np.minimum.reduceat(x * np.cos(t) + y * np.sin(t), start) for t in w], 1)
+    side = np.cross(N[of], along)
+    t = np.arctan2(np.einsum("ij,ij->i", side, v[of]), np.einsum("ij,ij->i", side, u[of])) % np.pi
+    return span[of, np.round(t / np.pi * turns).astype(int) % turns]
+
+
 def label(m, hair=HAIR):
     """Number of the face each triangle belongs to; -1 for strips so thin that they only come from walls that overlap by a hair"""
     from scipy.sparse import coo_matrix
@@ -55,16 +73,22 @@ def label(m, hair=HAIR):
     pair, at = np.unique(p.astype(np.int64) * k + q, return_inverse=True)
     level = np.zeros(len(pair))
     np.maximum.at(level, at, dot)
-    long = np.maximum(np.bincount(at, weights=long), 1e-12)
     p, q = pair // k, pair % k
-    wide, small = np.maximum(size[p], size[q]) / long, np.minimum(size[p], size[q]) / long
-    same = (level > FLAT) | (wide < ALIKE * np.maximum(small, 1e-12))
+    # how wide each of the two is, square to the edge between them: a hole may cut a strip short, not make it narrower
+    along = np.cross(N[p], N[q])
+    a, b = across(m, patch, N, p, along), across(m, patch, N, q, along)
+    same = (level > FLAT) | (np.maximum(a, b) < ALIKE * np.maximum(np.minimum(a, b), 1e-12))
     first = group(p[same], q[same], k)
     # what bends hangs together, whatever the shape of its facets
     area = np.bincount(first, weights=size)
     spread = np.zeros(len(area), bool)            # more than one direction in it
     spread[first[p[same & (level <= FLAT)]]] = True
-    round_ = spread | (area < 3e-4 * area.sum())
+    lone = np.bincount(patch, minlength=k) == 1   # a triangle on its own that runs smoothly into others is no flat face
+    bent = np.zeros(k, bool)
+    bent[p], bent[q] = True, True
+    alone = np.zeros(len(area), bool)
+    alone[first[lone & bent]] = True
+    round_ = spread | alone | (area < 1.2e-3 * area.sum())      # chosen on 64 parts whose CAD model tells the true number: 8% off on average
     i, j = first[p], first[q]
     more = round_[i] & round_[j]
     face = group(i[more], j[more], len(area))[first]

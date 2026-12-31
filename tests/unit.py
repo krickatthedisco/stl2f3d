@@ -598,6 +598,9 @@ def test_faces():
     block, pin = M.cube((30, 20, 5)), M.cylinder(5, 4, 4, 64)
     slot = M.extrude(md.CrossSection.square((20, 6)).offset(3, md.JoinType.Round, 2, 64), 4)
     assert [n(block), n(pin), n(block - pin.translate((10, 10, 0))), n(slot), n(M.sphere(5, 48))] == [6, 3, 7, 10, 1]
+    # a hole that breaks through a round wall cuts its strips into odd pieces: still two walls, two ends and the hole on both sides
+    tube = M.cylinder(60, 20, 20, 72) - M.cylinder(62, 14, 14, 60).translate((0, 0, -1)) - M.cylinder(80, 5, 5, 40, True).rotate((0, 90, 0)).translate((0, 0, 33))
+    assert n(tube) == 6
     # walls that overlap by a hair, as simulated steps do, are still one face
     assert n(block + M.cube((5.002, 20.004, 5)).translate((-.002, -.002, 4.99))) == 8
 
