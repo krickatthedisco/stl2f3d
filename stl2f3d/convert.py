@@ -738,9 +738,13 @@ def together(recs, m, bodies, weight):
     D = [r["deviation"] or dict(max=9e9, mean=9.0, within=0.0, spots=[], volume=0) for r in recs]
     w = np.array(weight) / max(sum(weight), float(m.area.sum()))        # a body that is missing is wrong all over
     dev = dict(max=max(d["max"] for d in D), mean=round(float(w @ [d["mean"] for d in D]), 5), within=round(float(w @ [d["within"] for d in D]), 4),
-               limit=D[0].get("limit"), spots=[q for d in D for q in d["spots"]][:8], volume=round(sum(d.get("volume", 0) for d in D), 3))
+               limit=D[0].get("limit"), spots=[q for d in D for q in d["spots"]][:8], volume=round(sum(d.get("volume", 0) for d in D), 3),
+               absurd=round(float(w @ [d.get("absurd", 0.0) for d in D]), 2))
     first = recs[0]
-    return dict(first, features=feats, bodies=len(recs), deviation=dev, complete=all(r["complete"] for r in recs) and len(recs) == bodies,
+    seen = [r.get("faces") for r in recs]         # a copy has none of its own
+    faced = dict(part=sum(q["part"] for q in seen), made=sum(q["made"] for q in seen), edges=sum(q["edges"] for q in seen),
+                 pieces=max(q["pieces"] for q in seen), first=min(q["first"] for q in seen)) if all(seen) else None
+    return dict(first, features=feats, bodies=len(recs), faces=faced, deviation=dev, complete=all(r["complete"] for r in recs) and len(recs) == bodies,
                 source=dict(first["source"], triangles=len(m.F), volume=round(m.volume, 3), area=round(float(m.area.sum()), 3),
                             bbox=[m.V.min(0).tolist(), m.V.max(0).tolist()]),
                 unexplained=[u for r in recs for u in r["unexplained"]], cost=round(sum(r.get("cost", 0) for r in recs), 1),
