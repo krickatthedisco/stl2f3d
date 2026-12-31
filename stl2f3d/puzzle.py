@@ -877,7 +877,7 @@ def model(rec, m, tol, pick=0, patience=120, pool=()):
             break
         if not z.refocus(H, until=time.time() + 0.25 * max(0.0, end - time.time())) and not new:
             break
-    if best is None or best[2] < 0.4:
+    if best is None or best[2] < 0.2:             # the body of a sculpted part is a start, and better than nothing
         return None
     lost, feats, right = best
     feats[0]["op"] = "new"

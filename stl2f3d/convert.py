@@ -640,8 +640,12 @@ def convert(path, unit_name="mm", align=True, max_angle=31.0, limit=0.1, log=lam
                      bodies=1, cost=round(float(retell.cost(feats, p.volume)), 1), slivers=0, longest=0)
             return plain(q)
         return make
+    about = [(round(np.log(max(p.volume, 1e-9)) / 0.01), round(np.log(float(p.area.sum())) / 0.01)) for p in parts]
+    alike = lambda i, j: max(abs(a - b) for a, b in zip(about[i], about[j])) <= 1       # copies and mirror images need no time of their own
+    lost = []
     for k, p in enumerate(parts):
         size = (len(p.F), round(p.volume, 2), round(float(p.area.sum()), 2))
+        ahead = [i for i in range(k, len(parts)) if not any(alike(i, j) for j in range(k, i))]
         hint = next((h for q, h in known if q == size), None)
         log("body %d of %d: %d triangles" % (k + 1, len(parts), len(p.F)))
         # the mirror image or a copy of one that is done, perhaps with a small difference?
@@ -667,11 +671,15 @@ def convert(path, unit_name="mm", align=True, max_angle=31.0, limit=0.1, log=lam
             solved.append((p, len(out)))
             out.append((same, [], float(p.area.sum())))
             continue
+        if any(alike(k, i) for i in lost) and time.time() > end - 40:
+            log("  like one that has no history")
+            continue
         try:
             rec, _, feats, way = best_history(p, path, unit_name, max_angle, limit, R, warnings, log,
-                                              max(40, (end - time.time()) / (len(parts) - k) * (1.5 if k + 1 < len(parts) else 1)), hint)
+                                              max(40, (end - time.time()) / len(ahead) * (1.5 if len(ahead) > 1 else 1)), hint)
         except (RuntimeError, ValueError, IndexError) as e:
             log("body %d has no history (%s)" % (k + 1, e))
+            lost.append(k)
             continue
         if not rec["features"] or not rec["deviation"]:
             log("  nothing recognised")
@@ -1122,9 +1130,24 @@ def rate(rec, limit):
 
 
 BUDGET = int(os.environ.get("STL2F3D_THINK") or 400)          # seconds for one part, all attempts together
-SKINS = dict(relief=lambda r, m, tol, pick: relief.relief(r, m, tol, pick, min(90, 0.35 * BUDGET)), wing=lambda r, m, tol, pick: wings.wing(r, m, tol, pick, min(300, 0.45 * BUDGET)), shell=lambda r, m, tol, pick: shells.shell(r, m, tol, pick, min(200, 0.33 * BUDGET)), blades=lambda r, m, tol, pick: blades.impeller(r, m, tol),
-             rods=lambda r, m, tol, pick: rods.rods(r, m, tol), hand=lambda r, m, tol, pick: hand.model(r, m, tol, pick, min(300, 0.4 * BUDGET)),
-             hull=lambda r, m, tol, pick: tube_hull.tube_hull(r, m, tol, pick, min(400, 0.48 * BUDGET)), puzzle=lambda r, m, tol, pick: puzzle.model(r, m, tol, pick, min(300, 0.35 * BUDGET, r.end - time.time()), r.pool), story=retell.outright)
+UNTIL = float("inf")                              # when the attempt that runs in this process will be cut off
+
+
+def timely(want):
+    """No more time for one way of telling a part than is left for it: one that is cut off in the middle hands in nothing at all.
+    What it finds still has to be rounded and checked."""
+    return min(want, max(6.0, 0.8 * (UNTIL - time.time())))
+
+
+SKINS = dict(relief=lambda r, m, tol, pick: relief.relief(r, m, tol, pick, timely(min(90, 0.35 * BUDGET))),
+             wing=lambda r, m, tol, pick: wings.wing(r, m, tol, pick, timely(min(300, 0.45 * BUDGET))),
+             shell=lambda r, m, tol, pick: shells.shell(r, m, tol, pick, timely(min(200, 0.33 * BUDGET))),
+             blades=lambda r, m, tol, pick: blades.impeller(r, m, tol),
+             rods=lambda r, m, tol, pick: rods.rods(r, m, tol),
+             hand=lambda r, m, tol, pick: hand.model(r, m, tol, pick, timely(min(300, 0.4 * BUDGET))),
+             hull=lambda r, m, tol, pick: tube_hull.tube_hull(r, m, tol, pick, timely(min(400, 0.48 * BUDGET))),
+             puzzle=lambda r, m, tol, pick: puzzle.model(r, m, tol, pick, timely(min(300, 0.35 * BUDGET, r.end - time.time())), r.pool),
+             story=retell.outright)
 
 
 def quiet(*a):
@@ -1137,7 +1160,7 @@ def quiet(*a):
             import traceback
             at = traceback.extract_tb(e.__traceback__)[-1]
             with open(log, "a", encoding="utf-8") as f:
-                f.write("%s in %s:%d (%s), variant %s/%s\n" % (type(e).__name__, os.path.basename(at.filename), at.lineno, str(e)[:80], a[7], a[8]))
+                f.write("%s in %s:%d (%s), variant %s/%s, %s\n" % (type(e).__name__, os.path.basename(at.filename), at.lineno, str(e)[:80], a[7], a[8], os.path.basename(str(a[1]))))
         if os.environ.get("STL2F3D_DEBUG"):
             import traceback
             print("variant %s/%s:" % (a[7], a[8]), file=sys.stderr)
@@ -1192,10 +1215,11 @@ def leave_with_parent():
 EARLY = None                                      # in a worker: hands over what there is so far
 
 
-def errand(line, path, variant):
+def errand(line, path, variant, until=float("inf")):
     """What a worker process does: one variant, and back with the result. One that takes long is handed over early, and
     once more when it is finished."""
-    global EARLY
+    global EARLY, UNTIL
+    UNTIL = until
     leave_with_parent()
     bounded()
     with open(path, "rb") as fh:
@@ -1275,7 +1299,7 @@ def search(args, variants, patience=1e9):
 
                 p = ctx.Process(
                     target=errand,
-                    args=(theirs, path, tuple(variants[i])),
+                    args=(theirs, path, tuple(variants[i]), begun + patience),
                     daemon=True
                 )
 
