@@ -60,11 +60,14 @@ def drill(feats, m, least=0.0):
     from .loops import Loop
     from .verify import simulate
     blends = ("fillet", "chamfer", "thread")
-    body, tail = [f for f in feats if f["type"] not in blends], [f for f in feats if f["type"] in blends]
+    k = max((i for i, f in enumerate(feats) if f["type"] not in blends), default=-1) + 1
+    body, tail = list(feats[:k]), list(feats[k:])      # an edge that is rounded in between stays there: a shell needs it so
     try:
         holes = bores(m)
-        holes = lacking(holes, simulate(body, 1)[0]) if holes else []
+        holes = lacking(holes, simulate([f for f in body if f["type"] not in blends], 1)[0]) if holes else []
     except (ValueError, RuntimeError, IndexError, KeyError, TypeError, np.linalg.LinAlgError):
+        return feats
+    if not holes:
         return feats
     groups = []
     for q in sorted(holes, key=lambda q: -q[2]):

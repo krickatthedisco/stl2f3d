@@ -617,7 +617,9 @@ def test_no_hole_is_missing():
     G = bores.drill(F, m)
     assert len(bores.bores(m)) == 3 and sorted(len(f["loops"]) for f in G[2:]) == [1, 2], [len(f["loops"]) for f in G]
     H = verify.simulate(G, 1)[0]
-    assert (H - b).volume() + (b - H).volume() < 3 and not bores.lacking(bores.bores(m), H) and len(bores.drill(G, m)) == len(G)
+    assert (H - b).volume() + (b - H).volume() < 3 and not bores.lacking(bores.bores(m), H) and bores.drill(G, m) is G
+    F.insert(1, dict(type="fillet", size=1.0, edges=[]))        # and what was in between stays there
+    assert [f["type"] for f in bores.drill(F, m)] == ["extrude", "fillet", "extrude", "extrude", "extrude"]
 
 
 def test_bar_with_bent_ends():

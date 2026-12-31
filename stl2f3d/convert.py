@@ -1351,10 +1351,10 @@ def search(args, variants, patience=1e9):
 
                         # the plainest way of reading it knows most about what things are for: let it finish
                         first = any(variants[q][:2] in (("first", 0), ("@first", 0)) for _, q, _ in busy.values())
-                        if points < 15 * STEP:    # right, with the faces the part has and few steps: what more could the others find
+                        if points < 5 * STEP:     # right, with the faces the part has and a step or two: what more could the others find
                             deadline = min(deadline, now + first * min(25., max(8., now - begun)))
                         else:
-                            factor = 0.3 if points < 30 * STEP else 1.
+                            factor = 0.5 if points < 10 * STEP else 1.
                             deadline = min(
                                 deadline,
                                 now + max(15., factor * (now - begun))
