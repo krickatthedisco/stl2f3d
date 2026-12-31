@@ -21,7 +21,10 @@ from .mesh import area2, frame
 from .retell import cost, drilled, shadow, ways
 from .tiles import Tiles
 
-STEP, LINE = 0.1, 0.008                           # points for a step, and for each corner of its sketch: accuracy decides
+# points for a step, and for each corner of its sketch. Every corner is a face of the part: at a low price the search follows
+# each unevenness with a cut of its own, at a high one it leaves small features out. So all three are tried
+PRICES = (0.4, 0.05), (0.2, 0.025), (0.1, 0.01)
+STEP, LINE = PRICES[0]
 trace = lambda *a: None
 
 
@@ -246,7 +249,7 @@ class Puzzle(Tiles):
     def finish(self, s, old=0):
         """Which points each outline covers, whatever its height"""
         A = np.array([np.asarray(c.winding_number(s.Q)) != 0 for c in s.cs[old:]], bool).reshape(-1, len(self.P))
-        s.price += [STEP + LINE * min(30, sum(self.corners(p) for p in c.to_polygons())) for c in s.cs[old:]]
+        s.price += [STEP + LINE * min(200, sum(self.corners(p) for p in c.to_polygons())) for c in s.cs[old:]]
         s.A = A if s.A is None else np.vstack([s.A, A])
 
     @staticmethod
@@ -632,6 +635,8 @@ def model(rec, m, tol, pick=0, patience=120, pool=()):
     from . import verify
     from .hand import Hand
     from .overshoot import overshoot
+    global STEP, LINE
+    STEP, LINE = PRICES[pick % 3]
     t0 = time.time()
     end = t0 + patience
     h = Hand(rec, m, tol, end)

@@ -298,6 +298,8 @@ if you may share it.
 | `stl2f3d/hand.py` | Builds a history the way a person does: a first body, then whatever step mends most, and at the end every step that is not needed is dropped again |
 | `stl2f3d/puzzle.py`, `tiles.py` | Searches whole histories at once, with the steps of all the others to choose from (see below) |
 | `stl2f3d/relief.py` | Knurls and treads: unrolls the skin of a turned part and finds what repeats |
+| `stl2f3d/faces.py` | Counts faces, of the original and of the result, and says how a history begins |
+| `stl2f3d/facegraph.py`, `bevels.py`, `pockets.py`, `seats.py`, `endplane.py` | Optional: features read off the neighbourhood of faces ([how to turn it on](docs/geometry-options.md)) |
 | `stl2f3d/manner.py` | How a history is told: the order of its steps, corners in the sketch, bosses before openings |
 | `stl2f3d/curves.py` | One arc or spline where the mesh has many short lines |
 | `stl2f3d/shells.py`, `skins.py`, `blades.py`, `rods.py`, `tube_hull.py` | Lofted skins and hollows; hubs with blades; round bars led along their centre line; hulls with flanges, decks and forks |
@@ -318,9 +320,12 @@ The two halves talk through a job folder, `%USERPROFILE%\.stl2f3d`. Nothing is s
   program works out others side by side (another build direction, cutting the solid into
   blocks that are each drawn from their best side, treating leftovers differently), checks
   each against the mesh and keeps the simplest one that fits.
-- Accuracy comes first. How long a history is only decides between those that fit equally well, to within 0.3 points of the surface.
-  The order is the one Autodesk teaches: the main solid, what is added to it, pockets and holes, and the edges at the end. Earlier
-  versions charged extra for cuts and for every step; measured in Fusion on 37 parts, they were 1.2 points less accurate on average, most of it on a few parts.
+- The right faces come first. The faces of the part and of what was rebuilt are counted the same way (`faces.py`), and a history with
+  twice as many faces has to fit thirty percent more of the surface to win. A part glued together from many pieces and a first step
+  that is only a scrap of it count against a history as well. After that accuracy decides, and between histories that are equally
+  good, to within 0.3 points, the shorter one.
+- The order is a person's: the biggest shape, what is added to it, large before small, then what is cut out, holes, and the edges
+  at the end. A step only changes places where the part stays the same. If Fusion refuses an edge at the end, the program tries it earlier.
 - Every outline is drawn by several curve fitters, and the plainest drawing that stays within 0.05 mm everywhere is taken. The rounded
   corners of an outline are arcs in its sketch; fillets are for edges.
 - A body whose outline grows evenly from one flat face to another is two sketches and a loft, and so is an opening that changes from

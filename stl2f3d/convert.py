@@ -7,7 +7,7 @@ import sys
 import tempfile
 import time
 import numpy as np
-from . import __version__, air, blades, constrain, curves, hand, hardware, manner, numbers, puzzle, relief, retell, rings, rods, semantics, sharpen, shells, toothed, tube_hull, twins, unrounded, verify, wings
+from . import __version__, air, blades, constrain, curves, faces, hand, hardware, manner, numbers, puzzle, relief, retell, rings, rods, semantics, sharpen, shells, toothed, tube_hull, twins, unrounded, verify, wings
 from .mesh import Mesh, load
 from .flush import flush
 from .recognize import SLACK, Recognizer
@@ -762,7 +762,7 @@ def pooled(args, results, picks, patience, log):
     return out
 
 
-PIECED = [("puzzle", 1), ("=puzzle", 1), ("puzzle", 2), ("puzzle", 3), ("=puzzle", 2), ("puzzle", 4)]
+PIECED = [("puzzle", 4), ("=puzzle", 1), ("puzzle", 3), ("puzzle", 2), ("=puzzle", 3), ("puzzle", 7)]
 
 
 def much_alike(a, b):
@@ -798,10 +798,12 @@ def round_bar(r):
 
 
 def by_coverage(items, deviation, preference, peak=0.0, reverse=False):
-    """The most accurate history comes first. Only what is within 0.3 points of the best one counts as equal, and there the
-    shorter one wins. Measured from the best of all attempts: pairwise comparisons can drift at every step."""
+    """The best history comes first: what it covers, less the points for an absurd shape. Only what is within 0.3 points of the
+    best one counts as equal, and there the shorter one wins. Measured from the best of all attempts: pairwise comparisons can
+    drift at every step."""
     def coverage(x):
-        return (deviation(x) or {}).get("within", 0.)
+        dev = deviation(x) or {}
+        return dev.get("within", 0.) - dev.get("absurd", 0.) / 100
     peak = max(peak, max(map(coverage, items), default=0.))
     ordered = sorted(items, key=preference, reverse=reverse)
     return sorted(ordered, key=lambda x: peak - coverage(x) > .003 + 1e-12)
@@ -959,7 +961,7 @@ def _history(m, path, unit_name, max_angle, limit, R, warnings, log, budget, hin
     try:
         if len(m.F) > 400:                        # many small faces: mostly roundings, or a skin that no sketch explains
             # those that see at once whether they are any use come early
-            ways = [("first", 0), ("relief", 0), ("blades", 0), ("rods", 0), ("puzzle", 0), ("=puzzle", 0), ("hand", 3), ("hand", 4), ("hull", 0), ("wing", 0), ("wing", 2), ("hand", 0), ("=first", 0), ("hand", 1), ("=hand", 0), ("hand", 2),
+            ways = [("first", 0), ("relief", 0), ("blades", 0), ("rods", 0), ("puzzle", 0), ("=puzzle", 0), ("puzzle", 1), ("puzzle", 5), ("hand", 3), ("hand", 4), ("hull", 0), ("wing", 0), ("wing", 2), ("hand", 0), ("=first", 0), ("hand", 1), ("=hand", 0), ("hand", 2),
                     ("=hand", 1), ("hull", 1), ("=story", 0), ("shell", 0)] + [("!first", 0)] * (len(m.F) > THIN)
             ways = [w for w in ways if w not in tried]
             tried |= set(ways)
@@ -986,7 +988,8 @@ def _history(m, path, unit_name, max_angle, limit, R, warnings, log, budget, hin
         _, k, first = histories(found)[0]
         done = [x for x in found if x[2] is not first]
         start = ways[k]
-    peak = max(((x[2][0]["deviation"] or {}).get("within", 0.) for x in done), default=0.)
+    good = lambda x: (x[2][0]["deviation"] or {}).get("within", 0.) - (x[2][0]["deviation"] or {}).get("absurd", 0.) / 100
+    peak = max(map(good, done), default=0.)
     took = time.time() - t0
     # are the points of this file only roughly on their surfaces?
     if rate(first[0], limit)[2] and start == ("first", 0):
@@ -995,7 +998,7 @@ def _history(m, path, unit_name, max_angle, limit, R, warnings, log, budget, hin
         # everything that follows is looked at as loosely: that has to be worth it, not a matter of a few hundredths
         prefer = lambda r: (r[0][0] + (0.8 + 0.4 * r[1] if r[1] >= 0 else 0), r[1])
         _, k, first = histories(near, prefer, peak)[0]
-        peak = max(peak, max((x[2][0]["deviation"] or {}).get("within", 0.) for x in near))
+        peak = max(peak, max(map(good, near)))
         start = ways[k] if k >= 0 else start
         if k >= 0:
             log("the points of this file are up to %g mm off its surfaces" % SLACK[k + 1])
@@ -1017,7 +1020,7 @@ def _history(m, path, unit_name, max_angle, limit, R, warnings, log, budget, hin
         more = [(q + soft, k) for q, k in more]
         if start[0] not in SKINS or start[0] == "puzzle":
             more += [("story", 0), ("story", 1), ("story", 2)]
-        steps = [("puzzle", 0), ("=puzzle", 0), ("hand", 4), ("hand", 0), ("=first", 0), ("=hand", 0), ("hand", 1), ("hand", 2), ("hand", 3), ("=hand", 1), ("=hand", 2)]
+        steps = [("puzzle", 0), ("=puzzle", 0), ("puzzle", 1), ("puzzle", 5), ("hand", 4), ("hand", 0), ("=first", 0), ("=hand", 0), ("hand", 1), ("hand", 2), ("hand", 3), ("=hand", 1), ("=hand", 2)]
         rest, more = more, steps + more           # step by step, as a person would
         if far:                                   # also without its roundings; what helps most often goes first
             skins = [("wing", 0), ("wing", 2), ("rods", 0), ("blades", 0), ("shell", 0)]
@@ -1070,6 +1073,18 @@ def straightened(path, unit_name, R):
 STEP = 0.1                                       # points for one step; what is "plain enough" is counted in steps too
 
 
+def absurd(rec):
+    """Points for what nobody would draw: more faces than the part has, a part glued together from many pieces, a first step
+    that is only a scrap of it. Twice the faces cost as much as thirty percent of the surface. Too few are a sign as well:
+    then something small is missing, which covers next to nothing of the surface."""
+    f = rec.get("faces") or {}
+    if not f.get("part"):
+        return 0.0
+    more = f["made"] / (1.1 * f["part"] + 3)
+    less = (0.85 * f["part"] - 3) / max(1, f["made"] + f.get("edges", 0))
+    return round(30 * float(np.log2(max(1.0, more))) + 15 * float(np.log2(max(1.0, less))) + 1.0 * max(0, f["pieces"] - 5) + 8 * max(0.0, 0.4 - f["first"]), 2)
+
+
 def loss(within, steps, right, worst=9.0):
     """What is wrong with a history, in points: one for each percent of surface that is off, and a tenth of one for each step.
     Accuracy decides, and the length only between histories that fit about equally well, as in the published methods. One
@@ -1091,7 +1106,8 @@ def rate(rec, limit):
     steps = rec.get("cost", len(rec["features"])) + 3 * odd
     if not wrong:                                 # of two that are right, the one that says what its round openings are: Holes
         steps += min(6, 2 * sum(f["type"] == "extrude" and f.get("op") == "cut" and all(c["t"] == "circle" for c in f["sketch"]["curves"]) for f in rec["features"]))
-    return round(loss(dev["within"], steps, not wrong, dev["max"]), 2), bool(wrong or odd or rec.get("slivers")), wrong, dev["max"]
+    odd_shape = absurd(rec)
+    return round(loss(dev["within"], steps, not wrong, dev["max"]) + odd_shape, 2), bool(wrong or odd or rec.get("slivers") or odd_shape > 3), wrong, dev["max"]
 
 
 BUDGET = int(os.environ.get("STL2F3D_THINK") or 400)          # seconds for one part, all attempts together
@@ -1523,8 +1539,6 @@ def _attempt(m, path, unit_name, max_angle, limit, R, warnings, mode, pick, tell
 
     def told(feats, dev, ok):
         """The recipe for these features"""
-        if r.bodies == 1 and not teeth:
-            feats = manner.sooner(feats, m if os.getenv("STL2F3D_GRAPH") == "1" else None)
         out = dict(format="stl2f3d-recipe", version=1, generator=__version__, units="mm", name=os.path.splitext(os.path.basename(path))[0],
                    source=dict(triangles=len(m.F), volume=round(m.volume, 3), area=round(float(m.area.sum()), 3),
                                bbox=[m.V.min(0).tolist(), m.V.max(0).tolist()], unit=unit_name),
@@ -1546,6 +1560,9 @@ def _attempt(m, path, unit_name, max_angle, limit, R, warnings, mode, pick, tell
             out["features"] = seats(out["features"], m)
             out["features"] = extend_slopes(out["features"], m)
             bridge_rims(out["features"], m)
+        if dev and N is not None and r.bodies == 1:
+            out["faces"] = faces.shape(exact, N, whole, feats)
+            out["deviation"] = dict(dev, absurd=absurd(out))
         out["cost"], out["slivers"] = round(float(retell.cost(feats, m.volume)), 1), sum(retell.sliver(f, m.volume) for f in feats)
         out["way"] = mode
         out["longest"] = max([len(q.ents) for f in feats for q in retell.loops_of(f)] or [0])
@@ -1626,7 +1643,7 @@ def _attempt(m, path, unit_name, max_angle, limit, R, warnings, mode, pick, tell
         dev = dict(verify.compare(m, N, turns, blended(feats), limit=limit), volume=dev["volume"])
     drawn = manner.into_sketch(feats) if dev and N is not None and not teeth else None
     if drawn:                                     # corners of an outline belong into its sketch, not into forty fillets
-        old = N, feats, dev
+        old = N, feats, dev, whole
         try:
             rename_blends(drawn)
             g = verify.simulate(drawn, r.bodies)
@@ -1640,13 +1657,13 @@ def _attempt(m, path, unit_name, max_angle, limit, R, warnings, mode, pick, tell
             hosts(feats)
             now = dict(verify.compare(m, N, turns, blended(feats), limit=limit), volume=round(whole.volume(), 3))
             if now["within"] < dev["within"] - 0.004 or dev["max"] <= limit < now["max"]:
-                N, feats, dev = old
+                N, feats, dev, whole = old
             else:
                 log("%d roundings drawn into the sketches" % (sum(len(f.get("edges", [])) for f in old[1]) - sum(len(f.get("edges", [])) for f in feats)))
                 dev = now
         except (ValueError, RuntimeError, IndexError, KeyError) as e:
             log("the roundings stay as they are (%s)" % e)
-            N, feats, dev = old
+            N, feats, dev, whole = old
     for q in r.unexplained:
         q.pop("V", None)
     ok = bool(dev and dev["max"] <= limit and not r.unexplained)

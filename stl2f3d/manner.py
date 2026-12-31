@@ -536,8 +536,9 @@ def as_holes(feats, bodies=1, most=30.0):
 
 
 def in_order(feats, bodies=1):
-    """The same history the way one is told: the bodies first, then what is cut out of them, then holes. A boss may go ahead of
-    a cut if neither touches what the other does; anything else stays where it is. Roundings come after all of it anyway."""
+    """The same history the way a person models: the biggest shape first, then what is added to it, large before small, then
+    what is cut out, holes last. A step may only go ahead of another if neither touches what the other does, or if both add
+    or both cut. Roundings come after all of it anyway."""
     import manifold3d as md
     from .verify import simulate
     blends = ("fillet", "chamfer", "thread")
@@ -561,7 +562,7 @@ def in_order(feats, bodies=1):
             groups.append([f])
         own[id(f)] = k
     is_cut = [g[0]["type"] == "hole" or g[0].get("op") == "cut" for g in groups]
-    if not groups or is_cut[0] or not any(a and not b for a, b in zip(is_cut, is_cut[1:])):
+    if len(groups) < 2 or is_cut[0]:
         return feats
     try:
         whole = simulate(body, 1)[0]
@@ -576,26 +577,96 @@ def in_order(feats, bodies=1):
                 if q.get("of"):
                     q["of"] = [new[id(x)] for x in q["of"]]
             return simulate(list(new.values()), 1)[0]
-        tools, order, moved, skins = [tool(g, c) for g, c in zip(groups, is_cut)], list(range(len(groups))), False, 0.0
-        for k in range(1, len(order)):
-            i = k
-            while i > 1 and is_cut[order[i - 1]] and not is_cut[order[i]]:
-                a, b = tools[order[i - 1]], tools[order[i]]
-                both = a ^ b
-                if not thin(both):                # a film, where one was drawn a little into the other, does not count
-                    break
-                skins += both.volume()
-                order[i - 1], order[i] = order[i], order[i - 1]
-                i, moved = i - 1, True
-        if not moved:
+        tools = [tool(g, c) for g, c in zip(groups, is_cut)]
+        order, skins = biggest_first(tools, is_cut, [drilled(g[0]) for g in groups], [bool(g[0].get("late")) for g in groups], whole)
+        if order == list(range(len(groups))):
             return feats
-        out = [f for k in order for f in groups[k]]
+        out, hair = [f for k in order for f in groups[k]], 0.0
+        if order[0]:                              # another step is the first body now
+            a, b = groups[order[0]][0], groups[0][0]
+            far = md.Manifold.cube((1, 1, 1)).translate(tuple(hi + 50))
+            for f in (a, b):                      # what is joined is drawn a hair larger than a first body, see verify.simulate
+                hair += abs(simulate([dict(f, op="join")], 1, start=[far])[0].volume() - 1 - simulate([dict(f, op="new")], 1)[0].volume())
+            swap = {id(a): dict(a, op="new"), id(b): dict(b, op="join")}
+            out = [swap.get(id(f), f) for f in out]
+            out = [dict(f, of=[swap.get(id(q), q) for q in f["of"]]) if any(id(q) in swap for q in f.get("of") or ()) else f for f in out]
         now = simulate(out, 1)[0]
-        if (now - whole).volume() + (whole - now).volume() > 1e-5 * abs(whole.volume()) + 1e-3 + 1.05 * skins:
+        if (now - whole).volume() + (whole - now).volume() > 1e-5 * abs(whole.volume()) + 1e-3 + min(1.05 * skins, 3e-4 * abs(whole.volume())) + 1.05 * hair:
             return feats
     except (ValueError, RuntimeError, KeyError, IndexError, AttributeError, TypeError):
         return feats
     return out + tail
+
+
+def md_sum(solids):
+    out = solids[0]                               # never start a sum from an empty solid: see verify.simulate
+    for q in solids[1:]:
+        out = out + q
+    return out
+
+
+def drilled(f):
+    """A hole, or a cut that will become one: these come last, as in the books"""
+    return f["type"] == "hole" or f.get("op") == "cut" and f["type"] == "extrude" and all(len(q.ents) == 1 and q.ents[0]["t"] == "circle" for q in f["loops"])
+
+
+def biggest_first(tools, is_cut, is_hole, late, whole, patience=4.0):
+    """(order of the steps, volume of the films that are neglected). What adds and what cuts keep their order where they meet;
+    what could not be looked at in time is taken to meet."""
+    import time
+    until = time.time() + patience
+    n, skins = len(tools), 0.0
+    tools = [t.simplify(0.004) if t.num_tri() > 3000 else t for t in tools]
+    box = np.array([t.bounding_box() for t in tools]).reshape(n, 2, 3)
+    far = lambda i, j: (box[i, 0] > box[j, 1] + 0.02).any() or (box[j, 0] > box[i, 1] + 0.02).any()
+    known = {}
+
+    def touch(i, j):
+        key = min(i, j), max(i, j)
+        if key not in known:
+            known[key] = not far(i, j) and (time.time() > until or tools[i].min_gap(tools[j], 0.05) < 0.02)
+        return known[key]
+    before = [set() for _ in range(n)]
+    for j in range(n):
+        for i in range(j):
+            if late[j] and not late[i]:
+                before[j].add(i)
+            elif is_cut[i] != is_cut[j] and not far(i, j):
+                if time.time() > until:
+                    before[j].add(i)
+                    continue
+                both = tools[i] ^ tools[j]
+                if thin(both):                    # a film, where one was drawn a little into the other, does not count
+                    skins += both.volume()
+                else:
+                    before[j].add(i)
+    solid = md_sum([t for t, c in zip(tools, is_cut) if not c])
+    size = [(t ^ (solid if c else whole)).volume() for t, c in zip(tools, is_cut)]      # what a cut really takes away
+    left = set(range(n))
+    start = max((k for k in left if not is_cut[k] and not before[k]), key=lambda k: (round(size[k], 6), -k))
+    order = [start]
+    left.discard(start)
+    while left:
+        free = [k for k in left if not before[k] & left]
+        add = [k for k in free if not is_cut[k]]
+        near = [k for k in add if any(touch(k, i) for i in order if not is_cut[i])]
+        if near:
+            k = max(near, key=lambda k: (round(size[k], 6), -k))
+        else:
+            cuts = [k for k in free if is_cut[k]]
+            later = [k for k in left if not is_cut[k]]
+            if later and cuts:                    # something can only be added once these are cut: as few as possible
+                want = max(later, key=lambda k: size[k])
+                need, more = set(), [want]
+                while more:
+                    for i in before[more.pop()] & left - need:
+                        need.add(i)
+                        more.append(i)
+                cuts = [k for k in cuts if k in need] or cuts
+            k = max(cuts, key=lambda k: (not late[k], not is_hole[k], round(size[k], 6), -k)) if cuts else min(add)
+        order.append(k)
+        left.discard(k)
+    return order, skins
 
 
 def limit_chains(features):

@@ -574,6 +574,45 @@ def test_bosses_before_openings():
     assert [f["name"] for f in manner.in_order([a, c, d, plug, b])] == ["plate", "boss", "bore", "plug", "pocket"]
 
 
+def test_biggest_shape_first():
+    """A lip, a pin and a groove were found before the block they belong to: the block comes first, the hole last"""
+    from stl2f3d import manner
+    lip, pin, block = step("new", box(0, 0, 40, 3), 10, 4, "lip"), step("join", circle(3, 30, 15), 9, 9, "pin"), step("join", box(0, 0, 40, 30), 0, 10, "block")
+    hole, groove = step("cut", circle(2, 10, 20), -1, 12, "hole"), step("cut", box(-1, 24, 41, 26), 8, 3, "groove")
+    F = [lip, pin, block, hole, groove]
+    G = manner.in_order(F)
+    assert [f["name"] for f in G] == ["block", "lip", "pin", "groove", "hole"] and [f["op"] for f in G] == ["new", "join", "join", "cut", "cut"], [f["name"] for f in G]
+    assert abs(verify.simulate(F, 1)[0].volume() - verify.simulate(G, 1)[0].volume()) < 20
+
+
+def test_faces():
+    """Counted as a person would, whatever the mesh looks like"""
+    from stl2f3d import faces
+    M = md.Manifold
+    def n(s):
+        g = s.to_mesh64()
+        return faces.count(mesh.Mesh(np.asarray(g.vert_properties)[:, :3], np.asarray(g.tri_verts).astype(int)))
+    block, pin = M.cube((30, 20, 5)), M.cylinder(5, 4, 4, 64)
+    slot = M.extrude(md.CrossSection.square((20, 6)).offset(3, md.JoinType.Round, 2, 64), 4)
+    assert [n(block), n(pin), n(block - pin.translate((10, 10, 0))), n(slot), n(M.sphere(5, 48))] == [6, 3, 7, 10, 1]
+    # walls that overlap by a hair, as simulated steps do, are still one face
+    assert n(block + M.cube((5.002, 20.004, 5)).translate((-.002, -.002, 4.99))) == 8
+
+
+def test_faces_before_accuracy():
+    from stl2f3d.convert import absurd, histories, rate
+    def told(within, made, pieces=2, first=.8, steps=5):
+        r = dict(features=[dict(type="extrude", distance=1.)] * steps, cost=steps, deviation=dict(within=within, max=.5), unexplained=[], faces=dict(part=40, made=made, pieces=pieces, first=first))
+        r["deviation"]["absurd"] = absurd(r)
+        return rate(r, .1), 0, (r,)
+    plain, busy, glued, scrap = told(.95, 44), told(.99, 160), told(.97, 44, pieces=22), told(.96, 44, first=.02)
+    assert histories([busy, glued, scrap, plain])[0] is plain
+    wrong, more = told(.60, 40), told(.95, 60)
+    bare = told(.955, 20)                         # half the faces: small features are missing
+    assert histories([bare, plain])[0] is plain
+    assert histories([wrong, more])[0] is more    # but a few faces more are better than a wrong part
+
+
 def test_one_curve_for_many_facets():
     """An egg, a rounded box and a circle, each as a mesh has them"""
     from stl2f3d import curves
@@ -608,9 +647,9 @@ def test_boss_first():
     for i, f in enumerate(G):
         f["name"] = "Step %d" % i
     Q = manner.as_holes(G)                        # and the round one is a Hole with a flat bottom, drilled from the open side
-    assert [f["type"] for f in Q] == ["extrude", "extrude", "hole", "extrude"] and not Q[2]["through"] and Q[2]["dir"][2] < -0.99 and \
-        abs(Q[2]["diameter"] - 19) < 1e-6 and abs(Q[2]["points"][0][2] - 12.5) < 0.02, Q[2]
-    assert abs(verify.simulate(Q, 1)[0].volume() - b.volume()) < 5 and [f["name"] for f in Q] == ["Step 0", "Step 1", "Hole D19", "Step 3"]
+    assert [f["type"] for f in Q] == ["extrude", "extrude", "extrude", "hole"] and not Q[3]["through"] and Q[3]["dir"][2] < -0.99 and \
+        abs(Q[3]["diameter"] - 19) < 1e-6 and abs(Q[3]["points"][0][2] - 12.5) < 0.02, Q[3]
+    assert abs(verify.simulate(Q, 1)[0].volume() - b.volume()) < 5 and [f["name"] for f in Q] == ["Step 0", "Step 1", "Step 2", "Hole D19"]
 
 
 def test_few_points_for_a_wing():

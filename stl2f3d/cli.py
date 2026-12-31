@@ -504,7 +504,10 @@ def one(path, a, ready, at):
             res["thin"] = []
         thin = len(res.get("thin", []))           # hairs left where a cut just misses a wall
         # as in the search: steps count as well as what is off; then the cleaner body and the history that built completely
-        score = (-round(loss(dev["within"] if dev else 0, variant.get("cost", len(variant["features"])), good, dev["max"] if dev else 9.0), 1), -thin if good else 0, -round(dev["max"], 2) if dev else -99,
+        odd = (variant.get("deviation") or {}).get("absurd", 0.0)           # more faces than the part has, and the like
+        if dev:
+            dev["absurd"] = odd
+        score = (-round(odd + loss(dev["within"] if dev else 0, variant.get("cost", len(variant["features"])), good, dev["max"] if dev else 9.0), 1), -thin if good else 0, -round(dev["max"], 2) if dev else -99,
                  not res["failed"], -len(variant["features"]))
         builds.append((score, res, dev, variant, tmp, good))
         # Preserve all saved attempts. An intermediate one may win after the
@@ -577,7 +580,7 @@ class Ways:
         self.end = time.time() + budget
         self.most, self.each, self.tried, seen = most, each, 0, set()
         self.queues, self.score, self.count, self.known = [], [], [], {}
-        self.hope, self.cost, self.reached = [], [], 9e9
+        self.hope, self.cost, self.odd, self.reached = [], [], [], 9e9
         for h, r in enumerate([rec] + others):
             q = []
             for label, v in fillet_orders(r):
@@ -591,9 +594,10 @@ class Ways:
                 self.count.append(0)
                 d, c = r.get("deviation"), r.get("cost", len(r["features"]))
                 self.cost.append(c)
+                self.odd.append((d or {}).get("absurd", 0.0))
                 # not measured: worth one try. The same with some steps made in another way: that is for where Fusion refuses the
                 # first one, and it promises to come out right then, not just as nearly right as that was planned to be
-                self.hope.append(self.loss(d["within"], c, bool(r.get("complete") or r.get("remedy")), d["max"]) if d else 0.0)
+                self.hope.append(d.get("absurd", 0.0) + self.loss(d["within"], c, bool(r.get("complete") or r.get("remedy")), d["max"]) if d else 0.0)
         self.at, self.label, self.best, self.idle = 0, "", (0, -9e9), 0
 
     def drop(self):
@@ -640,7 +644,7 @@ class Ways:
     def result(self, dev, refused, good=False):
         s = (dev["within"], -dev["max"]) if dev else (0, 0)
         if dev:
-            self.reached = min(self.reached, self.loss(dev["within"], self.cost[self.at], good, dev["max"]))
+            self.reached = min(self.reached, self.odd[self.at] + self.loss(dev["within"], self.cost[self.at], good, dev["max"]))
         better = s[0] > self.best[0] + 2e-4 or s[0] > self.best[0] - 2e-4 and s[1] > 0.9 * self.best[1]
         self.best, self.idle = (max(s, self.best), 0) if better else (self.best, self.idle + 1)
         first = self.score[self.at] is None
