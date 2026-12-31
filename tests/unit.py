@@ -605,6 +605,27 @@ def test_faces():
     assert n(block + M.cube((5.002, 20.004, 5)).translate((-.002, -.002, 4.99))) == 8
 
 
+def test_bevel_along_a_curve():
+    """A plate whose curved front is bevelled over most of its thickness: an extrusion, and a loft cut that begins where the bevel does"""
+    import manifold3d as md
+    from stl2f3d import convert
+    from stl2f3d.mesh import Mesh
+    x = np.linspace(0, 45, 61)
+    y = 18 * np.exp(-(x / 17) ** 1.5)
+    d = np.gradient(y, x)
+    X, Y = x - 2 * d / np.hypot(1, d), y + 2 / np.hypot(1, d)
+    X[0], X[-1] = x[0], x[-1]
+    up = lambda k, a, b, z: [(a[i], b[i], z) for i in (k, k + 1)]
+    body = md.Manifold.batch_boolean([md.Manifold.hull_points(np.array(
+        up(k, x, y, 0) + up(k, x, y, 0.4) + up(k, X, Y, 2.8) + [(q, 30, z) for q in (x[k], x[k + 1], X[k], X[k + 1]) for z in (0, 2.8)], float)) for k in range(60)], md.OpType.Add)
+    g = body.to_mesh64()
+    m = Mesh(np.asarray(g.vert_properties)[:, :3], np.asarray(g.tri_verts).astype(int))
+    r = convert.quiet(m, "x.stl", "mm", 31.0, 0.1, None, [], "hand", 0)[0]
+    cuts = [f for f in r["features"] if f["type"] == "loft"]
+    assert r["features"][0]["type"] == "extrude" and len(r["features"]) <= 3 and len(cuts) == 1 and cuts[0]["op"] == "cut", [f["name"] for f in r["features"]]
+    assert abs(cuts[0]["distance"] - 2.4) < 0.1 and r["deviation"]["within"] > 0.99
+
+
 def test_no_hole_is_missing():
     """Two small holes in a large plate and a blind one from the side: a history without them gets them, a pin is none"""
     from stl2f3d import bores

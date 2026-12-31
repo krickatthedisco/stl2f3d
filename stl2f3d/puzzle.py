@@ -18,7 +18,7 @@ import time
 import numpy as np
 from . import air, shells
 from .mesh import area2, frame
-from .faces import allowed, count as count_faces, sides
+from .faces import allowed, of_part as count_faces, sides
 from .retell import cost, drilled, loops_of, shadow, ways
 from .tiles import Tiles
 

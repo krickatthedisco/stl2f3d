@@ -28,7 +28,7 @@ def across(m, patch, N, of, along, turns=24):
     return span[of, np.round(t / np.pi * turns).astype(int) % turns]
 
 
-def label(m, hair=HAIR):
+def label(m, hair=HAIR, gentle=GENTLE):
     """Number of the face each triangle belongs to; -1 for strips so thin that they only come from walls that overlap by a hair"""
     from scipy.sparse import coo_matrix
     from scipy.sparse.csgraph import connected_components
@@ -79,7 +79,7 @@ def label(m, hair=HAIR):
     # how wide each of the two is, square to the edge between them: a hole may cut a strip short, not make it narrower
     along = np.cross(N[p], N[q])
     a, b = across(m, patch, N, p, along), across(m, patch, N, q, along)
-    same = (level > GENTLE) | (np.maximum(a, b) < ALIKE * np.maximum(np.minimum(a, b), 1e-12))
+    same = (level > gentle) | (np.maximum(a, b) < ALIKE * np.maximum(np.minimum(a, b), 1e-12))
     first = group(p[same], q[same], k)
     # what bends hangs together, whatever the shape of its facets
     area = np.bincount(first, weights=size)
@@ -98,12 +98,12 @@ def label(m, hair=HAIR):
     return face[patch]
 
 
-def count(m, solid=None):
+def count(m, solid=None, gentle=GENTLE):
     """solid: the same as a body made in the simulation. There a circle has corners, and where a cut ends just at a round wall a film
     of a few hundredths is left that Fusion does not know: faces with next to nothing behind them do not count"""
     if not len(m.F):
         return 0
-    face = label(m)
+    face = label(m, gentle=gentle)
     n = int(face.max()) + 1
     if n < 1:
         return 0
@@ -113,6 +113,12 @@ def count(m, solid=None):
         behind = np.asarray(solid.winding_number(np.ascontiguousarray(m.V[m.F].mean(1) - FILM * m.N))) != 0
         real &= np.bincount(face + 1, weights=m.area * behind, minlength=n + 1)[1:] > 0.5 * area
     return int(real.sum())
+
+
+def of_part(m):
+    """Faces of the original. Where a curve is all but straight for a while it can be told either way, and then the higher number
+    is what a history may have: it is drawn with lines and arcs too"""
+    return max(count(m), count(m, gentle=FLAT))
 
 
 def of_solid(b):
@@ -170,7 +176,7 @@ def shape(m, made, solid, feats):
     from .verify import simulate
     key = (len(m.F), round(float(m.area.sum()), 6), round(float(m.volume), 6))
     if key not in _part:
-        _part[key] = count(m)
+        _part[key] = of_part(m)
     adds = [f for f in feats if f.get("op") in ("new", "join") and "of" not in f and f["type"] not in ("fillet", "chamfer")]
     shares = [0.0]
     for f in adds[:12]:
