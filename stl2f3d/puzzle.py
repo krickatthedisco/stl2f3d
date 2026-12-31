@@ -81,11 +81,30 @@ class Puzzle(Tiles):
         if self.b.num_tri() > 30000:
             q = self.b.simplify(0.004)
             self.b = q if not q.is_empty() else self.b
-        rng, area = self.rng, m.area / m.area.sum()
-        f = np.sort(rng.choice(len(m.F), count, p=area))
+        self.many, self.solids = count, {}
+        X, f = self.scatter(count)
+        self.place(X, f, np.full(count, 50.0 / count))
+        lo, hi = m.V.min(0), m.V.max(0)
+        self.lo, self.hi = lo, hi
+        self.sides, self.ready, self.known, self.shades, self.failed = [], [], [], {}, set()
+        n = count_faces(m)
+        self.most = allowed(n)
+        # with all that the rating allows for every third start: better on average, while the
+        self.budget = max(6, n) if seed % 3 else allowed(n)              # best results come from the tighter ones
+        self.over, self.room, self.count = 30 / np.log(2) / self.budget, self.budget, {}
+
+    def scatter(self, count):
+        """Points spread evenly over the surface, and the triangles they are on"""
+        m, rng = self.m, self.rng
+        f = np.sort(rng.choice(len(m.F), count, p=m.area / m.area.sum()))
         r = np.sort(rng.random((count, 2)), axis=1)
         w = np.c_[r[:, 0], r[:, 1] - r[:, 0], 1 - r[:, 1]]
-        X = (m.V[m.F[f]] * w[:, :, None]).sum(1)
+        return (m.V[m.F[f]] * w[:, :, None]).sum(1), f
+
+    def place(self, X, f, weight):
+        """A pair of points for each of these, a hair inside and a hair outside, and some anywhere"""
+        from .verify import chord_error
+        m, count, rng = self.m, len(X), self.rng
         off = (0.08 + np.minimum(chord_error(m)[f], 0.1))[:, None] * m.N[f]
         lo, hi = m.V.min(0), m.V.max(0)
         more = 0.04 * (hi - lo) + 1
@@ -96,12 +115,38 @@ class Puzzle(Tiles):
         if thin.any():
             self.P[:2 * count][thin[:2 * count]] = (0.75 * np.r_[X, X] + 0.25 * self.P[:2 * count])[thin[:2 * count]]
             self.T = self.inside(self.b)
-        self.w = np.r_[np.full(2 * count, 50.0 / count), np.full(len(loose), 40.0 / len(loose))]
-        self.lo, self.hi = lo, hi
-        self.sides, self.ready, self.known, self.shades, self.failed = [], [], [], {}, set()
-        n = count_faces(m)                        # with all that the rating allows for every third start: better on average, while the
-        self.budget = max(6, n) if seed % 3 else allowed(n)              # best results come from the tighter ones
-        self.over, self.room, self.count = 30 / np.log(2) / self.budget, self.budget, {}
+        self.w = np.r_[weight, weight, np.full(len(loose), 40.0 / len(loose))]
+
+    def refocus(self, H, boost=4.0, until=9e99):
+        """Look closer where the body H is still wrong: half of the points go there, and count for more. A small hole covers next to
+        nothing of the surface, so among points spread evenly it is not worth a step"""
+        from .air import mesh_of
+        from .verify import closest
+        N = mesh_of(H, self.tol)
+        if N is None or not len(N.F):
+            return False
+        X, f = self.scatter(4 * self.many)
+        wrong = closest(X, N)[0] > 0.08
+        n = min(int(wrong.sum()), self.many // 2)
+        if n < 40:
+            return False
+        a, b = np.flatnonzero(wrong), np.flatnonzero(~wrong)
+        a, b = self.rng.choice(a, n, replace=False), self.rng.choice(b, min(len(b), self.many - n), replace=False)
+        share = float(wrong.mean())
+        self.place(np.vstack([X[a], X[b]]), np.r_[f[a], f[b]], np.r_[np.full(n, 50 * boost * share / n), np.full(len(b), 50 * (1 - share) / max(1, len(b)))])
+        for s in self.sides:
+            s.z = self.P @ s.d
+            s.Q = np.ascontiguousarray(np.c_[self.P @ s.u, self.P @ s.v])
+            s.slab = np.searchsorted(s.levels, s.z)
+            s.A = np.array([np.asarray(c.winding_number(s.Q)) != 0 for c in s.cs], bool).reshape(-1, len(self.P))
+        for i, q in enumerate(self.ready):
+            solid = self.solids.get(id(q[3]))
+            if solid is None or time.time() > until:
+                self.ready[i] = (q[0], np.zeros(len(self.P), bool), 1e3, q[3])
+                continue
+            k = self.inside(solid)
+            self.ready[i] = (np.packbits(k), k, q[2], q[3])
+        return True
 
     def block(self):
         """Something to drill in: it holds every point there is, also those where nothing is left of the part"""
@@ -366,6 +411,7 @@ class Puzzle(Tiles):
             if not k.any():
                 continue
             key, new = np.packbits(k).tobytes(), (np.packbits(k), k, float(STEP * cost(group, abs(self.m.volume))), group)
+            self.solids[id(group)] = b
             if key not in have:
                 have[key] = len(self.ready)
                 self.ready.append(new)
@@ -731,6 +777,39 @@ class Puzzle(Tiles):
                      distance=hi - lo, on_face=True, plane=dict(n=t(d), u=t(u), v=t(v), o=t(np.asarray(d) * lo), offset=round(lo, 10)), piece=teller.no, residual=True) for p in rings]
 
 
+def finish_off(z, teller, feats, until):
+    """The small things: a hole or a lug gains next to nothing in the search, so it stops before them. What is too much and what
+    is missing is looked at piece by piece here, and each piece gets the step that mends it, as long as the part has faces left"""
+    from .faces import of_solid
+    from .verify import simulate
+    try:
+        H = simulate([dict(f, body=0) for f in feats], 1)[0]
+        ds = [s.d for s in z.sides[:8]]
+        room, out = z.most - of_solid(H), list(feats)
+        for op in ("cut", "join"):
+            left = H - z.b if op == "cut" else z.b - H
+            if room < 2 or left.is_empty() or time.time() > until:
+                continue
+            for f in shells.details(teller, left, op, ds, time.time() + 0.6 * (until - time.time()), 24):
+                f = dict(f, body=0)
+                G = simulate([f], 1, start=[H])[0]
+                if G.is_empty() or f["type"] in ("fillet", "chamfer"):
+                    continue
+                before, after = (H - z.b).volume() + (z.b - H).volume(), (G - z.b).volume() + (z.b - G).volume()
+                if before - after < 0.5 * abs(H.volume() - G.volume()) or before - after < 2e-5 * z.b.volume():
+                    continue                      # it does as much harm as good
+                n = 2 + sum(sides(q.polygon(0.02)) for q in loops_of(f)) if f["type"] != "hole" else 2 * len(f["points"])
+                if n > room:
+                    continue
+                out.append(f)
+                room, H = room - n, G
+        trace("  finished off with %d more steps" % (len(out) - len(feats)))
+        return out
+    except (ValueError, RuntimeError, KeyError, IndexError, TypeError) as e:
+        trace("  not finished off:", type(e).__name__, e)
+        return feats
+
+
 def model(rec, m, tol, pick=0, patience=120, pool=()):
     """A complete history, or None. pool: steps that others have found."""
     from . import verify
@@ -781,13 +860,19 @@ def model(rec, m, tol, pick=0, patience=120, pool=()):
         elif turn:
             break
         new = [f for f in got[1] if id(f) not in old]
-        if not new:
+        if new:
+            z.offer(new)                          # and with those the puzzle is another one
+        try:
+            H = verify.simulate([dict(f, body=0, **({"op": "new"} if i == 0 else {})) for i, f in enumerate(got[1])], 1)[0]
+        except (ValueError, RuntimeError, KeyError, IndexError):
             break
-        z.offer(new)                              # and with those the puzzle is another one
+        if not z.refocus(H, until=time.time() + 0.25 * max(0.0, end - time.time())) and not new:
+            break
     if best is None or best[2] < 0.4:
         return None
     lost, feats, right = best
     feats[0]["op"] = "new"
+    feats = finish_off(z, h.teller, feats, max(end, time.time() + 0.12 * patience))
     overshoot([f for f in feats[1:] if f["type"] == "extrude"], m)
     for f in feats:
         f["body"] = 0

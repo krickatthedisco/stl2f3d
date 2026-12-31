@@ -605,6 +605,37 @@ def test_faces():
     assert n(block + M.cube((5.002, 20.004, 5)).translate((-.002, -.002, 4.99))) == 8
 
 
+def test_bar_with_bent_ends():
+    """An oval bar, bent at both ends and cut flat there: one profile led along line, arc, line, arc, line"""
+    from stl2f3d import along
+    from stl2f3d.loops import Loop
+    w = np.linspace(0, 2 * np.pi, 48, endpoint=False)
+    oval = np.c_[2.4 * np.cos(w), 5 * np.sin(w)]
+    at = lambda x, z: [float(x), 0.0, float(z)]
+    def arc(m, r, p, q):
+        h = (np.array(p) + q) / 2 - m
+        return dict(t="arc", a=at(*p), b=at(*q), mid=at(*(np.array(m) + r * h / np.hypot(*h))), c=at(*m), r=r)
+    c, s = np.cos(np.radians(30)), np.sin(np.radians(30))
+    p, q = (0, 100), (8 - 8 * c, 100 + 8 * s)
+    e = (q[0] + 12 * s, q[1] + 12 * c)
+    low = [(e[0], -e[1]), (q[0], -q[1]), (0, -100)]
+    path = [dict(t="line", a=at(*low[0]), b=at(*low[1])), arc((8, -100), 8.0, low[1], low[2]), dict(t="line", a=at(0, -100), b=at(0, 100)), arc((8, 100), 8.0, p, q), dict(t="line", a=at(*q), b=at(*e))]
+    n = along.tangent(path[0])
+    v = np.array([0.0, 1.0, 0.0])
+    u = np.cross(v, n)
+    o = np.array(path[0]["a"])
+    L = Loop([dict(t="spline", pts=oval + [o @ u, o @ v], closed=True)], oval + [o @ u, o @ v])
+    bar = verify.simulate([dict(type="sweep", op="new", body=0, path=path, loops=[L], plane=dict(n=n.tolist(), u=u.tolist(), v=v.tolist(), o=(n * (o @ n)).tolist(), offset=float(o @ n)))], 1)[0]
+    flat = np.array([c, 0, -s])                   # a slice off the inner side of the upper end
+    bar = bar - bar.trim_by_plane([0, 0, 1], 100).trim_by_plane(flat.tolist(), float(np.array(at(*q)) @ flat + 1.0))
+    V = np.asarray(bar.to_mesh64().vert_properties)[:, :3]
+    got = along.sweeps(bar, V, [0, 0, 1])
+    assert got, "no sweep"
+    assert [e["t"] for e in got[0]["path"]] == ["line", "arc", "line", "arc", "line"] and all(abs(e["r"] - 8) < 0.5 for e in got[0]["path"] if e["t"] == "arc"), got[0]["path"]
+    H = verify.simulate([dict(got[0], op="new")], 1)[0]
+    assert (bar - H).volume() < 0.01 * bar.volume()
+
+
 def test_bar_along_an_arc():
     """A bent bar is one outline and one sweep, not a stack of slabs"""
     from stl2f3d import tiles, turned

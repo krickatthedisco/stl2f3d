@@ -247,6 +247,7 @@ class Tiles:
                 self._native_index = index
 
             item = (bits, k, price, [f])
+            self.solids[id(item[3])] = b
 
             if key in index:
                 j = index[key]
@@ -370,6 +371,40 @@ class Tiles:
                     plane=dict(n=t(e), u=t(u), v=t(v), o=t(e * lo), offset=lo),
                     loops=[Loop([dict(t="line", a=P[i], b=P[(i + 1) % 4]) for i in range(4)], P)])
 
+    def numbered(self, f, deadline):
+        """The number of a step among the ready ones, whether it is new or was there already"""
+        from . import verify
+        old = len(self.ready)
+        self.register_tool(f, deadline + 2, 0.0)
+        if len(self.ready) > old:
+            return len(self.ready) - 1
+        bits = np.packbits(self.inside(verify.simulate([dict(f, op="new")], 1)[0])).tobytes()
+        return next((k for k, q in enumerate(self.ready) if q[0].tobytes() == bits), None)
+
+    def add_facets(self, deadline, most=10):
+        """A body with flat faces at a slant: its shadow extruded once, and one cut along each face that nothing stands on"""
+        from . import curves
+        from .retell import shadow
+        m, made, volume = self.m, 0, max(self.b.volume(), 1e-9)
+        flats = [q for q in self.flat_faces(0.012) if self.b.trim_by_plane(q[0].tolist(), q[1] + 0.03).volume() < 0.01 * volume]
+        if len(flats) < 3:
+            return 0
+        for s in sorted(self.sides, key=lambda s: -m.area[(np.abs(m.N @ s.d) < 0.02) | (np.abs(m.N @ s.d) > 0.9998)].sum())[:5]:
+            slant = [q for q in flats if 0.02 < abs(q[0] @ s.d) < 0.9998][:most]
+            if not slant or time.time() > deadline:
+                continue
+            rings = [np.asarray(p, float) for p in shadow(self.b, s.d)[0].simplify(0.01).to_polygons()]
+            q = curves.drawn(max(rings, key=area2), 1e-3, 0.06)
+            if q is None or q.area <= 0 or len(q.ents) > 60:
+                continue
+            lo, hi = float((m.V @ s.d).min()), float((m.V @ s.d).max())
+            base = self.numbered(dict(type="extrude", op="join", body=0, plane=self.tool_plane(s, lo), loops=[q], dir=1, distance=hi - lo, on_face=False), deadline)
+            cuts = [self.numbered(self.trim(n, off, s.d), deadline) for n, off, _ in slant]
+            if base is not None:
+                made += 1
+                self.known.append([(("ready", base), True)] + [(("ready", k), False) for k in dict.fromkeys(cuts) if k is not None])
+        return made
+
     def add_slanted_slabs(self, deadline):
         """A plate whose ends are not square to its walls: its outline, extruded once along the walls, and a cut along each end.
         The outline is that of the part between the two faces, without what stands on them."""
@@ -378,15 +413,7 @@ class Tiles:
         m, made, total = self.m, 0, self.m.area.sum()
         flats = self.flat_faces()
 
-        def put(f):
-            """Its number among the ready steps"""
-            from . import verify
-            old = len(self.ready)
-            self.register_tool(f, deadline + 2, 0.0)
-            if len(self.ready) > old:
-                return len(self.ready) - 1
-            bits = np.packbits(self.inside(verify.simulate([dict(f, op="new")], 1)[0])).tobytes()
-            return next((k for k, q in enumerate(self.ready) if q[0].tobytes() == bits), None)
+        put = lambda f: self.numbered(f, deadline)
         for s in sorted(self.sides, key=lambda s: -m.area[np.abs(m.N @ s.d) < 0.02].sum())[:12]:
             if m.area[np.abs(m.N @ s.d) < 0.02].sum() < 0.25 * total:
                 break
@@ -700,6 +727,40 @@ class Tiles:
             return 0
         found = [f for f in rods.loose(self.m, deadline) if self.register_tool(f, deadline + 2)]
         return len(found)
+
+    def add_led_bars(self, deadline):
+        """A bar of any profile led along a path with bent ends, and what is cut off its ends again"""
+        from . import along, curves, verify
+        from .puzzle import along_walls
+        from .retell import shadow
+        made = 0
+        for d in along_walls(self.m, 0.4)[:2]:
+            if time.time() > deadline:
+                break
+            for f in along.sweeps(self.b, self.m.V, d):
+                base = self.numbered(f, deadline)
+                if base is None:
+                    continue
+                made += 1
+                line = [(("ready", base), True)]
+                over = (verify.simulate([dict(f, op="new")], 1)[0] - self.b).decompose()
+                w = np.asarray(f["plane"]["v"], float)          # seen from the side the ends are cut in one go
+                for q in sorted(over, key=lambda q: -q.volume())[:6]:
+                    if q.volume() < 1e-4 * self.b.volume() or time.time() > deadline + 4:
+                        break
+                    c, lo, hi = shadow(q, w)
+                    u, v = frame(w)
+                    for p in c.offset(0.02).simplify(0.01).to_polygons():
+                        p = np.asarray(p, float)
+                        g = curves.drawn(p, 1e-3, 0.06) if area2(p) > 0.05 else None
+                        if g is None or len(g.ents) > 40:
+                            continue
+                        k = self.numbered(dict(type="extrude", op="join", body=0, dir=1, distance=float(hi - lo) + 1, on_face=False, loops=[g],
+                                               plane=dict(n=w.tolist(), u=u.tolist(), v=v.tolist(), o=(w * (lo - 0.5)).tolist(), offset=float(lo - 0.5))), deadline + 4)
+                        if k is not None:
+                            line.append((("ready", k), False))
+                self.known += [line[:1], line]
+        return made
 
     def add_arc_bars(self, deadline):
         """A bar that keeps its section all along an arc: one outline and one sweep, instead of a slab for every change of it"""
@@ -1359,8 +1420,10 @@ class Tiles:
             ("plates", self.add_plate_lofts, 0.22),
             ("bores", self.add_nozzle_bores, 0.14),
             ("bars", self.add_arc_bars, 0.08),
+            ("led", self.add_led_bars, 0.08),
             ("rods", self.add_rods, 0.12),
             ("slabs", self.add_slanted_slabs, 0.08),
+            ("facets", self.add_facets, 0.08),
             ("webs", self.add_webs, 0.10),
             ("drafts", self.add_drafts, 0.10),
             ("revolves", self.add_local_revolves, 0.10),
@@ -1375,12 +1438,12 @@ class Tiles:
             for name, generate, fraction in generators:
                 allocation += fraction
                 deadline = begun + allocation * (end - begun)
-                if name in ("plates", "bores"):   # they make the body and its openings: they get their time even if others were slow
+                if name in ("plates", "bores", "led"):   # they make the body and its openings: they get their time even if others were slow
                     deadline = max(deadline, min(time.time() + 4.0, self.until - 5.0))
                 if name == "rods":                # slow, but where there are any, nothing else can make them
                     deadline = max(deadline, min(time.time() + 12.0, self.until - 15.0))
 
-                if time.time() >= end and name not in ("plates", "bores", "rods"):
+                if time.time() >= end and name not in ("plates", "bores", "led", "rods"):
                     break
 
                 if time.time() >= deadline:
