@@ -1524,7 +1524,7 @@ def _attempt(m, path, unit_name, max_angle, limit, R, warnings, mode, pick, tell
     def told(feats, dev, ok):
         """The recipe for these features"""
         if r.bodies == 1 and not teeth:
-            feats = manner.sooner(feats)
+            feats = manner.sooner(feats, m if os.getenv("STL2F3D_GRAPH") == "1" else None)
         out = dict(format="stl2f3d-recipe", version=1, generator=__version__, units="mm", name=os.path.splitext(os.path.basename(path))[0],
                    source=dict(triangles=len(m.F), volume=round(m.volume, 3), area=round(float(m.area.sum()), 3),
                                bbox=[m.V.min(0).tolist(), m.V.max(0).tolist()], unit=unit_name),
@@ -1537,6 +1537,11 @@ def _attempt(m, path, unit_name, max_angle, limit, R, warnings, mode, pick, tell
                 if feature["type"] == "chamfer":
                     feature["edges"] = list(feature["edges"])
             finish_bevels(m, out["features"])
+            from .pockets import pockets, align_loft
+            out["features"] = pockets(out["features"])
+            for f in out["features"]:
+                align_loft(f)
+            manner.limit_chains(out["features"])
         out["cost"], out["slivers"] = round(float(retell.cost(feats, m.volume)), 1), sum(retell.sliver(f, m.volume) for f in feats)
         out["way"] = mode
         out["longest"] = max([len(q.ents) for f in feats for q in retell.loops_of(f)] or [0])
@@ -1574,6 +1579,12 @@ def _attempt(m, path, unit_name, max_angle, limit, R, warnings, mode, pick, tell
         g = whole.to_mesh64()
         if len(g.tri_verts):
             N = Mesh(np.asarray(g.vert_properties)[:, :3], np.asarray(g.tri_verts).astype(int))
+            if r.bodies == 1 and not teeth and os.getenv("STL2F3D_GRAPH") == "1":
+                from .endplane import refine
+                try:
+                    feats, whole, N = refine(m, feats, r, whole, N, log)
+                except (ValueError, ArithmeticError, RuntimeError, IndexError) as exc:
+                    log("Keeping the flat end after plane comparison: %s" % exc)
             cut = blended(feats)
             dev = verify.compare(m, N, turns, cut, limit=limit)
             dev["volume"] = round(whole.volume(), 3)

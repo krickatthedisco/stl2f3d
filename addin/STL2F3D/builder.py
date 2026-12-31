@@ -547,7 +547,9 @@ class Builder(construct.Construct):
         else:
             inp.setOneSideExtent(dist, side)
         self.limit(inp, f)
-        e = self.finish(f, ex.add(inp))
+        e = ex.add(inp)
+        self.finish(f, e)
+        # A separate tool is consumed by Combine. Its extrusion owns the distance.
         d = af.DistanceExtentDefinition.cast(e.extentOne)
         if d:
             self.param(f, d.distance, "depth" if f["op"] == "cut" else "height")
@@ -1248,6 +1250,8 @@ class Builder(construct.Construct):
             if abs(dot(p, f["plane"]["n"]) - f["plane"]["offset"]) > 0.01:
                 continue
             e, was = self.made[f["id"]], self.bulk(g)
+            if not hasattr(e, "extentOne"):  # Combine has no editable extrusion extent.
+                continue
             try:
                 one = e.extentOne.distance.expression
                 e.timelineObject.rollTo(True)
@@ -1513,6 +1517,35 @@ class Builder(construct.Construct):
             return inp
         self.repeat(f, pf, make)
 
+    def replay_step(self, f, tl, before):
+        """Retry a failed boolean as an independent tool and a native combine."""
+        self.who = None
+        loose, count = len(self.free), len(self.order)
+        try:
+            getattr(self, f["type"])(f)
+            return
+        except (RuntimeError, Failed) as exc:
+            if not isinstance(exc, NoTarget):
+                if (f["type"] not in ("extrude", "loft") or f.get("op") not in ("join", "cut")
+                        or len(self.parts(f)) != 1 or len(self.order) != count
+                        or not any(key in str(exc) for key in ("ASM_EDGECOIN", "ASM_INCONS_VERT", "ASM_BAD_COIN", "ASM_BODY_VERTEX_CRUMBLE"))):
+                    raise
+            reason = str(exc).splitlines()[0][:100] if str(exc) else type(exc).__name__
+        for k in range(tl.count-1, before-1, -1):
+            try:
+                tl.item(k).entity.deleteMe()
+            except (RuntimeError, AttributeError):
+                pass
+        if tl.count != before:
+            raise Failed("Could not roll back the failed step: " + reason)
+        del self.free[loose:]
+        self.log.append("%s: retrying with a separate tool (%s)" % (f["name"], reason))
+        self.who = "apart"
+        try:
+            getattr(self, f["type"])(f)
+        finally:
+            self.who = None
+
     def run(self):
         failed = []
         self.who = None
@@ -1538,20 +1571,7 @@ class Builder(construct.Construct):
                 failed.append(dict(id=f["id"], name=f["name"], type=f["type"], trace="", error="left out, because the build took too long"))
                 continue
             try:
-                for self.who in (None, "apart"):
-                    try:
-                        getattr(self, f["type"])(f)
-                        break
-                    except NoTarget as e:
-                        if self.who == "apart":
-                            raise
-                        for k in range(tl.count - 1, before - 1, -1):
-                            try:
-                                tl.item(k).entity.deleteMe()
-                            except (RuntimeError, AttributeError):
-                                pass
-                        self.log.append("%s: tried again (%s)" % (f["name"], str(e)[:60]))
-                self.who = None
+                self.replay_step(f, tl, before)
                 if self.r.get("trace"):                 # for looking into a build that comes out wrong
                     mine = self.bodies.get(f.get("body"), [])
                     self.log.append("after %s: %d bodies in the design; body %s: %s" % (

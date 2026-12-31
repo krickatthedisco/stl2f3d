@@ -397,7 +397,7 @@ def marks(feats, m, solid, volume, tol=1e-3):
         return feats
 
 
-def sooner(feats):
+def sooner(feats, source=None):
     """A rim is rounded before something else is put on it: a bar that stands across the edge of a plate leaves no room for the
     fillet to end, and Fusion refuses it. So the roundings of an edge that a later boss touches come right after the step that
     makes the edge. The others stay at the end."""
@@ -444,6 +444,21 @@ def sooner(feats):
                     P = np.vstack([P] + [rim(h, np.asarray(e["p"], float)) for e in es])
                 first = h is not None and not f.get("vertical") and "variable" not in f and feats[h].get("op") in ("new", "join") and \
                     any(j > h and closest(P, T)[0].min() < 1.1 * max(f["size"], f["size2"]) + 0.05 for j, T in tools.items())
+                if first and source is not None and feats[h]["type"] == "extrude":
+                    # A later pad may continue a wall straight through this rim.
+                    # Rounding the entire rim early would leave a groove at the join.
+                    axis = np.asarray(feats[h]["plane"]["n"])
+                    offset = axis * min(.3, .4*f["size"])
+                    for j, tool in tools.items():
+                        if j <= h:
+                            continue
+                        near = P[closest(P, tool)[0] < .03]
+                        if len(near) < 2:
+                            continue
+                        a, b = (closest(near + sign*offset, source)[0] for sign in (-1,1))
+                        if np.count_nonzero((a < .025) & (b < .025)) >= 2:
+                            first = False
+                            break
                 (early.setdefault(h, []) if first else late).append((f, es))
         if not early:
             return feats
@@ -581,3 +596,19 @@ def in_order(feats, bodies=1):
     except (ValueError, RuntimeError, KeyError, IndexError, AttributeError, TypeError):
         return feats
     return out + tail
+
+
+def limit_chains(features):
+    """Keep late rim fillets on the measured edges when several pads meet."""
+    rims = []
+    for f in reversed(features):
+        if f["type"] not in ("chamfer", "fillet"):
+            break
+        if f["type"] == "fillet" and not f.get("vertical") and "variable" not in f:
+            rims.append(f)
+    for f in rims:
+        hosts = {e["host"] for e in f["edges"] if e.get("host") is not None}
+        if len(hosts) > 1:
+            for g in rims:
+                if g["size"] == f["size"] and any(e.get("host") in hosts for e in g["edges"]):
+                    g["solo"] = True

@@ -332,6 +332,8 @@ def centre(P):
     x, y = P[:, 0], P[:, 1]
     x2, y2 = np.roll(x, -1), np.roll(y, -1)
     w = x * y2 - x2 * y
+    if abs(w.sum()) <= 1e-12 * max(1., abs(w).sum()):
+        return np.mean(P, axis=0)
     return np.array([((x + x2) * w).sum(), ((y + y2) * w).sum()]) / (3 * w.sum())
 
 

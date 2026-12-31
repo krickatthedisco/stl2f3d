@@ -793,6 +793,30 @@ def test_bevel_end():
     assert np.allclose(edge["p"], [9,1,0])
 
 
+def test_split_bevel_strip():
+    from scipy.spatial import ConvexHull
+    from stl2f3d.bevels import strips
+    profile = np.array([[0.,0.], [4.,0.], [5.,1.], [5.,4.], [0.,4.]])
+    v = np.vstack([np.column_stack((profile, np.full(5, z))) for z in (0, 6)])
+    hull = ConvexHull(v)
+    f = hull.simplices.copy()
+    a,b,c = v[f].transpose(1,0,2)
+    rev = (np.cross(b-a,c-a)*hull.equations[:,:3]).sum(1) < 0
+    f[rev] = f[rev,::-1]
+    # Split every triangle at its centroid. Both support rails remain continuous.
+    ids = np.arange(len(f)) + len(v)
+    refined = np.vstack([np.column_stack((f[:,i], f[:,(i+1)%3], ids)) for i in range(3)])
+    vertices = np.vstack((v, v[f].mean(1)))
+    strip, = strips(mesh.Mesh(vertices,refined))
+    assert np.allclose(strip[0], [5.,0.,3.]) and abs(strip[2]-1) < 1e-7
+    assert not list(strips(mesh.Mesh(vertices,refined[:-1])))
+
+
+def test_flat_section_centroid():
+    from stl2f3d.skins import centre
+    assert np.allclose(centre(np.array([[0.,0.],[1.,1.],[2.,2.]])), [1,1])
+
+
 def test_opposed_bores():
     from stl2f3d.recognize import group_holes
     from stl2f3d.semantics import patterns
@@ -896,6 +920,45 @@ def test_face_graph():
     check(base - bore - taper, ['countersink'])
     check(base + recess, [])
     check(base - bore.translate((0,0,4)), ['simple'])
+
+
+def test_opposed_pockets():
+    from stl2f3d.pockets import pockets, align_loft
+    def ring(points):
+        return dict(points=points, curves=[dict(t="line",a=i,b=(i+1)%len(points))
+                    for i in range(len(points))], constraints=[], dims=[])
+    square = [[1,1],[3,1],[3,3],[1,3]]
+    tool = ring(square)
+    base = ring([[0,0],[4,0],[4,4],[0,4]])
+    base["points"].extend(square[::-1])
+    base["curves"].extend(dict(t="line",a=4+i,b=4+(i+1)%4) for i in range(4))
+    def pad(s,z,h,op):
+        pl = dict(u=[1,0,0],v=[0,1,0],n=[0,0,1],o=[0,0,z],offset=z)
+        return dict(type="extrude",op=op,body=0,plane=pl,dir=1,distance=h,sketch=s)
+    fs = [pad(tool,2,5,"new"),pad(base,0,10,"join"),dict(type="fillet",edges=[dict(host=1)])]
+    got = pockets(fs)
+    assert [f["distance"] for f in got[:3]] == [10,2,3]
+    assert got[2]["dir"] == -1 and got[2]["plane"]["offset"] == 10
+    assert got[-1]["edges"][0]["host"] == 0 and len(base["points"]) == 8
+    assert pockets(fs+[dict(type="mirror",of=[1])])[-1]["of"] == [1]
+    base["points"][4] = [1.1,3]
+    assert pockets(fs) is fs
+    loft = dict(type="loft",sketch=tool,sketch2=ring([[2,1],*square[1:],square[0]]))
+    align_loft(loft)
+    assert np.allclose(loft["sketch2"]["points"],square)
+    loft["sketch2"] = ring([[2,1.05],*square[1:],square[0]])
+    align_loft(loft)
+    assert len(loft["sketch2"]["points"]) == 5
+
+
+def test_fillet_chains():
+    from stl2f3d.manner import limit_chains
+    def rim(*hosts):
+        return dict(type="fillet",size=1,edges=[dict(host=h) for h in hosts])
+    fs = [rim(1),dict(type="extrude"),rim(1),rim(2,1),rim(3)]
+    limit_chains(fs)
+    assert [bool(f.get("solo")) for f in fs] == [False,False,True,True,False]
+
 
 
 if __name__ == "__main__":
