@@ -6,6 +6,7 @@ import numpy as np
 
 FLAT, SMOOTH, ALIKE = np.cos(np.radians(0.4)), np.cos(np.radians(24)), 2.6
 HAIR = 0.03                                       # mm: steps between walls that are meant to be one
+FILM = 0.08                                       # mm: thinner than this is nothing anybody drew
 
 
 def across(m, patch, N, of, along, turns=24):
@@ -96,15 +97,28 @@ def label(m, hair=HAIR):
     return face[patch]
 
 
-def count(m):
-    return int((np.unique(label(m)) >= 0).sum()) if len(m.F) else 0
+def count(m, solid=None):
+    """solid: the same as a body made in the simulation. There a circle has corners, and where a cut ends just at a round wall a film
+    of a few hundredths is left that Fusion does not know: faces with next to nothing behind them do not count"""
+    if not len(m.F):
+        return 0
+    face = label(m)
+    n = int(face.max()) + 1
+    if n < 1:
+        return 0
+    area = np.bincount(face + 1, weights=m.area, minlength=n + 1)[1:]
+    real = area > 0
+    if solid is not None:
+        behind = np.asarray(solid.winding_number(np.ascontiguousarray(m.V[m.F].mean(1) - FILM * m.N))) != 0
+        real &= np.bincount(face + 1, weights=m.area * behind, minlength=n + 1)[1:] > 0.5 * area
+    return int(real.sum())
 
 
 def of_solid(b):
     """Faces of a simulated solid"""
     from .mesh import Mesh
     g = b.to_mesh64()
-    return count(Mesh(np.asarray(g.vert_properties)[:, :3], np.asarray(g.tri_verts).astype(int)))
+    return count(Mesh(np.asarray(g.vert_properties)[:, :3], np.asarray(g.tri_verts).astype(int)), b)
 
 
 def sides(P, within=None):
@@ -165,4 +179,4 @@ def shape(m, made, solid, feats):
         except (ValueError, RuntimeError, IndexError, KeyError):
             shares.append(0.0)
     share = shares[1] if len(shares) > 1 else 0.0
-    return dict(part=_part[key], made=count(made), edges=sum(len(f.get("edges", [])) for f in feats if f["type"] in ("fillet", "chamfer")), pieces=sum(f.get("op") in ("new", "join") and "of" not in f and not f.get("mark") for f in feats), first=round(share, 3), biggest=round(max(shares), 3))
+    return dict(part=_part[key], made=count(made, solid), edges=sum(len(f.get("edges", [])) for f in feats if f["type"] in ("fillet", "chamfer")), pieces=sum(f.get("op") in ("new", "join") and "of" not in f and not f.get("mark") for f in feats), first=round(share, 3), biggest=round(max(shares), 3))

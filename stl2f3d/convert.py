@@ -1088,6 +1088,8 @@ def absurd(rec):
     more = f["made"] / faces.allowed(f["part"])
     wrong = 100 * max(0.0, 0.9 - (rec.get("deviation") or {}).get("within", 0.0))
     less = (0.85 * f["part"] - 3) / max(1, f["made"] + f.get("edges", 0))
+    if rec.get("complete"):                       # right everywhere: nothing can be missing (a thread, say, has no faces here)
+        less = 1.0
     return round(wrong + 30 * float(np.log2(max(1.0, more))) + 15 * float(np.log2(max(1.0, less))) + 1.0 * max(0, f["pieces"] - 5) + 8 * max(0.0, 0.4 - f["first"]) +
                  12 * max(0.0, 0.85 * f.get("biggest", 0.0) - f["first"]), 2)
 

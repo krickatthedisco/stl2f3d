@@ -653,6 +653,8 @@ def test_faces_before_accuracy():
     plain, busy, glued, scrap = told(.95, 44), told(.99, 160), told(.97, 44, pieces=22), told(.96, 44, first=.02)
     assert histories([busy, glued, scrap, plain])[0] is plain
     wrong, more = told(.76, 45), told(.95, 78)
+    exact = dict(features=[], complete=True, deviation=dict(within=1., max=.0), faces=dict(part=49, made=7, pieces=1, first=1.))
+    assert absurd(exact) == 0                     # a nut whose thread has no faces in the simulation
     bare = told(.955, 20)                         # half the faces: small features are missing
     assert histories([bare, plain])[0] is plain
     assert histories([wrong, more])[0] is more    # but a few faces more are better than a wrong part

@@ -510,6 +510,9 @@ def as_holes(feats, bodies=1, most=30.0):
                     inside = lambda P: float((np.abs(H.winding_number(P)) > 0.5).mean())
                     ends = [np.mean([inside(c + 0.6 * r[0] * rim + n * h) for c in C]) for h in (-0.05, deep + 0.05)]
                     wall = min(inside(c + (r[0] + 0.05) * rim + n * k * deep) for c in C for k in (0.1, 0.5, 0.9))
+                    if wall <= 0.9 and max(ends) < 0.05:        # drilled through the two walls of a pipe or a box, with nothing between them
+                        full = [[inside(c + (r[0] + 0.05) * rim + n * k * deep) for k in np.linspace(0.03, 0.97, 33)] for c in C]
+                        wall = min(min(max(q[:12]), max(q[-12:])) for q in full)
                     if wall > 0.9 and min(ends) < 0.05 and (max(ends) < 0.05 or max(ends) > 0.95):
                         down = ends[0] < 0.05     # from here into the material, or the other way about
                         through = bool(max(ends) < 0.05)

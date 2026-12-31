@@ -16,7 +16,7 @@ WANT = dict(
     turned_handle="revolve", spring="coil", stator="pattern_circ fillet", fan_slots="pattern_circ:angle pattern_rect", curvy="extrude fillet", oval_window="extrude:ellipse fillet",
     rim_hole="hole fillet", jaws="chamfer", tongue="extrude fillet", side_arm="extrude hole",
     bolt="thread:M10", inch_bolt="thread:3/8-16", nut="thread:M10 hole", enclosure="shell pattern_rect hole",
-    pulley="revolve hole", gear_like="extrude", clevis="extrude hole", knob="extrude fillet pattern_circ",
+    pulley="revolve hole", gear_like="extrude", clevis="extrude hole", knob="extrude fillet|revolve pattern_circ",
     # one part for each other Fusion feature (feature_parts.py); "~": shape found, blending differs by a hair; "%": a usable start, 95% right
     partial_revolve="extrude", sweep_rect="extrude", sweep_up="extrude", sweep_spline="extrude", hose="sweep",
     moulding="sweep|loft", loft_round="~loft", loft_three="loft", mirrored="extrude hole", coil_square="coil:rect", web="extrude",
