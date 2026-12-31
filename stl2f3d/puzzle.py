@@ -822,6 +822,7 @@ def model(rec, m, tol, pick=0, patience=120, pool=()):
     global STEP, LINE
     STEP, LINE = PRICES[pick % 3]
     t0 = time.time()
+    patience *= 0.75                              # what is found still has to be rounded, checked and told, and that takes its time too
     end = t0 + patience
     h = Hand(rec, m, tol, end)
     h.teller.rough = 0.02
@@ -866,6 +867,10 @@ def model(rec, m, tol, pick=0, patience=120, pool=()):
         new = [f for f in got[1] if id(f) not in old]
         if new:
             z.offer(new)                          # and with those the puzzle is another one
+        if got[2] < 0.88:                         # still far off: there is nothing to refine yet, the same points once more
+            if not new:
+                break
+            continue
         try:
             H = verify.simulate([dict(f, body=0, **({"op": "new"} if i == 0 else {})) for i, f in enumerate(got[1])], 1)[0]
         except (ValueError, RuntimeError, KeyError, IndexError):
@@ -876,7 +881,7 @@ def model(rec, m, tol, pick=0, patience=120, pool=()):
         return None
     lost, feats, right = best
     feats[0]["op"] = "new"
-    feats = finish_off(z, h.teller, feats, max(end, time.time() + 0.12 * patience))
+    feats = finish_off(z, h.teller, feats, max(end, time.time() + 0.05 * patience))
     overshoot([f for f in feats[1:] if f["type"] == "extrude"], m)
     for f in feats:
         f["body"] = 0

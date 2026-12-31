@@ -1046,7 +1046,8 @@ def _history(m, path, unit_name, max_angle, limit, R, warnings, log, budget, hin
     if (start if not k else more[k - 1])[0].lstrip("=") not in SKINS and time.time() < t0 + budget - 30 and (best["slivers"] or best["longest"] > 13 or len(best["features"]) > 9 or patched):
         # correct, but would a person tell it like this?
         way = start if not k else more[k - 1]
-        for t, r in enumerate(search(args, [(*way, t) for t in range(3)], left(min(240, 90 + 8 * took)))):
+        right = not found[0][0][2] and not found[0][0][1]
+        for t, r in enumerate(search(args, [(*way, t) for t in range(3)], left(min(40, 20 + 3 * took) if right else min(240, 90 + 8 * took)))):
             if r is not None:
                 found.append((rate(r[0], limit), 100 + t, r))
                 log("told differently (%d): %d features, off by %s mm" % (t, len(r[0]["features"]), (r[0]["deviation"] or {}).get("max")))
@@ -1350,10 +1351,10 @@ def search(args, variants, patience=1e9):
 
                         # the plainest way of reading it knows most about what things are for: let it finish
                         first = any(variants[q][:2] in (("first", 0), ("@first", 0)) for _, q, _ in busy.values())
-                        if points < 5 * STEP:
-                            deadline = min(deadline, now + first * max(10., now - begun))
+                        if points < 15 * STEP:    # right, with the faces the part has and few steps: what more could the others find
+                            deadline = min(deadline, now + first * min(25., max(8., now - begun)))
                         else:
-                            factor = 0.5 if points < 10 * STEP else 1.
+                            factor = 0.3 if points < 30 * STEP else 1.
                             deadline = min(
                                 deadline,
                                 now + max(15., factor * (now - begun))
