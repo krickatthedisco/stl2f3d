@@ -831,7 +831,7 @@ def best_history(m, path, unit_name, max_angle, limit, R, warnings, log, budget,
     log("%d hair-thin slits, as for printing in vase mode: they are cut last" % len(cuts))
     m = body
     # a wing, a float or a tail, most likely: lofted along its span, and then tubes and pockets
-    ways = [("wing", 0), ("wing", 2), ("wing", 1), ("hand", 1), ("first", 0), ("hand", 0), ("shell", 0), ("=first", 0)]
+    ways = [("wing", 0), ("wing", 2), ("wing", 1), ("hand", 1), ("first", 0), ("hand", 0), ("shell", 0), ("shell", 5), ("puzzle", 0), ("=first", 0)]
     both = histories([(rate(r[0], limit), k, r) for k, r in enumerate(search((m, path, unit_name, max_angle, limit, R, list(warnings)), ways, 0.8 * budget)) if r is not None])
     if both and (both[0][2][0]["deviation"] or {}).get("within", 0) > 0.6:
         rec, _, feats = both[0][2][:3]
@@ -966,7 +966,7 @@ def _history(m, path, unit_name, max_angle, limit, R, warnings, log, budget, hin
         if len(m.F) > 400:                        # many small faces: mostly roundings, or a skin that no sketch explains
             # those that see at once whether they are any use come early
             ways = [("first", 0), ("relief", 0), ("blades", 0), ("rods", 0), ("puzzle", 0), ("=puzzle", 0), ("puzzle", 1), ("puzzle", 5), ("hand", 3), ("hand", 4), ("hull", 0), ("wing", 0), ("wing", 2), ("hand", 0), ("=first", 0), ("hand", 1), ("=hand", 0), ("hand", 2),
-                    ("=hand", 1), ("hull", 1), ("=story", 0), ("shell", 0)] + [("!first", 0)] * (len(m.F) > THIN)
+                    ("=hand", 1), ("hull", 1), ("=story", 0), ("shell", 5), ("shell", 0)] + [("!first", 0)] * (len(m.F) > THIN)
             ways = [w for w in ways if w not in tried]
             tried |= set(ways)
             both = [(rate(r[0], limit), k, r) for k, r in enumerate(search(args, ways, left((0.66 if len(m.F) > THIN else 0.6) * budget))) if r is not None]
@@ -1027,7 +1027,7 @@ def _history(m, path, unit_name, max_angle, limit, R, warnings, log, budget, hin
         steps = [("puzzle", 0), ("=puzzle", 0), ("puzzle", 1), ("puzzle", 5), ("hand", 4), ("hand", 0), ("=first", 0), ("=hand", 0), ("hand", 1), ("hand", 2), ("hand", 3), ("=hand", 1), ("=hand", 2)]
         rest, more = more, steps + more           # step by step, as a person would
         if far:                                   # also without its roundings; what helps most often goes first
-            skins = [("wing", 0), ("wing", 2), ("rods", 0), ("blades", 0), ("shell", 0)]
+            skins = [("wing", 0), ("wing", 2), ("rods", 0), ("blades", 0), ("shell", 5), ("shell", 0)]
             more = [("=story", 0), ("divide" + soft, 0), ("=first", 0)] + skins + [("=divide", 0), ("story", 0), ("first" + soft, 1), ("=story", 1), ("==story", 0),
                     ("story", 1), ("==first", 0), ("repair" + soft, 0), ("==divide", 0), ("=story", 2)] + rest
             more = steps + [("=divide", 0)] + more

@@ -805,7 +805,7 @@ def weed(feats, b, until):
 
 def shell(rec, m, tol, pick=0, patience=200):
     """A complete history for a lofted, hollow part, or None. pick: how to read its slices; as they are, with the
-    openings bridged, or with a skin stretched round them."""
+    openings bridged, or with a skin stretched round them; from 3 on, the same with fewer sections."""
     from .retell import ways
     until = time.time() + patience
     b = air.solid_of(m)
@@ -820,7 +820,7 @@ def shell(rec, m, tol, pick=0, patience=200):
         if any(abs(a @ q) > 0.999 for q in seen) or best and (best[2] < 0.35 * m.volume or time.time() > until - 0.6 * patience or len(seen) > 2):
             continue
         seen.append(a)
-        got = weed([f for _, f in Stack(b, a, 81, gap).lofts(0.05, until - 0.3 * patience)], b, until - 0.2 * patience)
+        got = weed([f for _, f in Stack(b, a, 81, gap).lofts(0.05 if pick < 3 else 0.25, until - 0.3 * patience)], b, until - 0.2 * patience)
         trace("  along", a.round(3), gap or "", "misses", round(got[2], 1), "of", round(m.volume, 1))
         if best is None or got[2] < best[2]:
             best = got
