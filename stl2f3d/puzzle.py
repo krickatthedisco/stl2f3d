@@ -18,7 +18,7 @@ import time
 import numpy as np
 from . import air, shells
 from .mesh import area2, frame
-from .faces import count as count_faces, sides
+from .faces import allowed, count as count_faces, sides
 from .retell import cost, drilled, loops_of, shadow, ways
 from .tiles import Tiles
 
@@ -39,7 +39,7 @@ class Side:
         self.z = P @ self.d
         self.Q = np.ascontiguousarray(np.c_[P @ self.u, P @ self.v])
         self.slab = np.searchsorted(self.levels, self.z)            # 0: below everything, k: between levels k-1 and k
-        self.cs, self.price, self.n, self.A = [], [], [], None
+        self.cs, self.price, self.n, self.m, self.A = [], [], [], [], None          # n, m: faces it makes as something added, and as a cut
 
     def pack(self, one):
         """Only one point of each kind, those of one slab next to each other"""
@@ -74,9 +74,9 @@ class Puzzle(Tiles):
             self.T = self.inside(self.b)
         self.w = np.r_[np.full(2 * count, 50.0 / count), np.full(len(loose), 40.0 / len(loose))]
         self.lo, self.hi = lo, hi
-        self.sides, self.ready, self.known = [], [], []
-        self.budget = max(6, count_faces(m))
-        self.over, self.room = 30 / np.log(2) / self.budget, self.budget
+        self.sides, self.ready, self.known, self.shades = [], [], [], {}
+        self.budget = allowed(count_faces(m))
+        self.over, self.room, self.count = 30 / np.log(2) / self.budget, self.budget, {}
 
     def block(self):
         """Something to drill in: it holds every point there is, also those where nothing is left of the part"""
@@ -134,6 +134,11 @@ class Puzzle(Tiles):
                     q = q.offset(0.06, J, 2.0) ^ cs
                     if not q.is_empty() and q.area() > small:
                         keep(max(q.decompose(), key=lambda w: w.area()))
+
+            # whatever lies outside the outline: one cut gives a profile its shape from another side
+            x0, y0, x1, y1 = outline.bounds()
+            keep(md.CrossSection.square((x1 - x0 + 2, y1 - y0 + 2)).translate((x0 - 1, y0 - 1)) - outline)
+            pieces(md.CrossSection.square((x1 - x0, y1 - y0)).translate((x0, y0)) - outline, 6)
 
             def apart(cs, r):
                 """A section taken to pieces: the blocks thicker than 2r, and the webs between them, led on into the blocks"""
@@ -257,7 +262,33 @@ class Puzzle(Tiles):
         n = [sum(sides(p) for p in c.to_polygons()) for c in s.cs[old:]]
         s.price += [STEP + LINE * min(200, k) for k in n]
         s.n += [k + 1 for k in n]                 # one face for each side, and one at the end
+        over = self.shade(s.d)
+        s.m += [sum(sides(p, over) for p in c.to_polygons()) + 1 for c in s.cs[old:]]
         s.A = A if s.A is None else np.vstack([s.A, A])
+
+    def shade(self, d):
+        """The part seen along d, a hair larger, in the directions of frame(d)"""
+        import manifold3d as md
+        key = tuple(np.round(d, 5))
+        if key not in self.shades:
+            self.shades[key] = shadow(self.b, np.asarray(d, float))[0].simplify(0.01).offset(0.03, md.JoinType.Miter, 2.0)
+        return self.shades[key]
+
+    def cut_faces(self, group):
+        """Faces that ready steps leave where they are cut out"""
+        n = 1
+        for f in group:
+            for q in loops_of(f):
+                P = q.polygon(0.02)
+                if f["type"] == "extrude":        # from the plane of its sketch into the directions of frame()
+                    pl = f["plane"]
+                    d = np.asarray(pl["n"], float)
+                    u, v = frame(d)
+                    X = P[:, :1] * np.asarray(pl["u"], float) + P[:, 1:] * np.asarray(pl["v"], float) + np.asarray(pl["o"], float)
+                    n += sides(np.c_[X @ u, X @ v], self.shade(d))
+                else:
+                    n += sides(P)
+        return n
 
     @staticmethod
     def corners(p):
@@ -341,7 +372,10 @@ class Puzzle(Tiles):
             s.pack(one)
         self.R = np.array([q[1][one] for q in self.ready], np.float32).reshape(-1, len(one))
         self.p = np.array([q[2] for q in self.ready])
-        self.n = np.array([sum(sides(e.polygon(0.02)) for f in q[3] for e in loops_of(f)) + 1 for q in self.ready], float)
+        for q in self.ready:                      # one may have been replaced by a simpler one
+            if id(q[3]) not in self.count:
+                self.count[id(q[3])] = sum(sides(e.polygon(0.02)) for f in q[3] for e in loops_of(f)) + 1, self.cut_faces(q[3]), q[3]
+        self.n = np.array([self.count[id(q[3])][:2] for q in self.ready], float).reshape(-1, 2).T
         self.holes = np.array([any(f["type"] == "hole" for f in q[3]) for q in self.ready], bool)      # those only cut
 
     def bits(self, t):
@@ -364,7 +398,8 @@ class Puzzle(Tiles):
 
     def faces(self, line):
         """About as many faces this line makes"""
-        return float(sum(self.n[q[0][1]] if q[0][0] == "ready" else self.sides[q[0][0]].n[q[0][1]] for q in line))
+        return float(sum(self.n[0 if q[1] else 1][q[0][1]] if q[0][0] == "ready" else
+                         (self.sides[q[0][0]].n if q[1] else self.sides[q[0][0]].m)[q[0][1]] for q in line))
 
     def scrap(self, line):
         """Points for a history that cannot begin with its biggest shape, because something is cut before that would harm it"""
@@ -422,7 +457,7 @@ class Puzzle(Tiles):
             v = c - low
             j = v.argmax(1)
             r = np.arange(len(s.cs))
-            price = np.asarray(s.price) + self.over * np.maximum(0.0, np.asarray(s.n) - max(0.0, self.room))
+            price = np.asarray(s.price) + self.over * np.maximum(0.0, np.asarray(s.n if add else s.m) - max(0.0, self.room))
             for a, b in there.get((i, add), ()) if there else ():
                 gain = c[:, b] - c[:, a] - price + STEP
                 q = int(gain.argmax())
@@ -436,7 +471,7 @@ class Puzzle(Tiles):
                 if hi > lo:
                     top = float(gain[q]), (i, q, lo, hi)
         if self.ready:
-            gain = (self.R @ g - self.p - self.over * np.maximum(0.0, self.n - max(0.0, self.room))) * noise(len(self.ready))
+            gain = (self.R @ g - self.p - self.over * np.maximum(0.0, self.n[0 if add else 1] - max(0.0, self.room))) * noise(len(self.ready))
             gain = np.where(self.holes, -1.0, gain) if add else gain
             q = int(gain.argmax())
             if gain[q] > top[0]:

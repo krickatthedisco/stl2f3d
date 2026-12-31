@@ -83,8 +83,9 @@ def of_solid(b):
     return count(Mesh(np.asarray(g.vert_properties)[:, :3], np.asarray(g.tri_verts).astype(int)))
 
 
-def sides(P):
-    """Faces that stand on an outline, by the same rule: a curve is one of them, however many points it has"""
+def sides(P, within=None):
+    """Faces that stand on an outline, by the same rule: a curve is one of them, however many points it has. within: an area;
+    a side that runs outside it cuts through the air and makes no face"""
     P = np.asarray(P, float)
     d = np.roll(P, -1, 0) - P
     long = np.hypot(*d.T)
@@ -108,7 +109,18 @@ def sides(P):
     d, a = d / long[:, None], np.roll(long, 1)
     crease = (np.roll(d, 1, 0) * d).sum(1) < SMOOTH
     step = (np.maximum(long, a) > ALIKE * np.minimum(long, a)) & (np.maximum(long, a) > 0.02 * long.sum())
-    return max(1, int((crease | step).sum()))
+    new = crease | step
+    if within is None or within.is_empty():
+        return max(1, int(new.sum()))
+    k = np.cumsum(new) % max(1, int(new.sum()))   # which side each piece belongs to, all the way round
+    mid = np.ascontiguousarray(np.vstack([P + d * (long * t)[:, None] for t in (0.2, 0.5, 0.8)]))
+    there = np.asarray(within.winding_number(mid)) != 0
+    return len(np.unique(np.tile(k, 3)[there]))
+
+
+def allowed(part):
+    """As many faces may be made for a part that has so many: the counts differ a little where edges are rounded"""
+    return 1.1 * part + 3
 
 
 _part = {}                                        # the original is counted once
