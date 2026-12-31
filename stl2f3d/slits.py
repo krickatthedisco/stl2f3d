@@ -1621,6 +1621,52 @@ def gaps(m, least=0.4):
     return out
 
 
+def together(found, play=0.08):
+    """Gaps that lie in one plane, give or take, belong in one sketch: a rib that others cross falls into a dozen pieces, each
+    with a plane of its own that is a hair off. play: how far the plane they share may be from where each of them is"""
+    if len(found) < 2:
+        return found
+    rows = []
+    for n, lo, hi, c in found:
+        n = np.asarray(n, float)
+        P = np.vstack([np.asarray(p, float) for p in c.to_polygons()])
+        rows.append((n, lo, hi, c, P @ np.array(frame(n)) + n * (lo + hi) / 2))
+    left, out = sorted(range(len(rows)), key=lambda i: -rows[i][3].area()), []
+
+    def plane(ids):
+        """The plane they share, or None if one of them is too far from it"""
+        X = np.vstack([rows[i][4] for i in ids])
+        o = X.mean(0)
+        n = np.linalg.eigh((X - o).T @ (X - o))[1][:, 0]
+        n = n if n @ rows[ids[0]][0] > 0 else -n
+        return (n, float(o @ n)) if abs((X - o) @ n).max() < play and all(abs(n @ rows[i][0]) > 0.999 for i in ids) else None
+    while left:
+        ids, at = [left.pop(0)], None
+        wide = lambda i: rows[i][2] - rows[i][1]
+        for i in list(left):
+            if abs(rows[i][0] @ rows[ids[0]][0]) < 0.99 or abs(wide(i) - wide(ids[0])) > play:
+                continue
+            got = plane(ids + [i])
+            if got:
+                ids, at = ids + [i], got
+                left.remove(i)
+        if at is None:
+            out.append(found[ids[0]])
+            continue
+        n, z = at
+        u, v = frame(n)
+        flat = []
+        for i in ids:
+            a, b = frame(rows[i][0])
+            mid = rows[i][0] * (rows[i][1] + rows[i][2]) / 2
+            P = [(np.asarray(p, float) @ np.array([a, b]) + mid) @ np.c_[u, v] for p in rows[i][3].to_polygons()]
+            turned = np.dot(rows[i][0], n) < 0    # seen from the other side
+            flat.append(md.CrossSection([p[::-1] if turned else p for p in P]))
+        half = float(np.median([wide(i) for i in ids])) / 2
+        out.append((n, z - half, z + half, md.CrossSection.batch_boolean(flat, md.OpType.Add)))
+    return out
+
+
 def slabs(m, tol, found=None):
     """The body with all its thin plane gaps filled, and the cuts that make them again; or None"""
     found = gaps(m) if found is None else found
@@ -1649,7 +1695,7 @@ def slabs(m, tol, found=None):
     if body is None:
         return None
     cuts = []
-    for n, lo, hi, c in found:
+    for n, lo, hi, c in together(found):
         u, v = frame(n)
         # out through the skin a little further, but into nothing else
         t = b.transform(np.c_[np.array([u, v, n]), np.zeros(3)].astype(float)).slice((lo + hi) / 2)
