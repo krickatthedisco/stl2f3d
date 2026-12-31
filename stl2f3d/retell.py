@@ -45,7 +45,8 @@ def cost(feats, volume):
         c += 0.3 + 0.03 * max(0, len(f.get("edges", [])) - 8) + 0.5 * (blends > 6) if k in ("fillet", "chamfer") else 0.6 if k in ("mirror", "pattern_rect", "pattern_circ", "copy") else 1.0
         n = sum(CURVES.get(e["t"], 2) for q in loops_of(f) for e in q.ents)
         c += 0.06 * n + 0.1 * max(0, n - 12)      # a sketch with many curves is hard to work with
-        c += 1.0 * len(f.get("mids", []))         # every section of a loft is a step of its own
+        c += 1.0 * len(f.get("mids", [])) + 0.8 * max(0, len(f.get("mids", [])) - 1)      # every section of a loft is a step of its own, and
+        #                                           with several of them it only copies a shape: an extrusion and a cut or two say what it is
         c += 3.0 * sliver(f, volume)
     return c
 

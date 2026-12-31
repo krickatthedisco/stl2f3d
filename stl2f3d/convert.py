@@ -1088,11 +1088,11 @@ def absurd(rec):
         return 0.0
     more = f["made"] / faces.allowed(f["part"])
     wrong = 100 * max(0.0, 0.9 - (rec.get("deviation") or {}).get("within", 0.0))
-    less = (0.85 * f["part"] - 3) / max(1, f["made"] + f.get("edges", 0))
+    less, films = (0.85 * f["part"] - 3) / max(1, f["made"] + f.get("edges", 0)), f.get("films", 0)
     if rec.get("complete"):                       # right everywhere: nothing can be missing (a thread, say, has no faces here)
-        less = 1.0
+        less, films = 1.0, 0                      # and what is left as thin as a hair is so in the simulation only
     return round(wrong + 30 * float(np.log2(max(1.0, more))) + 15 * float(np.log2(max(1.0, less))) + 1.0 * max(0, f["pieces"] - 5) +
-                 0.3 * max(0, f.get("films", 0) - 8) + 8 * max(0.0, 0.4 - f["first"]) +
+                 0.3 * max(0, films - 8) + 8 * max(0.0, 0.4 - f["first"]) +
                  12 * max(0.0, 0.85 * f.get("biggest", 0.0) - f["first"]), 2)
 
 
@@ -1116,7 +1116,7 @@ def rate(rec, limit):
     wrong = dev["max"] > limit or bool(rec["unexplained"])
     steps = rec.get("cost", len(rec["features"])) + 3 * odd
     if not wrong:                                 # of two that are right, the one that says what its round openings are: Holes
-        steps += min(6, 2 * sum(f["type"] == "extrude" and f.get("op") == "cut" and all(c["t"] == "circle" for c in f["sketch"]["curves"]) for f in rec["features"]))
+        steps += min(6, sum(f["type"] == "extrude" and f.get("op") == "cut" and all(c["t"] == "circle" for c in f["sketch"]["curves"]) for f in rec["features"]))
     odd_shape = absurd(rec)
     return round(loss(dev["within"], steps, not wrong, dev["max"]) + odd_shape, 2), bool(wrong or odd or rec.get("slivers") or odd_shape > 3), wrong, dev["max"]
 

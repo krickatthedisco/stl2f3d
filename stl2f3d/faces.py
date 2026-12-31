@@ -5,6 +5,7 @@ facets are strips of about equal width, or small, while a flat face that runs sm
 import numpy as np
 
 FLAT, SMOOTH, ALIKE = np.cos(np.radians(0.4)), np.cos(np.radians(24)), 2.6
+GENTLE = np.cos(np.radians(0.8))                  # where a curve changes from left to right it is all but straight: no edge there
 HAIR = 0.03                                       # mm: steps between walls that are meant to be one
 FILM = 0.08                                       # mm: thinner than this is nothing anybody drew
 
@@ -78,7 +79,7 @@ def label(m, hair=HAIR):
     # how wide each of the two is, square to the edge between them: a hole may cut a strip short, not make it narrower
     along = np.cross(N[p], N[q])
     a, b = across(m, patch, N, p, along), across(m, patch, N, q, along)
-    same = (level > FLAT) | (np.maximum(a, b) < ALIKE * np.maximum(np.minimum(a, b), 1e-12))
+    same = (level > GENTLE) | (np.maximum(a, b) < ALIKE * np.maximum(np.minimum(a, b), 1e-12))
     first = group(p[same], q[same], k)
     # what bends hangs together, whatever the shape of its facets
     area = np.bincount(first, weights=size)
