@@ -21,7 +21,7 @@ WANT = dict(
     partial_revolve="extrude", sweep_rect="extrude", sweep_up="extrude", sweep_spline="extrude", hose="sweep",
     moulding="sweep|loft", loft_round="~loft", loft_three="loft", mirrored="extrude hole", coil_square="coil:rect", web="extrude",
     lettering="extrude", sloped_lid="hole", nut_recess="hole:counterbore", tabbed_disc="extrude chamfer", four_posts="extrude hole", cut_posts="loft extrude:ellipse", side_boss="extrude fillet", bevel_boss="extrude chamfer hole", wide_bevel="extrude chamfer|loft", half_holes="extrude fillet",
-    pair="copy extrude hole fillet", finned_plate="extrude fillet:variable", notched_disc="extrude pattern_circ", trimmed_bend="extrude", turned_cone="revolve", slanted_boss="extrude hole", hull="~loft", open_hull="%loft extrude", roll_bar="%sweep extrude", rod_end="extrude hole fillet", ribbed_knob="extrude pattern_circ", spoked_ring="extrude pattern_circ", impeller="~loft revolve",
+    pair="copy extrude hole fillet", finned_plate="extrude fillet:variable", notched_disc="extrude pattern_circ", trimmed_bend="extrude", turned_cone="revolve", slanted_boss="extrude hole", hull="~loft", open_hull="&loft extrude", roll_bar="%sweep extrude", rod_end="extrude hole fillet", ribbed_knob="extrude pattern_circ", spoked_ring="extrude pattern_circ", impeller="~loft revolve",
     torus_ring="revolve", path_holes="hole", drafted_sides="extrude hole", full_round="extrude", twisted="twist",
     bearing_block="extrude hole", y_pipe="extrude hole", dome="revolve", wave="~extrude|loft", blob="!",
     # what repeats all the way round (relief_parts.py)
@@ -43,10 +43,14 @@ def one(n):
         # (blob: freeform)
         off = (r["deviation"] or {}).get("max", 9) > 0.1
         return n, "" if not r["complete"] and (r["unexplained"] or r["warnings"] or off) else "imperfect part was not flagged"
-    if not r["complete"] and not (WANT[n][0] == "~" and r["deviation"]["max"] < 0.25 or WANT[n][0] == "%" and r["deviation"]["within"] > 0.95):
+    if WANT[n][0] == "&":                    # not to be had exactly: then few pieces and about as many faces as the part has, not a stack of slices
+        q = r["faces"]
+        if r["deviation"]["within"] < 0.85 or q["pieces"] > 5 or q["made"] > 1.5 * q["part"]:
+            return n, "not one shape with a few features: %.2f within, %s" % (r["deviation"]["within"], q)
+    elif not r["complete"] and not (WANT[n][0] == "~" and r["deviation"]["max"] < 0.25 or WANT[n][0] == "%" and r["deviation"]["within"] > 0.95):
         return n, "incomplete: %s %s" % (r["deviation"], r["unexplained"][:2])
     have = json.dumps(r["features"])
-    for w in WANT[n].strip("~%").split():
+    for w in WANT[n].strip("~%&").split():
         if not any(f["type"] == t and (not tag or tag in json.dumps(f)) for t, _, tag in (v.partition(":") for v in w.split("|")) for f in r["features"]):
             return n, "no %s feature" % w
     for f in r["features"]:                  # an arc whose ends miss its circle bends the sketch in Fusion
