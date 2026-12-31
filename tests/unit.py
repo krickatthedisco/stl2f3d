@@ -961,6 +961,46 @@ def test_fillet_chains():
 
 
 
+def test_opposed_drills():
+    from types import SimpleNamespace
+    from stl2f3d.seats import seats
+    theta = np.arange(16)*(-np.pi/8)
+    ring = np.c_[np.cos(theta),np.sin(theta)]
+    square = [[-4,-4],[4,-4],[4,4],[-4,4]]
+    edges = [dict(t="line",a=j,b=(j+1)%4 if j<4 else 4+(j-3)%16) for j in range(20)]
+    s = dict(points=square+ring.tolist(),curves=edges,constraints=[],dims=[])
+    def pad(z,h,sketch,op):
+        pl = dict(n=[0,0,1],u=[1,0,0],v=[0,1,0],o=[0,0,z],offset=z)
+        return dict(type="extrude",dir=1,distance=h,plane=pl,sketch=sketch,body=0,op=op)
+    fs = [pad(0,10,s,"new"),pad(3,4,dict(points=[[0,0]],curves=[dict(t="circle",r=1,c=0)]),"join"),
+          dict(type="chamfer",size=.5,size2=.5,edges=[dict(host=0,p=[1,0,z]) for z in (0,10)])]
+    tip = 3+1/np.tan(np.deg2rad(59))
+    half = np.vstack([np.c_[r*ring,np.full(16,z)] for r,z in [(1.5,0),(1,.5),(1,3)]]+[[0,0,tip]])
+    source = SimpleNamespace(V=half)
+    assert seats(fs,source) is fs
+    source.V = np.vstack((half,half*[1,1,-1]+[0,0,10]))
+    got = seats(fs,source)
+    assert len(got[0]["sketch"]["points"])==4 and len(s["points"])==20
+    assert all(f["kind"]=="countersink" and f["depth"]==3 for f in got[1:])
+    assert got[2]["dir"]==[0,0,-1] and got[2]["plane"]["offset"]==-10
+
+
+def test_relief_span():
+    from types import SimpleNamespace
+    from stl2f3d.seats import extend_slopes
+    plane = dict(n=[1,0,0],u=[0,1,0],v=[0,0,1],o=[3,0,0],offset=3)
+    sketch = dict(points=[[0,0],[2,2],[2,4],[0,6]],
+                  curves=[dict(t="line",a=j,b=(j+1)%4) for j in range(4)])
+    fs = [dict(type="extrude",op="cut",dir=1,distance=5,plane=plane,sketch=sketch)]
+    source = SimpleNamespace(N=np.array([[0,-1,1],[0,-1,-1]])/np.sqrt(2),
+        F=np.arange(6).reshape(2,3),V=np.array([[1,0,0],[9,0,0],[1,2,2],[1,0,6],[9,0,6],[9,2,4]]))
+    got = extend_slopes(fs,source)
+    assert got[0]["distance"]==8 and got[0]["plane"]["offset"]==1 and plane["offset"]==3
+    source.V[3,0]=2
+    assert extend_slopes(fs,source) is fs
+
+
+
 if __name__ == "__main__":
     bad = 0
     for n, f in list(globals().items()):

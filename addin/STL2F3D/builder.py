@@ -1531,6 +1531,8 @@ class Builder(construct.Construct):
                         or not any(key in str(exc) for key in ("ASM_EDGECOIN", "ASM_INCONS_VERT", "ASM_BAD_COIN", "ASM_BODY_VERTEX_CRUMBLE"))):
                     raise
             reason = str(exc).splitlines()[0][:100] if str(exc) else type(exc).__name__
+            clear = (f["type"] == "loft" and f.get("op") == "cut" and
+                     "ASM_BODY_VERTEX_CRUMBLE" in str(exc) and not f.get("rails"))
         for k in range(tl.count-1, before-1, -1):
             try:
                 tl.item(k).entity.deleteMe()
@@ -1539,6 +1541,31 @@ class Builder(construct.Construct):
         if tl.count != before:
             raise Failed("Could not roll back the failed step: " + reason)
         del self.free[loose:]
+        if clear:
+            a, b = f["plane"], f["plane2"]
+            if (a["n"] == b["n"] and abs(b["offset"]-a["offset"]) >= .5
+                    and not f.get("on_face") and not f.get("closed")):
+                # Move the end sections clear of a coincident vertex. Keep the
+                # interior stations fixed and retain the original for Combine.
+                def shift(pl, delta):
+                    return dict(pl, offset=pl["offset"]+delta,
+                                o=[x+delta*n for x,n in zip(pl["o"],pl["n"])])
+                dz = .006 if b["offset"] > a["offset"] else -.006
+                retry = dict(f, plane=shift(a,-dz), plane2=shift(b,dz))
+                if "distance" in f:
+                    retry["distance"] = f["distance"]+.012
+                self.log.append("%s: retrying loft with 0.006 mm end clearance" % f["name"])
+                try:
+                    self.loft(retry)
+                    return
+                except (RuntimeError, Failed):
+                    if len(self.order) != count:
+                        raise
+                    for k in range(tl.count-1, before-1, -1):
+                        tl.item(k).entity.deleteMe()
+                    if tl.count != before:
+                        raise Failed("Could not roll back the extended loft")
+                    del self.free[loose:]
         self.log.append("%s: retrying with a separate tool (%s)" % (f["name"], reason))
         self.who = "apart"
         try:

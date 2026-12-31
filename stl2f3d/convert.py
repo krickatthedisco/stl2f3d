@@ -1542,6 +1542,10 @@ def _attempt(m, path, unit_name, max_angle, limit, R, warnings, mode, pick, tell
             for f in out["features"]:
                 align_loft(f)
             manner.limit_chains(out["features"])
+            from .seats import seats, extend_slopes, bridge_rims
+            out["features"] = seats(out["features"], m)
+            out["features"] = extend_slopes(out["features"], m)
+            bridge_rims(out["features"], m)
         out["cost"], out["slivers"] = round(float(retell.cost(feats, m.volume)), 1), sum(retell.sliver(f, m.volume) for f in feats)
         out["way"] = mode
         out["longest"] = max([len(q.ents) for f in feats for q in retell.loops_of(f)] or [0])
