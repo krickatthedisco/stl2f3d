@@ -536,7 +536,86 @@ def loose(m, until, most=12):
                 continue
             if not q.is_empty() and (q - b).volume() < 0.12 * q.volume():
                 out.append((q.volume(), f))
-    return [f for _, f in sorted(out, key=lambda x: -x[0])[:most]]
+    return joined([f for _, f in sorted(out, key=lambda x: -x[0])[:most]], b, until + 3)
+
+
+def turned(path):
+    """The same path from its other end"""
+    return [dict(e, pts=e["pts"][::-1]) if e["t"] == "spline" else dict(e, a=e["b"], b=e["a"]) for e in path[::-1]]
+
+
+def way_out(path):
+    """(last point, direction it leaves in, how far back it runs straight)"""
+    e = path[-1]
+    if e["t"] == "line":
+        a, b = np.array(e["a"], float), np.array(e["b"], float)
+        return b, (b - a) / max(np.linalg.norm(b - a), 1e-12), float(np.linalg.norm(b - a))
+    if e["t"] == "arc":
+        b, c, m = (np.array(e[k], float) for k in ("b", "c", "mid"))
+        h = (b - m) - ((b - m) @ (b - c)) * (b - c) / max((b - c) @ (b - c), 1e-12)
+        return b, h / np.linalg.norm(h), 0.0
+    P = np.array(e["pts"], float)
+    return P[-1], (P[-1] - P[-2]) / np.linalg.norm(P[-1] - P[-2]), 0.0
+
+
+def corner(one, two, r, b):
+    """One path out of two whose ends point at each other: straight on, or round a tangent bend of the radius that fits the part best"""
+    from .verify import simulate
+    p, g, back = way_out(one)
+    q, h, room = way_out(turned(two))
+    if np.linalg.norm(q - p) > 9 * r:
+        return None
+    turn = float(np.arccos(np.clip(g @ -h, -1, 1)))
+    t = lambda x: [float(y) for y in x]
+    if turn < np.radians(2.5):                    # on one line
+        side = (q - p) - ((q - p) @ g) * g
+        if np.linalg.norm(side) > 0.12 * r or not back or not room:
+            return None
+        return one[:-1] + [dict(t="line", a=one[-1]["a"], b=two[0]["b"])] + two[1:]
+    if turn > np.radians(125):
+        return None
+    k = g @ h                                     # where the two lines come closest
+    s, u = np.linalg.solve([[1, -k], [k, -1]], [(q - p) @ g, (q - p) @ h])
+    x, y = p + s * g, q + u * h
+    if np.linalg.norm(x - y) > 0.25 * r or s < -0.6 * back - 0.5 * r or u < -0.6 * room - 0.5 * r or max(s, u) > 9 * r:
+        return None
+    m, best = (x + y) / 2, None
+    most = min(s + back, u + room, 14 * r) * 0.98
+    for w in np.geomspace(max(0.08 * r, 0.02 * most), most, 14) if most > 0 else ():
+        a, c = m - w * g, m - w * h
+        R = w / np.tan(turn / 2)
+        mid = -(g + h) / np.linalg.norm(g + h)
+        o = m + mid * R / np.cos(turn / 2)
+        bend = dict(t="arc", a=t(a), b=t(c), c=t(o), r=float(R), mid=t(o + R * (m - o) / np.linalg.norm(m - o)))
+        A = one[:-1] + [dict(t="line", a=one[-1]["a"], b=t(a))] if back else one + ([dict(t="line", a=t(p), b=t(a))] if (a - p) @ g > 0.02 else [])
+        C = [dict(t="line", a=t(c), b=two[0]["b"])] + two[1:] if room else ([dict(t="line", a=t(c), b=t(q))] if (c - q) @ h > 0.02 else []) + two
+        try:
+            H = simulate([dict(type="sweep", op="new", body=0, diameter=2 * r, path=A + [bend] + C)], 1)[0]
+        except (ValueError, RuntimeError, IndexError):
+            continue
+        good = (H ^ b).volume() - 2 * (H - b).volume()
+        if best is None or good > best[0]:
+            best = good, A + [bend] + C, (H - b).volume() / max(H.volume(), 1e-9)
+    return best[1] if best and best[2] < 0.12 else None
+
+
+def joined(feats, b, until):
+    """Pieces of one bar: the middle line is lost in tight bends and where something is joined on. A person draws one path"""
+    feats, again = list(feats), True
+    while again and time.time() < until:
+        again, pairs = False, []
+        for i, f in enumerate(feats):
+            for j, g in enumerate(feats[:i]):
+                if abs(f["diameter"] - g["diameter"]) < 0.03 * f["diameter"]:
+                    for one in (f["path"], turned(f["path"])):
+                        for two in (g["path"], turned(g["path"])):
+                            pairs.append((float(np.linalg.norm(way_out(one)[0] - way_out(turned(two))[0])), i, j, one, two))
+        for _, i, j, one, two in sorted(pairs, key=lambda q: q[0]):          # what lies closest belongs together
+            path = corner(one, two, feats[i]["diameter"] / 2, b) if time.time() < until else None
+            if path:
+                feats, again = [dict(feats[i], path=path)] + [x for k, x in enumerate(feats) if k not in (i, j)], True
+                break
+    return sorted(feats, key=lambda f: -reach(f))
 
 
 def rods(rec, m, tol, patience=120, bare=False):
