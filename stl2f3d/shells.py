@@ -496,7 +496,7 @@ class Stack:
     through the heights where it exists; each becomes one loft."""
 
     def __init__(self, b, a, n=81, wrap=0.0):
-        self.a, (self.u, self.v) = a, frame(a)
+        self.a, (self.u, self.v), self.b = a, frame(a), b
         self.t = b.transform(np.c_[np.array([self.u, self.v, a]), np.zeros(3)].astype(float))
         box = self.t.bounding_box()
         self.lo, self.hi = box[2], box[5]

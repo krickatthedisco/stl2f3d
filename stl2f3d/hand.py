@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import numpy as np
 from . import air, hollow, manner, rods, shells, turned, unrounded
+from .loops import Loop
 from .mesh import Mesh, area2, frame
 from .overshoot import overshoot
 from .retell import Teller, cost, parts, shadow, ways
@@ -376,6 +377,8 @@ class Hand:
             for key, z in (("plane", z0), ("plane2", z1)):   # right to the ends, if it nearly gets there
                 if abs(f[key]["offset"] - z) < 0.06 * (z1 - z0):
                     S.move(f, key, z)
+                else:
+                    f = self.tapered(S, f, key, z)
             fs = [f]
         for f in fs:
             f.update(body=0, op="join")
@@ -384,6 +387,96 @@ class Hand:
             return fs, simulate([dict(f, op="join" if k else "new") for k, f in enumerate(fs)], 1)[0]
         except (ValueError, RuntimeError, IndexError):
             return None
+
+    @staticmethod
+    def tapered(S, f, key, z):
+        """What a bevel leaves runs out to nothing, and there no slice shows an outline any more. The loft goes on the way
+        it went, as far as there is something to take away."""
+        from .verify import simulate
+        loops = "loops" if key == "plane" else "loops2"
+        solid = lambda g: simulate([dict(g, body=0, op="new")], 1)[0]
+        try:
+            b = solid(f)
+            best = (b ^ S.b).volume() - 2 * (b - S.b).volume()
+            for part in (0.985, 0.93, 0.8, 0.6):
+                g = dict(f, loops=list(f["loops"]), loops2=list(f["loops2"]))
+                S.move(g, key, f[key]["offset"] + part * (z - f[key]["offset"]))
+                if area2(g[loops][0].raw) < 1e-3:
+                    continue
+                b = solid(g)
+                more = (b ^ S.b).volume() - 2 * (b - S.b).volume()
+                if more > 1.02 * best:
+                    f, best = dict(g, taper=(key, float(z))), more
+                    break
+        except (ValueError, RuntimeError, IndexError):
+            pass
+        return f
+
+    def wider(self, fs, bar, H):
+        """The same cut, drawn out into the open where it runs along a wall of the body: right on the wall its outline would
+        have to be as thin as a hair where the cut begins, and Fusion would have to split hairs too. -> ([loft], solid)"""
+        from .verify import simulate
+        if len(fs) != 1 or fs[0]["type"] != "loft" or len(fs[0]["loops"]) != 1:
+            return fs, bar
+        f = dict(fs[0])
+        taper = f.pop("taper", None)
+        L = [f["loops"][0], *(k["loops"][0] for k in f.get("mids", [])), f["loops2"][0]]
+        kinds = [[e["t"] for e in q.ents] for q in L]
+        if any(k != kinds[0] for k in kinds) or not set(kinds[0]) <= {"line", "spline"} or len(kinds[0]) < 3:
+            return [f], bar
+        pts = lambda e: np.asarray(e["pts"] if e["t"] == "spline" else [e["a"], e["b"]], float)
+        z = 0.5 * (f["plane"]["offset"] + f["plane2"]["offset"])
+        base = np.array([f["plane"][k] for k in "uvn"], float)
+
+        def out(e, sign):                         # away from the outline, at every point of the curve
+            p = pts(e)
+            d = np.gradient(p, axis=0)
+            return sign * np.c_[d[:, 1], -d[:, 0]] / np.maximum(np.linalg.norm(d, axis=1), 1e-9)[:, None]
+        sign = np.sign(area2(f["loops2"][0].raw) or 1.0) if abs(area2(f["loops2"][0].raw)) > abs(area2(f["loops"][0].raw)) else np.sign(area2(f["loops"][0].raw) or 1.0)
+        free = []
+        for i, k in enumerate(kinds[0]):
+            E = [q.ents[i] for q in L]
+            if any(len(pts(e)) != len(pts(E[0])) for e in E) or any(kinds[0][j % len(L[0].ents)] != "line" for j in (i - 1, i + 1)):
+                continue
+            if max(np.abs(pts(e)[[0, -1]] - pts(E[0])[[0, -1]]).max() for e in E) > 0.1:
+                continue
+            p = pts(E[-1])
+            X = (p + 0.08 * out(E[-1], sign)) @ base[:2] + z * base[2]
+            if len(p) > 1 and np.linalg.norm(np.diff(p, axis=0), axis=1).sum() > 1 and not (np.asarray(H.winding_number(np.ascontiguousarray(X))) != 0).any():
+                free.append(i)
+        if len(free) != 1 or len(kinds[0]) < 3:
+            return [f], bar
+        i, n = free[0], len(kinds[0])
+
+        def drawn(q):
+            E = [dict(e) for e in q.ents]
+            e = E[i]
+            p = pts(e) + 0.5 * out(e, sign)
+            if e["t"] == "spline":
+                e["pts"] = p
+            e["a"], e["b"] = p[0], p[-1]
+            E[i - 1]["b"], E[(i + 1) % n]["a"] = p[0], p[-1]
+            q = Loop(E, None)
+            q.raw = q.polygon(0.05)
+            return q
+        try:
+            g = dict(f, loops=[drawn(L[0])], loops2=[drawn(L[-1])])
+            if f.get("mids"):
+                g["mids"] = [dict(k, loops=[drawn(q)]) for k, q in zip(f["mids"], L[1:-1])]
+            if taper:                             # now it can go all the way
+                key, to = taper
+                a, b = ("loops", "loops2") if key == "plane" else ("loops2", "loops")
+                m = g["mids"][0 if key == "plane" else -1] if g.get("mids") else dict(plane=g["plane2" if key == "plane" else "plane"], loops=g[b])
+                g[a] = [shells.lean(g[a][0], g[key]["offset"], m["loops"][0], m["plane"]["offset"], to)]
+                g[key] = dict(g[key], o=(base[2] * to).tolist(), offset=to)
+                g["distance"] = g["plane2"]["offset"] - g["plane"]["offset"]
+            new = simulate([dict(g, body=0, op="new")], 1)[0]
+            off = lambda c: ((H - c) - self.b).volume() + (self.b - (H - c)).volume()
+            if off(new) < 1.02 * off(bar) + 1e-3 * bar.volume():
+                return [g], new
+        except (ValueError, RuntimeError, IndexError, KeyError):
+            pass
+        return [f], bar
 
     # ------------------------------------------------------------- steps
     def outlines(self, q, ds, best):
@@ -596,6 +689,8 @@ class Hand:
                     for a in self.ds[:3]:         # those between two sketches are cheap to look for, and to draw
                         if a is not way:
                             self.seen[key, "loft"] += self.lofts(a, q, True)
+                    if op == "cut":
+                        self.seen[key, "loft"] = [self.wider(fs, bar, H) for fs, bar in self.seen[key, "loft"]]
                 for fs, bar in self.seen[key, "loft"]:
                     # one between two sketches may be simplified a little: a socket in a flared foot is cut afterwards
                     if ((bar ^ self.b) if op == "cut" else (bar - self.b)).volume() < (0.03 if fs[0].get("mids") else 0.1) * bar.volume():
