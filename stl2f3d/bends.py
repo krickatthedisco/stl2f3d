@@ -46,6 +46,53 @@ def chains(E):
     return good
 
 
+def one_curve(P, close):
+    """The arc or the smooth curve that these points lie on, or None"""
+    for err in (0.02, 0.05, close):
+        got = curves.smooth_run(P, err)
+        if len(got) != 1 or got[0]["t"] == "line":
+            continue
+        e = dict(got[0])
+        if e["t"] == "spline":
+            e["pts"] = np.vstack([P[:1], np.asarray(e["pts"], float)[1:-1], P[-1:]])
+            C = spline_curve(e["pts"], 16)
+        else:
+            e["a"], e["b"] = P[0], P[-1]
+            C = Loop([e, dict(t="line", a=e["b"], b=e["a"])], None).polygon(0.05)
+        fine = np.vstack([P[:-1] + t * np.diff(P, axis=0) for t in (0, 0.25, 0.5, 0.75)])
+        if max(curves.outline_distance(fine, C, closed=False), curves.outline_distance(C, P, closed=False)) < close:
+            return e
+    return None
+
+
+def curved(P, close, deep=3):
+    """A chain of points as few curves. Where one does not do, it is parted where it begins to bend more, or less: there one
+    arc runs into the next. Lines that are left over stay lines. -> curves, or None if nothing was won"""
+    if len(P) < 5:
+        return None
+    e = one_curve(P, close)
+    if e is not None:
+        return [e]
+    if not deep or len(P) < 8:
+        return None
+    D = np.diff(P, axis=0)
+    size, way = np.hypot(*D.T), np.arctan2(D[:, 1], D[:, 0])
+    bend = np.abs((np.diff(way) + np.pi) % (2 * np.pi) - np.pi) / np.maximum((size[1:] + size[:-1]) / 2, 1e-9)       # at the points 1..n-2
+    jump = [abs(np.log(np.median(bend[max(0, k - 3):k]) + 1e-3) - np.log(np.median(bend[k:k + 3]) + 1e-3)) for k in range(2, len(bend) - 1)]
+    if not jump:
+        return None
+    k = int(np.argmax(jump)) + 2
+    best = None
+    for c in (k, k + 1, k - 1):                   # the point between the two may belong to either
+        if not 2 <= c <= len(P) - 3:
+            continue
+        parts = [P[:c + 1], P[c:]]
+        got = [curved(q, close, deep - 1) or [dict(t="line", a=a, b=b) for a, b in zip(q[:-1], q[1:])] for q in parts]
+        if best is None or len(got[0]) + len(got[1]) < len(best):
+            best = got[0] + got[1]
+    return best if best is not None and len(best) < 0.6 * (len(P) - 1) else None
+
+
 def rounded(q, close=CLOSE):
     """The outline with its chains of lines drawn as curves, or None if there are none"""
     n, new, gone = len(q.ents), {}, set()
@@ -53,26 +100,13 @@ def rounded(q, close=CLOSE):
         ids = [(first + k) % n for k in range(many)]
         if gone & set(ids):
             continue
-        P = np.array([q.ents[i]["a"] for i in ids] + [q.ents[ids[-1]]["b"]], float)
-        for err in (0.02, 0.05, close):
-            got = curves.smooth_run(P, err)
-            if len(got) != 1 or got[0]["t"] == "line":
-                continue
-            e = dict(got[0])
-            if e["t"] == "spline":
-                e["pts"] = np.vstack([P[:1], np.asarray(e["pts"], float)[1:-1], P[-1:]])
-                C = spline_curve(e["pts"], 16)
-            else:
-                C = Loop([e, dict(t="line", a=e["b"], b=e["a"])], None).polygon(0.05)
-                e["a"], e["b"] = P[0], P[-1]
-            fine = np.vstack([P[:-1] + t * np.diff(P, axis=0) for t in (0, 0.25, 0.5, 0.75)])
-            if max(curves.outline_distance(fine, C, closed=False), curves.outline_distance(C, P, closed=False)) < close:
-                new[first] = e
-                gone |= set(ids)
-                break
+        got = curved(np.array([q.ents[i]["a"] for i in ids] + [q.ents[ids[-1]]["b"]], float), close)
+        if got:
+            new[first] = got
+            gone |= set(ids)
     if not new:
         return None
-    out = Loop([new[i] if i in new else dict(q.ents[i]) for i in range(n) if i in new or i not in gone], None)
+    out = Loop([e for i in range(n) for e in (new[i] if i in new else [] if i in gone else [dict(q.ents[i])])], None)
     out.raw = out.polygon(0.05)
     return out
 

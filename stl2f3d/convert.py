@@ -17,6 +17,58 @@ SKETCHED = ("extrude", "revolve", "loft", "twist")
 
 
 def alignment(m):
+    """Rotation that puts the part square to the world axes, or None."""
+    R = square_faces(m)
+    return turned_flat(m) if R is None else R
+
+
+def even(t, w, angle):
+    """How alike the two sides of a part are, seen from above with its walls facing the ways t (degrees), if it is turned by this
+    angle: 1 if one is the mirror image of the other. A part that lies like that was not turned."""
+    count = lambda t: sum(np.roll(np.bincount(np.floor(t % 360).astype(int) % 360, w, minlength=360), s) for s in (-1, 0, 1)) / (3 * w.sum())
+    t = t - angle
+    return max(float(np.minimum(count(t), count(q)).sum()) for q in (-t, 180 - t))
+
+
+def turned_flat(m):
+    """Rotation about one world axis, for a part that stands upright but was turned on its base, as people do to fit it on a print
+    bed. Its walls may lean, so that no two faces are square to each other; seen from above they still run the same way. None if
+    they do not: the legs of a V lean to both sides, and that is how it was drawn."""
+    best, bins = None, 1800                       # of 0.05 degrees
+    total = float(m.area.sum())
+    for a in range(3):
+        u = [i for i in range(3) if i != a]
+        P = m.N[:, u]
+        wall = np.hypot(*P.T) > 0.3
+        w, flat = m.area[wall], float(m.area[np.abs(m.N[:, a]) > 0.99999].sum()) / total
+        if w.sum() < 0.15 * total:
+            continue
+        t = np.degrees(np.arctan2(P[wall, 1], P[wall, 0])) % 90
+        h = np.bincount((t * 20).astype(int) % bins, w, minlength=bins) / w.sum()
+        h = sum(np.roll(h, s) for s in range(-5, 6))
+        at = (int(h.argmax()) + 0.5) / 20
+        off = (t - at + 45) % 90 - 45
+        near = np.abs(off) < 0.3
+        angle = (at + float((off[near] * w[near]).sum() / w[near].sum()) + 45) % 90 - 45
+        share = float(w[near].sum() / w.sum())
+        square = float(w[np.abs((t + 45) % 90 - 45) < 0.3].sum() / w.sum())
+        far = np.abs(((np.arange(bins) + 0.5) / 20 - at + 45) % 90 - 45) > 1.5
+        second = float(h[far].max())
+        if abs(angle) > 0.1 and share > 0.35 and second < 0.6 * share and (flat > 0.02 or share > 0.9) and \
+                (square < 0.03 * share or share > 0.6 and square < 0.25 * share) and (best is None or share > best[0]) and \
+                even(t_all := np.degrees(np.arctan2(P[wall, 1], P[wall, 0])), w, angle) > even(t_all, w, 0) - 0.05:
+            best = share, a, angle
+    if best is None:
+        return None
+    _, a, angle = best
+    i, j = [k for k in range(3) if k != a]
+    c, s = np.cos(np.radians(angle)), np.sin(np.radians(angle))
+    R = np.eye(3)
+    R[i, i], R[i, j], R[j, i], R[j, j] = c, s, -s, c
+    return R
+
+
+def square_faces(m):
     """Rotation that puts the two dominant flat directions on world axes, or None."""
     N, A = m.N, m.area
     key = np.round(N * np.sign(N[np.arange(len(N)), np.abs(N).argmax(1)])[:, None], 3)
@@ -1529,13 +1581,13 @@ def _attempt(m, path, unit_name, max_angle, limit, R, warnings, mode, pick, tell
     if not any(f.get("op") in ("new", "join") for f in feats):
         return None                               # nothing but cuts: no body to begin with
     feats = from_a_body(feats)
-    if not teeth and not any(f["type"] in ("fillet", "chamfer") for f in feats):      # those know their curves by number
-        feats = bends.smooth(feats)[0]
     if r.bodies == 1:
         solid = air.solid_of(m)
         if solid is not None and not solid.is_empty():
             feats = manner.bare(manner.halfway(feats, solid, r.tol), abs(m.volume), solid)
             feats = manner.marks(feats, m, solid, abs(m.volume), r.tol)
+    if not teeth and not any(f["type"] in ("fillet", "chamfer") for f in feats):      # those know their curves by number
+        feats = bends.smooth(feats)[0]            # after everything that draws an outline anew
     if r.bodies == 1 and not teeth:
         feats = bores.drill(feats, m)             # no hole may be missing, however little of the surface it is
     feats = manner.as_holes(manner.in_order(feats, r.bodies), r.bodies)

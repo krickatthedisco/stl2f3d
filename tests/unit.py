@@ -637,10 +637,41 @@ def test_rounded_corner_is_one_curve():
         q = bends.rounded(box(a, b))
         assert [e["t"] for e in q.ents].count("line") == 4 and [e["t"] for e in q.ents].count(kind) == 1, [e["t"] for e in q.ents]
         assert abs(abs(q.area) - (300 + 20 * b + np.pi * a * b / 4)) < 0.6
+    # two arcs of different size that run into each other are two curves
+    u = np.radians(np.linspace(0, 45, 9))
+    far = [(20 + 10 * np.cos(t), 20 + 10 * np.sin(t)) for t in u]
+    d = np.array([np.cos(u[-1]), np.sin(u[-1])])
+    c = np.array(far[-1]) - 40 * d
+    wide = [tuple(c + 40 * np.array([np.cos(t), np.sin(t)])) for t in u[-1] + np.radians(np.linspace(0, 30, 11))[1:]]
+    q = bends.rounded(ring([(0, 0), (30, 0)] + far + wide + [(0, wide[-1][1])]))
+    assert 1 <= sum(e["t"] != "line" for e in q.ents) <= 2 and sum(e["t"] == "line" for e in q.ents) == 4, [e["t"] for e in q.ents]
     gon = lambda n, r=20: ring([(r * np.cos(t), r * np.sin(t)) for t in 2 * np.pi * np.arange(n) / n])
     assert bends.rounded(gon(12)) is None and bends.rounded(gon(6)) is None
     notched = ring([(0, 0), (40, 0), (40, 10), (30, 14), (22, 20), (16, 28), (12, 38), (0, 38)])       # a facetted slope somebody drew
     assert bends.rounded(notched) is None
+
+
+def test_part_turned_on_its_base_is_squared():
+    """A box whose walls lean, turned on its base as for a print bed, is put square; a V stays as it was drawn"""
+    import manifold3d as md
+    from stl2f3d import convert
+    from stl2f3d.mesh import Mesh
+
+    def mesh(b):
+        g = b.to_mesh64()
+        return Mesh(np.asarray(g.vert_properties)[:, :3], np.asarray(g.tri_verts).astype(int))
+    leaning = md.Manifold.extrude(md.CrossSection.square((60, 24), True), 15, scale_top=(0.9, 0.8))
+    for angle in (2.1, 36.8, 45, -20):
+        R = convert.alignment(mesh(leaning.rotate((0, 0, angle))))
+        assert R is not None and abs(np.linalg.det(R) - 1) < 1e-9
+        t = np.radians(angle)
+        x = R @ np.array([np.cos(t), np.sin(t), 0])
+        assert np.abs(x).max() > np.cos(np.radians(0.05)) and abs(R[2, 2] - 1) < 1e-9, (angle, x)
+    assert convert.alignment(mesh(leaning)) is None
+    wedge = md.Manifold.hull_points(np.array([(x, y, z) for x, y in ((0, 0), (40, 30), (40, -30), (60, 0)) for z in (0, 10)], float))
+    assert convert.turned_flat(mesh(wedge)) is None      # even as it lies, though none of its walls is square
+    leg = md.Manifold.cube((60, 6, 8), True).translate((28, 0, 0))
+    assert convert.turned_flat(mesh(leg.rotate((0, 0, 24)) + leg.rotate((0, 0, -24)))) is None
 
 
 def test_no_hole_is_missing():
