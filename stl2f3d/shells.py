@@ -785,7 +785,7 @@ class Stack:
                 if both:
                     i = both[len(both) // 2]
                     P, Q = out[x][0][i], out[y][0][i]
-                    if abs(area2(P)) > abs(area2(Q)) and inside(P, Q[0]):
+                    if abs(area2(P)) > abs(area2(Q)) and mostly_inside(P, Q):
                         before[y].add(x)
         depth, todo, done = [len(b) for b in before], set(range(n)), []
         while todo:
@@ -794,6 +794,13 @@ class Stack:
             done.append((depth[y], out[y][1]))
             todo.discard(y)
         return done
+
+
+def mostly_inside(P, Q):
+    """Does the outline Q lie in P? A single point does not tell: the hollow of an open shell reaches a little way out of it"""
+    import manifold3d as md
+    p, q = (md.CrossSection([w if area2(w) > 0 else w[::-1]]) for w in (P, Q))
+    return (p ^ q).area() > 0.5 * q.area()
 
 
 def inside(P, q):
@@ -928,6 +935,31 @@ def weed(feats, b, until):
     return [f for f, _ in bars], H, miss
 
 
+def skin_along(b, a, until):
+    """How well a few lofts along a follow the outer skin: the share of the height they cover, less a little for each. Slices that
+    lie well on each other say little about that: those of a thin wall hardly do in any direction"""
+    S = Stack(b, a, 41, TAUT)
+    if not S.tracks or time.time() > until:
+        return -1.0
+    S.tracks = [max(S.tracks, key=lambda t: len(t) * abs(area2(t[len(t) // 2][1])))]
+    got = [f for _, f in S.lofts(0.25, until)]
+    return sum(f["distance"] for f in got) / (S.hi - S.lo) - 0.04 * len(got)
+
+
+def along_first(b, ds, until):
+    """The directions to slice a part in, the likeliest first: those its outer skin can be followed in, as long as there is time to try"""
+    ds = sorted(ds, key=lambda a: change(b, a))
+    ds = [a for k, a in enumerate(ds) if not any(abs(a @ q) > 0.999 for q in ds[:k])]
+    tried = []
+    for k, a in enumerate(ds[:5]):
+        left = until - time.time()
+        if left < 2:
+            break
+        tried.append((-skin_along(b, a, time.time() + left / (min(5, len(ds)) - k) * 1.5), k))
+        trace("  skin along", a.round(3), "follows", round(-tried[-1][0], 2))
+    return [ds[k] for _, k in sorted(tried)] + ds[len(tried):]
+
+
 def upright(f):
     """A loft that stays the same from end to end is an extrusion"""
     if f["type"] != "loft" or f.get("mids"):
@@ -967,7 +999,7 @@ def shell(rec, m, tol, pick=0, patience=200):
     ds = list(np.eye(3)) + [key[k] / np.linalg.norm(key[k]) for k in np.argsort(-w)[:3]]
     ds += [d for d in ways(m, 6) if not any(abs(d @ q) > 0.999 for q in ds)]
     best, seen, all_, gap = None, [], [], (0.0, 0.08, TAUT)[pick % 3]
-    for a in sorted(ds, key=lambda a: change(b, a)):      # along the way its outline changes least
+    for a in along_first(b, ds, time.time() + 0.2 * patience):
         if any(abs(a @ q) > 0.999 for q in seen) or best and (best[2] < 0.35 * m.volume or time.time() > until - 0.6 * patience or len(seen) > 2):
             continue
         seen.append(a)

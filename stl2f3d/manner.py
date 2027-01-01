@@ -570,6 +570,8 @@ def in_order(feats, bodies=1):
         return feats
     try:
         whole = simulate(body, 1)[0]
+        if whole.is_empty():
+            return feats
         lo, hi = np.array(whole.bounding_box()).reshape(2, 3) - [[50.0], [-50.0]]
         block = md.Manifold.cube(tuple(hi - lo)).translate(tuple(lo))
 

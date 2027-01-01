@@ -159,6 +159,22 @@ def sample(m, n, rng):
     return (1 - r)[:, None] * T[:, 0] + (r * (1 - s))[:, None] * T[:, 1] + (r * s)[:, None] * T[:, 2], f
 
 
+def plain_errors(make):
+    """What manifold3d cannot make is a ValueError like any other: its own kind is neither that nor a RuntimeError, slips past
+    every guard, and one step that came to nothing ended a whole way of telling the part"""
+    import functools
+
+    @functools.wraps(make)
+    def safe(*a, **k):
+        import manifold3d as md
+        try:
+            return make(*a, **k)
+        except md.ManifoldError as e:
+            raise ValueError("not to be made: %s" % e) from e
+    return safe
+
+
+@plain_errors
 def simulate(features, bodies, raw=False, start=None):
     """Mesh rebuild of everything except edge blends and thread grooves.
     raw: use the original facet outlines, so unchanged walls cancel exactly in a difference.

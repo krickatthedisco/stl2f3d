@@ -1287,6 +1287,29 @@ def test_openings():
     assert shells.openings(b.translate((-9, 0, 0)), got) == []
 
 
+def test_way_to_slice_a_thin_skin():
+    """A trough that swings to the side: its slices hardly lie on each other whichever way they are cut, but along z its outer skin is one loft"""
+    from stl2f3d import shells
+    S = [(z, 14 * np.sin(z / 30)) for z in np.linspace(0, 90, 46)]
+    U = lambda w, d, y: np.array([[-w, y + 30], [-w, y + 6], [-w + 6, y], [w - 6, y], [w, y + 6], [w, y + 30]]) + [0, d]
+    def skin(w, d):
+        P = [U(w * (1 - z / 400), d, y) for z, y in S]
+        n, k = len(P), 6
+        V = np.vstack([np.c_[p, np.full(k, z)] for p, (z, _) in zip(P, S)])
+        F = [q for i in range(n - 1) for j in range(k) for q in ((i * k + j, i * k + (j + 1) % k, (i + 1) * k + (j + 1) % k), (i * k + j, (i + 1) * k + (j + 1) % k, (i + 1) * k + j))]
+        F += [(0, j + 1, j) for j in range(1, k - 1)] + [((n - 1) * k, (n - 1) * k + j, (n - 1) * k + j + 1) for j in range(1, k - 1)]
+        m = mesh.Mesh(V, F)
+        m = m if m.volume > 0 else m.flipped()
+        return md.Manifold(md.Mesh64(vert_properties=m.V, tri_verts=m.F.astype(np.uint64)))
+    b = skin(20, 0) - skin(18, 2)
+    assert not b.is_empty() and abs(shells.along_first(b, list(np.eye(3)), time.time() + 60)[0][2]) == 1
+    # and what is hollow is cut after all of the skin it lies in, though it reaches a little way out at the open side
+    fs = [f for _, f in shells.Stack(b, np.array([0., 0., 1.]), 41, shells.TAUT).lofts(0.25, time.time() + 60)]
+    assert {f["op"] for f in fs} == {"join", "cut"} and shells.weed(fs, b, time.time() + 60)[2] < 0.25 * b.volume()
+    trough, hollow = np.array([[0, 0], [20, 0], [20, 10], [0, 10]], float), np.array([[1, -0.05], [19, -0.05], [19, 9], [1, 9]], float)
+    assert shells.mostly_inside(trough, hollow) and not shells.mostly_inside(trough, hollow + [30, 0])
+
+
 def test_round_ducts():
     """An outline without corners is followed as well, and drawn as one curve: a circle, an ellipse or a closed spline; a duct that stays the same is no loft"""
     from stl2f3d import shells
@@ -1350,6 +1373,13 @@ def test_as_long_as_it_helps():
     assert run([None, 0.4, 1.0], True, 40) == (1.0, [40, 80, 160])
     assert run([None] * 9, True)[0] is None
     assert run([0.5, 0.9], False) == (0.5, [400]) and run([None, 0.9], False, 40) == (0.9, [40, 120]) and run([None, 0.9], False) == (None, [400])
+
+
+def test_errors_of_the_geometry_kernel():
+    """They have to be of a kind that the guards catch"""
+    def bad(*a):
+        return md.Manifold.cube((-1, 2, 3)).num_tri()
+    raises(ValueError, verify.plain_errors(bad))
 
 
 def test_light_mesh():
