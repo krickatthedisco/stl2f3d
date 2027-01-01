@@ -24,8 +24,9 @@ def mesh(b):
 
 
 def light(b):
-    """The same body with fewer triangles, where it has a great many: a difference of 0.004 mm at most"""
-    if b.num_tri() < 5000:
+    """The same body with fewer triangles, where it has a great many: a difference of 0.004 mm at most. With more than a quarter of a
+    million that takes longer than it ever saves"""
+    if not 5000 < b.num_tri() < 250000:
         return b
     q = b.simplify(0.004)
     return b if q.is_empty() or abs(q.volume() - b.volume()) > 1e-3 * abs(b.volume()) else q
@@ -70,9 +71,12 @@ class Hand:
     def astray(self, H, n=3000):
         """Points on a body where the part has nothing within half a millimetre: a strip that was left standing in the open spoils
         no point of the part's own surface, and would never be seen"""
-        from .verify import closest, sample
-        X, _ = sample(mesh(H), n, np.random.default_rng(5))
-        return X[closest(X, self.m, 1.0)[0] > 0.5], n
+        from .verify import closest, film, sample
+        M = mesh(H)
+        X, f = sample(M, n, np.random.default_rng(5))
+        off = closest(X, self.m, 1.0)[0] > 0.5
+        X, f = X[off], f[off]
+        return X[~film(X, M.N[f], M)], n          # where two cuts only just meet, the simulation keeps a wall without any thickness
 
     def far(self, X, b, cap=None):
         from .verify import closest
@@ -808,13 +812,17 @@ class Hand:
         """The best step that mends one of these leftovers"""
         X, n, rows = self.P[~hit], len(self.P), []
         Y, many = self.stray
-        puts = lambda b: 100 * self.won(X, b) / n + 50 * self.won(Y, b) / many
+        puts = lambda b: 100 * self.won(X, b) / n + 50 * self.won(Y, b) / many        # what it may put right at best
         for op, q in todo:
             key = (op, *np.round(q.bounding_box(), 2), round(q.volume(), 1))
             if key not in self.seen:
                 got = list(self.bars(q, op))      # the bigger ones; the rest may come up once those are done
                 size = [min((x[4] ^ q).volume() / max(q.volume(), 1e-9), 1) for x in got]
-                self.seen[key] = [got[i] for i in np.argsort([-s for s in size])[:14] if size[i] > 0.02]
+                big = [i for i in np.argsort([-s for s in size])[:14] if size[i] > 0.02]
+                # of a leftover that is half the part, a plate or a boss is next to nothing, and still the best there is to do
+                wins = [puts(x[4]) for x in got]
+                big += [i for i in np.argsort([-w for w in wins])[:14] if wins[i] > self.point and i not in big]
+                self.seen[key] = [got[i] for i in big]
             for c, d, l0, l1, bar in self.seen[key]:
                 corners = sum(len(shells.straight(np.asarray(p, float), 0.06)) for p in c.to_polygons())
                 gain = puts(bar)
@@ -865,9 +873,11 @@ class Hand:
                 (c, d, l0, l1), bar = self.eased(op, c, d, l0, l1, H, bar)
                 fs = self.teller.draw(c, d, l0, l1, op)
             if fs:                                # what it really changes: it may put one place right and spoil another
-                now = self.far(self.P, H - bar if op == "cut" else H + bar, NEAR) < NEAR
-                spoilt = 100 * float((hit & ~now).mean())
-                v = (v + self.point if d is None else gain) - spoilt - self.point * cost(fs, self.volume)
+                G = H - bar if op == "cut" else H + bar
+                now = self.far(self.P, G, NEAR) < NEAR
+                # what it really does: a wrong face has to be gone afterwards, cut away or covered, not just touched
+                gone = int((self.far(Y, G, 2 * NEAR) > NEAR).sum()) if self.won(Y, bar) else 0
+                v = 100 * float(now.mean() - hit.mean()) + 50 * gone / many - self.point * cost(fs, self.volume)
                 if v > 0.17 * self.point and (best is None or v > best[0]):
                     best = v, fs, op, bar
         self.others = self.apart(best, rows, H) if best else []
@@ -1069,7 +1079,7 @@ class Hand:
         by Nehme et al. and, with adjusting the dimensions, for ICAD; see the README.)"""
         lost = lambda line, hit: 100 * (1 - hit.mean()) + self.point * sum(cost(x[1], self.volume) for x in line)
         now = lost(line, hit)
-        loose = lambda H: (lambda s: 100 * len(s[0]) / s[1])(self.astray(light(H)))
+        loose = lambda H: (lambda s: 100 * len(s[0]) / s[1])(self.astray(H))
         got = self.play(line)
         most = loose(got[0]) + 0.05 if got else 0.0
         for x in sorted(line[1:], key=lambda x: x[2].volume() if x[2] is not None else 9e9):
@@ -1160,4 +1170,5 @@ def model(rec, m, tol, pick=0, patience=120):
     for f in feats:
         f["body"] = 0
         f.setdefault("piece", 0)
-    return feats
+    from .worth import earned
+    return earned(feats, m, h.until + 0.2 * patience, log=trace)

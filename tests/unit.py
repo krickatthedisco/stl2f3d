@@ -1565,6 +1565,29 @@ def test_what_is_lettering():
     assert not written(hair, 0.6)
 
 
+def test_ear_on_a_big_leftover():
+    """Where half the part is still missing in one piece, an ear that is a hundredth of it is still a step worth doing"""
+    from stl2f3d import hand
+    from stl2f3d.recognize import Recognizer
+    ball = md.Manifold.sphere(20, 160).scale((1.0, 0.8, 1.2)).translate((0, 0, 30))         # nothing a straight bar could fill
+    base = md.Manifold.cube((60, 60, 10), True)
+    ear = md.Manifold.cube((8, 6, 7), True).translate((0, 15, 30))
+    b = base + ball + ear
+    m = of(b)
+    rec = Recognizer(m, 31.0)
+    rec.tol = 0.1
+    h = hand.Hand(rec, m, 0.1, time.time() + 60)
+    h.seen, h.turn, h.axis = {}, None, ()
+    hit = h.far(h.P, base, hand.NEAR) < hand.NEAR
+    todo = [("join", q) for q in (h.b - base).decompose()]
+    assert len(todo) == 1
+    h.stray = h.astray(base)
+    h.step(base, hit, todo)
+    bars = next(v for k, v in h.seen.items() if k[0] == "join" and isinstance(v, list) and v and isinstance(v[0], tuple))
+    out = ear - ball
+    assert any((x[4] ^ out).volume() > 0.5 * out.volume() for x in bars), len(bars)
+
+
 def test_crumpled_crust():
     """What a loft leaves over can be a crust with thousands of folds. Grown by a few hundredths it cuts through itself everywhere, and
     the next look at it never came back"""
