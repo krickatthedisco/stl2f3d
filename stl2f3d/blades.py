@@ -7,7 +7,7 @@ import time
 import numpy as np
 from . import air, shells
 from .loops import Loop
-from .mesh import area2, frame
+from .mesh import area2, crossed, frame
 from .retell import Teller, layouts
 from .segment import fit_circle
 
@@ -140,7 +140,7 @@ def stretched(S, z0, z1, floor, ceiling):
             at = S[0][0] if way < 0 else S[-1][0]
             q = beyond(at + way * min(4 * step, abs(end - at)), S[:n] if way < 0 else S[-n:])
             size = (S[0] if way < 0 else S[-1])[1].area
-            if not 0.6 * size < q[1].area < 1.6 * size:       # carried too far
+            if not 0.6 * size < q[1].area < 1.6 * size or crossed(q[1].polygon(0.1)):       # carried too far
                 break
             S = [q] + S if way < 0 else S + [q]
             if past(q[1]):
@@ -318,26 +318,37 @@ def impeller(rec, m, tol, patience=170):
         if pat is not None and got is not None:
             pat.update(op="pattern", of=[got[0]], piece=None, body=0)
             made[-1] = (*got, pat)
-    # blades first, highest first; each lot is trimmed flat before the next; the hub comes last
+    # the hub first, then the blades, highest first; each lot is trimmed flat before the next, all round the hub
     lots, wide = {}, max(np.hypot(*(m.V @ np.c_[u, v] - [c @ u, c @ v]).T)) + 1
     for f, flats, reach, pat in made:
         low = flats[0] if flats[0] is not None and flats[0] - reach[0] > 0.05 else None
         high = flats[1] if flats[1] is not None and reach[1] - flats[1] > 0.05 else None
-        lots.setdefault((low, high), []).append((f, reach, pat))
-    hub_, feats = feats[0], []
+        same = lambda x, y: x is y or None not in (x, y) and abs(x - y) < 0.05
+        k = next((k for k in lots if same(k[0], low) and same(k[1], high)), (low, high))      # the same flat, measured on two blades
+        lots.setdefault(k, []).append((f, reach, pat))
+    core = md.CrossSection([P if area2(P) > 0 else P[::-1]])
     for (low, high), fs in sorted(lots.items(), key=lambda x: -max(r[1] for _, r, _ in x[1])):
         for f, _, pat in fs:
             feats += [f] + [pat] * (pat is not None)
         trace("    lot", low, high, [(np.round(r, 1).tolist()) for _, r, _ in fs])
-        for z, way in ((low, -1), (high, 1)):
-            if z is not None:
-                far = max(abs(r[0 if way < 0 else 1] - z) for _, r, _ in fs)
-                feats.append(dict(type="extrude", op="cut", body=0, dir=way, distance=float(np.ceil(far + 1)), on_face=False,
-                                  plane=dict(n=a.tolist(), u=u.tolist(), v=v.tolist(), o=(a * z).tolist(), offset=float(z)),
+        for h, way in ((low, -1), (high, 1)):
+            if h is None:
+                continue
+            far = h + way * float(np.ceil(max(abs(r[0 if way < 0 else 1] - h) for _, r, _ in fs) + 1))
+            if not (z.min() < max(h, far) - 1e-3 and z.max() > min(h, far) + 1e-3):      # the hub ends here as well
+                feats.append(dict(type="extrude", op="cut", body=0, dir=way, distance=abs(far - h), on_face=False,
+                                  plane=dict(n=a.tolist(), u=u.tolist(), v=v.tolist(), o=(a * h).tolist(), offset=float(h)),
                                   loops=[Loop([dict(t="circle", c=np.array([c @ u, c @ v]), r=float(np.ceil(wide)), ccw=True)], None)]))
-    feats.append(dict(hub_, op="join"))
-    if len(feats) > 1:
-        feats[0]["op"] = "new"
+                continue
+            beside = (md.CrossSection.square([float(np.ceil(wide)), abs(far - h)]).translate([0, min(h, far)]) - core).simplify(1e-3)
+            for p in beside.to_polygons():
+                p = np.asarray(p, float)
+                if area2(p) < 1e-3 or p[:, 0].max() < wide:            # in the bore of the hub there are no blades
+                    continue
+                p[:, 0] += c0
+                ring = Loop([dict(t="line", a=i, b=j) for i, j in zip(p, np.roll(p, -1, 0))], None)
+                ring.raw = ring.polygon(0.05)
+                feats.append(dict(feats[0], op="cut", loops=[ring], axis2d=[[c0, float(p[:, 1].min())], [c0, float(p[:, 1].max())]]))
     if len(feats) < 2:
         return None
     try:

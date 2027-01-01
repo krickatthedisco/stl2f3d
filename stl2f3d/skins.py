@@ -21,16 +21,16 @@ def gap(X, P):
     return np.linalg.norm(w - t[..., None] * d[None], axis=2).min(1)
 
 
-def drift(B, M, reach=8):
+def drift(B, M, reach=8, share=100):
     """Like gap() for each pair of outlines whose points are in step: only the stretch beside each point is looked at.
-    -> the largest distance per outline"""
+    -> the largest distance per outline, or the one that so many % of its points keep"""
     best = np.full(B.shape[:2], np.inf)
     for j in range(-reach, reach):
         a, b = np.roll(M, -j, 1), np.roll(M, -j - 1, 1)
         d, w = b - a, B - a
         t = np.clip((w * d).sum(2) / np.maximum((d * d).sum(2), 1e-18), 0, 1)
         best = np.minimum(best, ((w - t[..., None] * d) ** 2).sum(2))
-    return np.sqrt(best.max(1))
+    return np.sqrt(best.max(1) if share > 99 else np.percentile(best, share, axis=1))
 
 
 def border(plan, z):
@@ -373,9 +373,31 @@ def fine(e, per=24, close=0.015, most=120):
     return int(np.clip(np.ceil(need), per, most))
 
 
-def in_step(loops, per=24):
+def needed(P, off, slices):
+    """Which points of one side of a loft are enough, evenly spaced, for it to stay this close. P: section x point x 2"""
+    k = P.shape[1] - 1
+    d = P[:, -1] - P[:, 0]
+    long = np.hypot(*d.T)
+    if long.min() > 1e-6:                         # it may turn from section to section: then wide strips between them are warped
+        turn = np.abs(np.angle(np.exp(1j * np.diff(np.arctan2(d[:, 1], d[:, 0]))))).sum()
+        n = 1 + int(long.max() * turn / (8 * slices * off))
+    else:
+        n = 3
+    at = np.arange(k + 1)
+    while n < k:
+        keep = np.round(np.linspace(0, k, n + 1)).astype(int)
+        i = np.clip(np.searchsorted(keep, at, "right") - 1, 0, n - 1)
+        w = ((at - keep[i]) / (keep[i + 1] - keep[i]))[None, :, None]
+        if np.linalg.norm(P[:, keep[i]] * (1 - w) + P[:, keep[i + 1]] * w - P, axis=2).max() <= off:
+            return keep[:-1]
+        n = max(n + 1, int(1.25 * n))
+    return at[:-1]
+
+
+def in_step(loops, per=24, off=None, slices=40, sides=False):
     """The same number of points on every outline, matched the way a loft matches them: corner to
-    corner where the outlines are built alike, else by direction from the centre."""
+    corner where the outlines are built alike, else by direction from the centre. off: no more of them than it takes to stay this
+    close. Strips a few hundredths wide make a loft slow to work with. sides: also say which side each point begins a piece of."""
     from .loops import Loop
     kinds = [[e["t"] for e in q.ents] for q in loops]
     out = []
@@ -415,9 +437,19 @@ def in_step(loops, per=24):
                     pts.append(np.c_[np.interp(t[:, 0] * s[-1], s, Q[:, 0]), np.interp(t[:, 0] * s[-1], s, Q[:, 1])])
             out.append(np.vstack(pts))
         if len(out) == len(loops):
-            return np.array(out) if np.isfinite(out).all() else None
+            M = np.array(out)
+            if not np.isfinite(M).all():
+                return None
+            side = np.repeat(np.arange(len(count)), count)
+            if off:
+                ends = np.r_[0, np.cumsum(count)]
+                R = np.concatenate([M, M[:, :1]], 1)
+                keep = np.concatenate([a + needed(R[:, a:b + 1], off, slices) for a, b in zip(ends, ends[1:])])
+                M, side = M[:, keep], side[keep]
+            return (M, side) if sides else M
     out = [matched(q.polygon(0.05)) for q in loops]
-    return None if any(q is None or not np.isfinite(q).all() for q in out) else np.array(out)
+    M = None if any(q is None or not np.isfinite(q).all() for q in out) else np.array(out)
+    return (M, None) if sides else M              # (here nobody knows which curve meets which)
 
 
 def cap_outline(m, labels, u, v, a):

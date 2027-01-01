@@ -567,6 +567,8 @@ def fit_ellipse(P, err):
         return None
     o = P.mean(0)
     s = np.abs(P - o).max()
+    if not 1e-9 < s < 1e9:                        # all in one place, or no numbers at all
+        return None
     x, y = ((P - o) / s).T
     A = np.c_[x * x, x * y, y * y, x, y]
     k = np.linalg.lstsq(A, np.ones(len(x)), rcond=None)[0]

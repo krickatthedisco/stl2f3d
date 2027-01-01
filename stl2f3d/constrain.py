@@ -285,6 +285,8 @@ def settle(s, out, loops):
             w["r"] = round(float(np.hypot(*(P(c["a"]) - P(c["c"])))), 9)
         elif c["t"] == "circle":
             w["r"] = round(float(x[c["rv"]]), 9)
+        elif c["t"] == "spline" and not c.get("closed"):        # it begins and ends where its neighbours do
+            w["pts"][0], w["pts"][-1] = list(out["points"][c["a"]]), list(out["points"][c["b"]])
     for d in out["dims"]:
         if d["t"] in ("radius", "diameter"):
             d["value"] = round(out["curves"][d["curve"]]["r"], 6)

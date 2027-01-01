@@ -1341,9 +1341,15 @@ class Builder(construct.Construct):
     def shell(self, f):
         body = self.parts(f)
         faces = []
-        for p in f["open_faces"]:
-            pl = dict(n=f["normal"], offset=dot(p, f["normal"]))
-            q = self.face_at(pl, [p], body)
+        for k, p in enumerate(f["open_faces"]):
+            if "normals" in f:                    # of any shape: the face this point lies on
+                near = sorted(((self.gap(w, pt(p)), i, w) for i, w in enumerate(w for b in body for w in b.faces)), key=lambda x: x[:2])
+                q = near[0][2] if near and near[0][0] < 0.03 else None
+                if q is not None and any(q == w for w in faces):
+                    continue
+            else:
+                pl = dict(n=f["normal"], offset=dot(p, f["normal"]))
+                q = self.face_at(pl, [p], body)
             if q is None:
                 raise Failed("the open face was not found")
             faces.append(q)

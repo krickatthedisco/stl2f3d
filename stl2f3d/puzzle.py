@@ -87,7 +87,7 @@ class Puzzle(Tiles):
         lo, hi = m.V.min(0), m.V.max(0)
         self.lo, self.hi = lo, hi
         self.sides, self.ready, self.known, self.shades, self.failed = [], [], [], {}, set()
-        n = count_faces(m)
+        n = getattr(m, "faces", 0) or count_faces(m)
         self.most = allowed(n)
         # with all that the rating allows for every third start: better on average, while the
         self.budget = max(6, n) if seed % 3 else allowed(n)              # best results come from the tighter ones

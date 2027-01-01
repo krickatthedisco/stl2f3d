@@ -605,6 +605,46 @@ def test_faces():
     assert n(block + M.cube((5.002, 20.004, 5)).translate((-.002, -.002, 4.99))) == 8
 
 
+def test_faces_of_a_loft():
+    """Each curve of a loft's outline makes one face, however much it twists and however fine the simulation is"""
+    from stl2f3d import faces
+    from stl2f3d.loops import Loop
+    t = np.linspace(0, np.pi, 30)
+    def outline(turn, r):                         # a half moon that turns on its way up
+        c, s = np.cos(np.radians(turn)), np.sin(np.radians(turn))
+        P = np.c_[r * np.cos(t), 0.5 * r * np.sin(t)] @ np.array([[c, s], [-s, c]])
+        return Loop([dict(t="spline", a=P[0], b=P[-1], pts=P), dict(t="line", a=P[-1], b=P[0])], None)
+    at = lambda z: dict(n=[0, 0, 1], u=[1, 0, 0], v=[0, 1, 0], o=[0, 0, z], offset=z)
+    f = dict(type="loft", op="new", body=0, plane=at(0.0), loops=[outline(0, 10)], mids=[dict(plane=at(10.0 * k), loops=[outline(35 * k, 10 - k)]) for k in (1, 2, 3)],
+             plane2=at(40.0), loops2=[outline(140, 6)], distance=40.0, dir=1)
+    b = verify.simulate([f], 1)[0]
+    assert faces.of_solid(b) == 4 and b.num_tri() < 20000, (faces.of_solid(b), b.num_tri())
+    top = dict(step("cut", box(-20, -20, 20, 20), 25, 30, "top"), body=0)       # what is cut off it leaves the rest as it was
+    n = faces.of_solid(verify.simulate([f, top], 1)[0])
+    assert n == 4, n
+
+
+def test_loft_that_repeats():
+    """Four equal lofted passages round an axis are one of them and a circular pattern"""
+    from stl2f3d import convert, semantics
+    from stl2f3d.loops import Loop
+    at = lambda z: dict(n=[0, 0, 1], u=[1, 0, 0], v=[0, 1, 0], o=[0, 0, z], offset=z)
+    def duct(k, r):
+        w, p = np.radians(90 * k), np.radians(np.array([45, 135, 225, 315]))
+        P = (np.c_[10 + r * np.cos(p), 1.5 * r * np.sin(p)]) @ np.array([[np.cos(w), np.sin(w)], [-np.sin(w), np.cos(w)]])
+        return Loop([dict(t="line", a=a, b=b) for a, b in zip(P, np.roll(P, -1, 0))], None)
+    F = [dict(step("new", circle(20, 0, 0), 0, 12, "disc"), body=0)] + [
+        dict(type="loft", op="cut", body=0, plane=at(-1.0), loops=[duct(k, 2)], plane2=at(13.0), loops2=[duct(k, 4)], distance=14.0, dir=1, name="duct %d" % k) for k in range(4)]
+    G = semantics.around(F, lambda a, b: convert.same_solid(a, b, 1))
+    assert G and [f["type"] for f in G] == ["extrude", "loft", "pattern_circ"] and G[-1]["count"] == 4, G and [f["type"] for f in G]
+
+
+def test_outline_across_itself():
+    """A section like that makes no solid, in Fusion neither"""
+    from stl2f3d.mesh import crossed
+    assert not crossed([(0, 0), (4, 0), (4, 3), (2, 1), (0, 3)]) and crossed([(0, 0), (4, 0), (0, 3), (4, 3)])
+
+
 def test_bevel_along_a_curve():
     """A plate whose curved front is bevelled over most of its thickness: an extrusion, and a loft cut that begins where the bevel does"""
     import manifold3d as md
@@ -1310,6 +1350,41 @@ def test_way_to_slice_a_thin_skin():
     assert shells.mostly_inside(trough, hollow) and not shells.mostly_inside(trough, hollow + [30, 0])
 
 
+def test_rounding_is_one_corner():
+    """A rounded corner shows as two or three bends that come and go from slice to slice; taken as one, its rail goes all the way"""
+    from stl2f3d import shells
+    zs, rings = np.linspace(0, 90, 48), []
+    for i, z in enumerate(zs):
+        r, w, y = 3.0 + 0.3 * np.sin(z / 9), 20 - z / 30, 12 * np.sin(z / 40)
+        box = md.CrossSection.square((2 * (w - r), 24 - 2 * r), True).offset(r, md.JoinType.Round, 2.0, 32).translate((0, y))
+        rings.append(np.roll(np.asarray(box.to_polygons()[0], float), 3 * i, 0))
+    R, S, i, j = shells.railed(zs, rings)
+    assert len(R.S) == 4 and j - i == 48 and all(len(q.ents) == 4 for _, q in S)
+
+
+def test_shell_of_any_shape():
+    """A wall of one thickness: the thickness, the sides one can look into (curved ones as well), and the Shell that makes it"""
+    from stl2f3d import faces, hollow
+    from stl2f3d.loops import Loop
+    box = md.Manifold.cube((60, 40, 30))
+    cone, back = md.Manifold.cylinder(60, 20, 14, 96), md.Manifold.cube((60, 60, 80)).translate((8, -30, -5))
+    for whole, part, count in ((box, box - md.Manifold.cube((56, 36, 30)).translate((2, 2, 2)), 1),
+                               (cone - back, cone - md.Manifold.cylinder(60, 17.99, 11.99, 96) - back, 3)):
+        m = of(part)
+        t, share = hollow.wall(m)
+        opens = hollow.gaps(whole, m, t)
+        assert abs(t - 2) < 0.011 and share > 0.8 and len(opens) == count
+        f = dict(type="shell", op="shell", thickness=2.0, open_faces=[p for p, _ in opens], normals=[n for _, n in opens], body=0)
+        got = whole - hollow.scooped(whole, 2.0, opens)
+        assert (got - part).volume() + (part - got).volume() < 3e-3 * part.volume()
+        assert verify.simulate([f], 1, start=[whole])[0].volume() == got.volume()
+    block = dict(type="extrude", op="new", body=0, dir=1, distance=30.0, loops=[Loop([dict(t="line", a=np.array(a, float), b=np.array(b, float)) for a, b in
+                 (((0, 0), (60, 0)), ((60, 0), (60, 40)), ((60, 40), (0, 40)), ((0, 40), (0, 0)))], None)], plane=dict(n=[0, 0, 1], u=[1, 0, 0], v=[0, 1, 0], o=[0, 0, 0], offset=0.0))
+    f = dict(type="shell", op="shell", thickness=2.0, open_faces=[[30, 20, 30]], normals=[[0, 0, 1]], body=0)
+    made = verify.simulate([block, f], 1)[0]
+    assert faces.shape(of(made), of(made), made, [block, f])["made"] == 11      # five outside, five inside and the rim
+
+
 def test_round_ducts():
     """An outline without corners is followed as well, and drawn as one curve: a circle, an ellipse or a closed spline; a duct that stays the same is no loft"""
     from stl2f3d import shells
@@ -1373,6 +1448,56 @@ def test_as_long_as_it_helps():
     assert run([None, 0.4, 1.0], True, 40) == (1.0, [40, 80, 160])
     assert run([None] * 9, True)[0] is None
     assert run([0.5, 0.9], False) == (0.5, [400]) and run([None, 0.9], False, 40) == (0.9, [40, 120]) and run([None, 0.9], False) == (None, [400])
+
+
+def test_one_loft_where_one_will_do():
+    """A hull whose floor has a window for most of its height is one skin, and the mouth of a hollow comes clear out of it"""
+    from stl2f3d import shells
+    size = lambda h: np.sqrt(1 - (h / 150) ** 2)
+    base = np.array([(-40, 0), (40, 0), (48, 22), (0, 38), (-48, 22)], float)
+    z = np.linspace(0, 120, 60)
+    V = np.vstack([np.c_[base * [size(h), size(h) ** 1.3], np.full(5, h)] for h in z])
+    F = [t for i in range(59) for j in range(5) for t in ((i * 5 + j, i * 5 + (j + 1) % 5, i * 5 + 5 + (j + 1) % 5), (i * 5 + j, i * 5 + 5 + (j + 1) % 5, i * 5 + 5 + j))]
+    F += [(0, j + 1, j) for j in range(1, 4)] + [(295, 295 + j, 296 + j) for j in range(1, 4)]
+    hull = md.Manifold(md.Mesh64(vert_properties=V, tri_verts=np.array(F, np.uint64)))
+    part = hull - md.Manifold.cube([60, 20, 130], True).translate([0, 0, 50])
+    skin = [f for d, f in shells.Stack(part, np.array([0, 0, 1.0]), 81, shells.TAUT).lofts(0.05, 9e99) if f["op"] == "join"]
+    assert len(skin) == 1 and abs(skin[0]["distance"] - 120) < 0.1 and len(skin[0]["loops"][0].ents) == 5
+    assert all("followed" not in f for f in skin)
+    square, cup = np.array([[0, 0], [40, 0], [40, 20], [0, 20.0]]), np.array([[3, 3], [37, 3], [35, 20.05], [5, 20.05]])
+    q = shells.opened(cup, square, 1.0)
+    assert np.allclose(q[:2], cup[:2]) and np.allclose(q[2:, 1], 21.05) and abs(np.linalg.det([q[2] - q[1], cup[2] - cup[1]])) < 1e-9
+    shut = cup * [1, 0.5]
+    assert np.allclose(shells.opened(shut, square, 1.0), shut)
+
+
+def test_every_step_earns_its_faces():
+    from stl2f3d import faces, worth
+    from stl2f3d.loops import Loop
+
+    def box(x, y, w, d, h, op):
+        P = [np.array([x + a * w / 2, y + b * d / 2]) for a, b in ((-1, -1), (1, -1), (1, 1), (-1, 1))]
+        q = Loop([dict(t="line", a=P[k], b=P[(k + 1) % 4]) for k in range(4)], None)
+        q.raw = np.array(P)
+        return dict(type="extrude", op=op, body=0, plane=FLOOR, loops=[q], dir=1, distance=float(h))
+    comb = [box(-18 + 4 * k, 0, 1, 30, 20.15, "join") for k in range(10)]       # ridges nobody can see
+    good = [box(0, 0, 40, 30, 20, "new"), box(0, 0, 20, 10, 30, "join")]
+    m = of(verify.simulate(good, 1)[0])
+    assert len(worth.earned(good + comb, m, 9e99)) == 2 and len(worth.earned(good, m, 9e99)) == 2
+    A = np.array([500.0, 400, 100, 0.01, 0.01, 0.01])
+    assert faces.told(A, 0) == (3, 3) and faces.told(A, 2) == (5, 1)
+
+
+def test_post_through_a_roof():
+    """A round post that comes out through a roof ends where it ends, all of it: not one half of it here and the other half there"""
+    from stl2f3d.hand import Hand
+    post, up = md.CrossSection.circle(3, 48), np.array([0, 0, 1.0])
+    part = md.Manifold.cylinder(17, 3, 3, 48) + md.Manifold.cube((10, 20, 10)).translate((-10, -10, 10))
+    wrong = md.Manifold.extrude(post, 20) - part                       # above 17, beside the block
+    got = list(Hand.shorter(post, up, 0.0, 20.0, wrong, 1.0))
+    assert len(got) == 1 and abs(got[0][0].area() - post.area()) < 0.05 and got[0][1] == 0 and abs(got[0][2] - 17) < 0.01, got
+    beam = md.Manifold.extrude(post, 20) - md.Manifold.cube((20, 20, 40)).translate((0, -10, -10))
+    assert not list(Hand.shorter(post, up, 0.0, 20.0, md.Manifold.extrude(post, 20) - beam, 1.0))    # wrong all along: nothing to end sooner
 
 
 def test_errors_of_the_geometry_kernel():

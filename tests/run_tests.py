@@ -35,7 +35,7 @@ def one(n):
     env = dict(os.environ, OPENBLAS_NUM_THREADS="1")
     run = lambda *a: subprocess.run([sys.executable, *a], cwd=os.path.join(HERE, ".."), env=env, capture_output=True, text=True)
     out = os.path.join(HERE, "parts", n + ".recipe.json")
-    p = run("-m", "stl2f3d", os.path.join(HERE, "parts", n + ".stl"), "--recipe-only", "-r", out)
+    p = run("-m", "stl2f3d", os.path.join(HERE, "parts", n + ".stl"), "--recipe-only", "--think", os.environ.get("STL2F3D_THINK", "240"), "-r", out)
     if p.returncode not in (0, 1):
         return n, "crashed: " + (p.stderr.strip().splitlines() or ["?"])[-1]
     r = json.load(open(out))

@@ -450,6 +450,17 @@ def section(mesh, origin, axis, u, v, z):
     return loops
 
 
+def crossed(P):
+    """Does an outline run across itself somewhere? No sketch like that makes a solid"""
+    a = np.asarray(P, float)
+    d, n = np.roll(a, -1, 0) - a, len(a)
+    turn = lambda u, v: u[..., 0] * v[..., 1] - u[..., 1] * v[..., 0]
+    w = turn(d[:, None], a[None] - a[:, None])                     # which side of every piece each point lies on
+    X = w * np.roll(w, -1, 1) < -1e-18
+    gap = np.abs(np.arange(n)[:, None] - np.arange(n)[None])
+    return bool((X & X.T & (np.minimum(gap, n - gap) > 1)).any())
+
+
 def area2(P):
     x, y = P[:, 0], P[:, 1]
     return float((x * np.roll(y, -1) - np.roll(x, -1) * y).sum() / 2)

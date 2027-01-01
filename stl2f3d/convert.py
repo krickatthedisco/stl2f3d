@@ -7,7 +7,7 @@ import sys
 import tempfile
 import time
 import numpy as np
-from . import __version__, air, bends, blades, bores, constrain, curves, faces, hand, hardware, manner, numbers, puzzle, relief, retell, rings, rods, semantics, sharpen, shells, toothed, tube_hull, twins, unrounded, verify, wings
+from . import __version__, air, bends, blades, bores, constrain, curves, faces, hand, hardware, manner, numbers, puzzle, relief, retell, rings, rods, semantics, sharpen, shells, toothed, tube_hull, twins, unrounded, verify, wings, worth
 from .mesh import Mesh, load
 from .flush import flush
 from .recognize import SLACK, Recognizer
@@ -142,7 +142,7 @@ def same_solid(a, b, bodies, strict=False):
     if len(A) != len(B):
         return False
     # not even the smallest of the replaced features may have gone missing
-    size = [abs(q["loops"][0].area) * q["distance"] for f in b if f["type"] == "mirror" or f.get("ringed") for q in f["of"] if q["type"] == "extrude"]
+    size = [abs(q["loops"][0].area) * q["distance"] for f in b if f["type"] == "mirror" or f.get("ringed") for q in f["of"] if q["type"] == "extrude" or q["type"] == "loft" and "distance" in q]
     lim = lambda v: min([4e-3 * v] + [0.3 * s for s in size])
     off = [(x - y, y - x) for x, y in zip(A, B)]
     return all(p.volume() + q.volume() < lim(abs(x.volume())) for x, (p, q) in zip(A, off)) and \
@@ -830,7 +830,7 @@ def pooled(args, results, picks, patience, log):
     return out
 
 
-PIECED = [("puzzle", 4), ("=puzzle", 1), ("puzzle", 3), ("puzzle", 2), ("=puzzle", 3), ("puzzle", 7)]
+PIECED = [("puzzle", 4), ("more", 0), ("=puzzle", 1), ("more", 1), ("puzzle", 3), ("puzzle", 2), ("=puzzle", 3), ("puzzle", 7)]
 
 
 def much_alike(a, b):
@@ -947,19 +947,14 @@ def best_history(m, path, unit_name, max_angle, limit, R, warnings, log, budget,
     body, cuts, whole = *got, m
     log("%d hair-thin slits, as for printing in vase mode: they are cut last" % len(cuts))
     m = body
-    # a wing, a float or a tail, most likely: lofted along its span, and then tubes and pockets
-    ways = [("wing", 0), ("wing", 2), ("wing", 1), ("hand", 1), ("first", 0), ("hand", 0), ("shell", 0), ("shell", 5), ("puzzle", 0), ("=first", 0)]
-    both = histories([(rate(r[0], limit), k, r) for k, r in enumerate(search((m, path, unit_name, max_angle, limit, R, list(warnings)), ways, 0.8 * budget)) if r is not None])
-    if both and (both[0][2][0]["deviation"] or {}).get("within", 0) > 0.6:
-        rec, _, feats = both[0][2][:3]
-        rec["alternatives"] = []                  # (each of them would need the slits as well, and to be measured with them)
-        return with_slits(rec, whole, feats, cuts, limit), whole, feats + cuts, ways[both[0][1]]
     rec, _, feats, won = _history(m, path, unit_name, max_angle, limit, R, warnings, log, budget, hint, past)
     return with_slits(rec, whole, feats, cuts, limit), whole, feats + cuts, won
 
 
 def with_slits(rec, m, feats, cuts, limit):
     """Append the printing cuts and measure the resulting history."""
+    # (the one without them is where the next round goes on)
+    rec = dict(rec, warnings=list(rec["warnings"]), alternatives=[dict(r) for r in rec.get("alternatives", [])])
     k = sum(f["type"] == "extrude" for f in cuts)
 
     for n, f in enumerate(cuts, 1):
@@ -1090,8 +1085,8 @@ def _history(m, path, unit_name, max_angle, limit, R, warnings, log, budget, hin
                     ("puzzle", 0), ("first", 0), ("hand", 0), ("puzzle", 1), ("wing", 0), ("puzzle", 5), ("hull", 1), ("=puzzle", 0), ("hand", 1),
                     ("shell", 5), ("wing", 2), ("=first", 0), ("=hand", 0), ("hand", 2), ("=hand", 1), ("=story", 0), ("shell", 0)] + [("!first", 0)] * (len(m.F) > THIN)
             if free_form(m) > 0.3:                # mostly skin: sketches of it only come close, lofts are likely the answer
-                lofts = [("shell", 5), ("wing", 0), ("shell", 0), ("wing", 2)]
-                ways = ways[:4] + lofts[:2] + [("puzzle", 0), ("hand", 0)] + lofts[2:] + ways[4:]
+                lofts = [("shell", 8), ("shell", 5), ("wing", 0), ("shell", 14), ("shell", 0), ("wing", 2)]
+                ways = ways[:4] + lofts[:3] + [("puzzle", 0), ("hand", 0)] + lofts[3:] + ways[4:]
             ways = [w for w in dict.fromkeys(ways) if w not in tried and w not in settled]
             tried |= set(ways)
             both = [(rate(r[0], limit), k, r) for k, r in enumerate(search(args, ways, left((0.66 if len(m.F) > THIN else 0.6) * budget), settled)) if r is not None]
@@ -1152,12 +1147,12 @@ def _history(m, path, unit_name, max_angle, limit, R, warnings, log, budget, hin
             more = [("divide", 0), ("first", 1), ("fair", 0), ("even", 0)]
         more = [(q, k) for q, k in more if (k < first[4] or start[0] == "=story") and (k or start[0] == "=story" or first[3] or q in ("divide", "fair", "even", "air"))]
         more = [(q + soft, k) for q, k in more]
-        if start[0] not in SKINS or start[0] == "puzzle":
+        if start[0] not in SKINS or start[0] == "puzzle" or not found[0][0][2]:        # (right, with lofts: then it may well be plain)
             more += [("story", 0), ("story", 1), ("story", 2)]
         steps = [("puzzle", 0), ("=puzzle", 0), ("puzzle", 1), ("puzzle", 5), ("hand", 4), ("hand", 0), ("=first", 0), ("=hand", 0), ("hand", 1), ("hand", 2), ("hand", 3), ("=hand", 1), ("=hand", 2)]
         rest, more = more, steps + more           # step by step, as a person would
         if far:                                   # also without its roundings; what helps most often goes first
-            skins = [("wing", 0), ("wing", 2), ("rods", 0), ("blades", 0), ("shell", 5), ("shell", 0)]
+            skins = [("wing", 0), ("wing", 2), ("rods", 0), ("blades", 0), ("shell", 5), ("shell", 14), ("shell", 0), ("shell", 9)]
             more = [("=story", 0), ("divide" + soft, 0), ("=first", 0)] + skins + [("=divide", 0), ("story", 0), ("first" + soft, 1), ("=story", 1), ("==story", 0),
                     ("story", 1), ("==first", 0), ("repair" + soft, 0), ("==divide", 0), ("=story", 2)] + rest
             more = steps + [("=divide", 0)] + more
@@ -1211,21 +1206,17 @@ STEP = 0.1                                       # points for one step; what is 
 
 
 def absurd(rec):
-    """Points for what nobody would draw: more faces than the part has, a part glued together from many pieces, a first step
-    that is only a scrap of it, or smaller than what is added later. Twice the faces cost as much as thirty percent of the surface. Too few are a sign as well:
-    then something small is missing, which covers next to nothing of the surface. And where more than a tenth of the surface is
-    off, it is another part, however tidy: there every percent counts twice."""
+    """Points for what nobody would draw: more faces than the part has or too few, a part glued together from many pieces, a first step
+    that is only a scrap of it, or smaller than what is added later. And where more than a tenth of the surface is
+    off, it is another part, however tidy: there every percent counts twice. What is off by half a millimetre and more is
+    not inaccurate but missing: a skin that runs a little beside is worth more than one flat wall of it and nothing else."""
     f = rec.get("faces") or {}
     if not f.get("part"):
         return 0.0
-    more = f["made"] / faces.allowed(f["part"])
-    wrong = 100 * max(0.0, 0.9 - (rec.get("deviation") or {}).get("within", 0.0))
-    less, films = (0.85 * f["part"] - 3) / max(1, f["made"] + f.get("edges", 0)), f.get("films", 0)
-    if rec.get("complete"):                       # right everywhere: nothing can be missing (a thread, say, has no faces here)
-        less, films = 1.0, 0                      # and what is left as thin as a hair is so in the simulation only
-    return round(wrong + 30 * float(np.log2(max(1.0, more))) + 15 * float(np.log2(max(1.0, less))) + 1.0 * max(0, f["pieces"] - 5) +
-                 0.3 * max(0, films - 8) + 8 * max(0.0, 0.4 - f["first"]) +
-                 12 * max(0.0, 0.85 * f.get("biggest", 0.0) - f["first"]), 2)
+    dev = rec.get("deviation") or {}
+    wrong = 100 * max(0.0, 0.9 - dev.get("within", 0.0)) + 60 * (1 - dev.get("near", 1.0))
+    return round(wrong + faces.amiss(f["part"], f["made"], f.get("films", 0), f.get("edges", 0), rec.get("complete")) + 1.0 * max(0, f["pieces"] - 5) +
+                 8 * max(0.0, 0.4 - f["first"]) + 12 * max(0.0, 0.85 * f.get("biggest", 0.0) - f["first"]), 2)
 
 
 def loss(within, steps, right, worst=9.0):
@@ -1272,7 +1263,9 @@ SKINS = dict(relief=lambda r, m, tol, pick: relief.relief(r, m, tol, pick, timel
              hand=lambda r, m, tol, pick: hand.model(r, m, tol, pick, timely(min(300 * LONG, 0.4 * BUDGET), m)),
              hull=lambda r, m, tol, pick: tube_hull.tube_hull(r, m, tol, pick, timely(min(400 * LONG, 0.48 * BUDGET), m)),
              puzzle=lambda r, m, tol, pick: puzzle.model(r, m, tol, pick, timely(min(300 * LONG, 0.35 * BUDGET, r.end - time.time()), m), r.pool),
+             more=lambda r, m, tol, pick: worth.more(r, m, tol, pick % 4, timely(min(300 * LONG, r.end - time.time()), m), r.pool),
              story=retell.outright)
+ROUGH = "hand", "hull", "wing", "puzzle", "shell", "more"       # these come close more often than they are exact
 
 
 def quiet(*a):
@@ -1596,8 +1589,9 @@ def prepared(m, limit):
     """What every way of telling a part needs of a large mesh, worked out once for all of them."""
     if len(m.F) > THIN and not hasattr(m, "ready"):
         true, k = rings.true(m)
-        true.faces = faces.of_part(true)
-        m.ready = true, k, light(true, limit)
+        thin = light(true, limit)
+        true.faces = thin.faces = faces.of_part(true)           # with fewer triangles a round face may fall into flat ones
+        m.ready = true, k, thin
     return m
 
 
@@ -1814,17 +1808,17 @@ def _attempt(m, path, unit_name, max_angle, limit, R, warnings, mode, pick, tell
             # a region nobody claimed is still fine if the rebuilt part (or a blend) covers it
             left = lambda V, cut: (~turns(V) & (cut(V, verify.closest(V, N)[0], False) > limit)).any()
             r.unexplained = [q for q in r.unexplained if "V" not in q or left(q["V"], cut)]
-            if dev["within"] > (0.5 if bare or mode in ("hand", "hull", "wing", "puzzle") else 0.85 if mode == "story" else 0.97) and r.bodies == 1 and not threads:
+            if dev["within"] > (0.5 if bare or mode in ROUGH else 0.85 if mode == "story" else 0.97) and r.bodies == 1 and not threads:
                 sharp = feats
-                if EARLY and mode in ("hand", "hull", "wing", "puzzle"):      # finding the roundings can take long: this much is safe
+                if EARLY and mode in ROUGH:      # finding the roundings can take long: this much is safe
                     EARLY((told(feats, dev, bool(dev["max"] <= limit and not r.unexplained)), m, feats, r.doubt, r.choices))
                 feats, more = unrounded.add(sharp, exact, N, r.tol, blends, upto)
-                if more and mode in ("hand", "hull", "wing", "puzzle"):       # on a shape that is only roughly right some are no roundings but errors: all, or the main ones?
-                    def worth(fs):
+                if more and mode in ROUGH:       # on a shape that is only roughly right some are no roundings but errors: all, or the main ones?
+                    def value(fs):
                         got = verify.compare(m, N, turns, blended(fs), limit=limit)
                         return loss(got["within"], retell.cost(fs, m.volume), got["max"] <= limit)
                     few = unrounded.add(sharp, exact, N, r.tol, blends, upto, 0.3)
-                    if worth(few[0]) < worth(feats):
+                    if value(few[0]) < value(feats):
                         feats, more = few
                 if more:
                     log("%d rounded or bevelled edge%s had been overlooked" % (len(more), "s" * (len(more) > 1)))

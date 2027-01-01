@@ -174,6 +174,9 @@ def plain_errors(make):
     return safe
 
 
+SIDE = np.uint64(1 << 29)                         # a triangle of a loft knows which curve of the outline it belongs to, see faces.walls
+
+
 @plain_errors
 def simulate(features, bodies, raw=False, start=None):
     """Mesh rebuild of everything except edge blends and thread grooves.
@@ -231,10 +234,10 @@ def simulate(features, bodies, raw=False, start=None):
         s = np.r_[0, np.cumsum(np.sqrt(np.linalg.norm(np.diff(P, axis=0), axis=1)))]
         return CubicSpline(s, P)(np.linspace(0, s[-1], 10 * len(P)))
 
-    def solid(V, F):
+    def solid(V, F, side=None):
         m = Mesh(V, np.array(F))
         m = m if m.volume > 0 else m.flipped()
-        return md.Manifold(md.Mesh64(vert_properties=m.V, tri_verts=m.F.astype(np.uint64)))
+        return md.Manifold(md.Mesh64(vert_properties=m.V, tri_verts=m.F.astype(np.uint64), **({} if side is None else dict(face_id=SIDE + np.asarray(side, np.uint64)))))
 
     def bar(C, S, frames, lean=None):
         """Any section along a path, with flat ends."""
@@ -252,19 +255,21 @@ def simulate(features, bodies, raw=False, start=None):
         S = [(f["plane"], f["loops"][0])] + [(q["plane"], q["loops"][0]) for q in f.get("mids", [])] + [(f["plane2"], f["loops2"][0])]
         if "swing" in f:                          # sections in planes through an axis
             from scipy.interpolate import CubicSpline
-            M = in_step([q for _, q in S])
+            M, side = in_step([q for _, q in S], off=0.004, slices=8 * len(S), sides=True)
             X = np.array([A3(p["o"]) + q @ np.array([p["u"], p["v"]], float) for (p, _), q in zip(S, M)])
             k = np.r_[0, np.cumsum(np.linalg.norm(np.diff(X, axis=0), axis=2).mean(1))]
             Q = CubicSpline(k, X, axis=0)(np.linspace(0, k[-1], 8 * len(S)))
             n, k = Q.shape[:2]
             F = [w for i in range(n - 1) for j in range(k) for w in
                  ((i * k + j, i * k + (j + 1) % k, (i + 1) * k + (j + 1) % k), (i * k + j, (i + 1) * k + (j + 1) % k, (i + 1) * k + j))]
+            side = np.tile(np.repeat(side if side is not None else np.zeros(k, int), 2), n - 1).tolist()
             for i, flip in ((0, True), (n - 1, False)):
                 T = np.asarray(md.triangulate([M[0] if i == 0 else M[-1]])) + i * k
                 F += [tuple(w[::-1]) if flip else tuple(w) for w in T]
-            return solid(Q.reshape(-1, 3), F)
+                side += [1000 + flip] * len(T)
+            return solid(Q.reshape(-1, 3), F, side)
         z = np.array([p["offset"] for p, _ in S])
-        M = in_step([q for _, q in S])
+        M, side = in_step([q for _, q in S], off=0.004, slices=40 if len(S) > 2 else 2, sides=True)
         if M is None:
             raise ValueError("the sections of a loft do not go together")
         t = np.linspace(z[0], z[-1], 40 if len(S) > 2 else 2)
@@ -273,10 +278,12 @@ def simulate(features, bodies, raw=False, start=None):
         V = np.vstack([np.c_[q, np.full(k, h)] for q, h in zip(Q, t)]) @ np.array([pl["u"], pl["v"], pl["n"]], float)
         F = [w for i in range(len(t) - 1) for j in range(k) for w in
              ((i * k + j, i * k + (j + 1) % k, (i + 1) * k + (j + 1) % k), (i * k + j, (i + 1) * k + (j + 1) % k, (i + 1) * k + j))]
+        side = np.tile(np.repeat(side, 2), len(t) - 1).tolist() if side is not None else None
         for i, flip in ((0, True), (len(t) - 1, False)):
             T = np.asarray(md.triangulate([Q[i]])) + i * k
             F += [tuple(w[::-1]) if flip else tuple(w) for w in T]
-        return solid(V, F)
+            side = side and side + [1000 + flip] * len(T)
+        return solid(V, F, side)
 
     def tube(C, r, frames, lean=None):
         k = segments(r, 40)
@@ -522,6 +529,9 @@ def simulate(features, bodies, raw=False, start=None):
         if k == "hole":
             for p in f["points"]:
                 B[b] -= hole(f, p, B[b])
+        elif k == "shell" and "normals" in f:     # faces of any shape are open
+            from .hollow import scooped
+            B[b] -= scooped(B[b], f["thickness"], list(zip(f["open_faces"], f["normals"])))
         elif k == "shell" and "general" in f:
             from .hollow import within
             B[b] -= within(B[b], f["thickness"], [(q, A3(f["normal"]) * s) for q, s in zip(f["open_faces"], f["general"])])
@@ -710,4 +720,5 @@ def compare(orig, new, skip=None, rounded=None, n=700, limit=0.1, dense=False):
     bad = bad[worst]
     return dict(max=round(float(max(d1.max(), d2.max())), 4), mean=round(float((d1[:n].mean() + d2[:n].mean()) / 2), 5),
                 within=round(float((np.r_[d1[:n], d2[:n]] <= limit).mean()), 4), limit=limit,
+                near=round(float((np.r_[d1[:n], d2[:n]] <= 5 * limit).mean()), 4),       # the rest is not inaccurate but missing
                 spots=[[round(float(v), 2) for v in q] for q in bad[:8]])

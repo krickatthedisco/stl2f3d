@@ -8,6 +8,7 @@ FLAT, SMOOTH, ALIKE = np.cos(np.radians(0.4)), np.cos(np.radians(24)), 2.6
 GENTLE = np.cos(np.radians(0.8))                  # where a curve changes from left to right it is all but straight: no edge there
 HAIR = 0.03                                       # mm: steps between walls that are meant to be one
 FILM = 0.08                                       # mm: thinner than this is nothing anybody drew
+SPECK = 5e-5                                      # of the whole surface
 
 
 def across(m, patch, N, of, along, turns=24):
@@ -98,21 +99,89 @@ def label(m, hair=HAIR, gentle=GENTLE):
     return face[patch]
 
 
-def count(m, solid=None, gentle=GENTLE):
-    """solid: the same as a body made in the simulation. There a circle has corners, and where a cut ends just at a round wall a film
-    of a few hundredths is left that Fusion does not know: faces with next to nothing behind them do not count"""
+def walls(solid, n):
+    """Which side of which loft every triangle of a simulated solid comes from, -1 for all others; None if there is no loft"""
+    from .verify import SIDE
+    g = solid.to_mesh64()
+    f = np.asarray(g.face_id)
+    if len(f) != n or not (f >= SIDE).any():
+        return None
+    run = np.searchsorted(np.asarray(g.run_index).astype(np.int64), 3 * np.arange(n), "right")
+    return np.where(f >= SIDE, run * 4096 + (f - np.minimum(f, SIDE)).astype(np.int64), -1)
+
+
+def whole(m, face, own, small=2e-3):
+    """The same numbering, but small pieces of what one curve of a loft makes belong to its largest one: in Fusion that is one face,
+    however it is twisted, and only the net of flat triangles on it looks like many. Large pieces stay what they are, flat here
+    and bent there, because in the original they are counted like that as well"""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    n, twin = len(face), m.twin
+    h = np.flatnonzero((twin >= 0) & (np.arange(3 * n) < twin))
+    a, b = h // 3, twin[h] // 3
+    k = (own[a] == own[b]) & (own[a] >= 0)
+    piece = connected_components(coo_matrix((np.ones(k.sum()), (a[k], b[k])), shape=(n, n)), directed=False)[1]
+    use = (own >= 0) & (face >= 0)
+    if not use.any():
+        return face
+    top = int(face.max()) + 1
+    size = np.bincount(face[face >= 0], m.area[face >= 0], minlength=top)
+    pair, at = np.unique(piece[use].astype(np.int64) * top + face[use], return_inverse=True)
+    here, p, f = np.bincount(at, m.area[use]), pair // top, pair % top
+    order = np.lexsort((size[f], p))              # the last one of each piece is its largest face
+    last = np.r_[np.diff(p[order]) > 0, True]
+    main = np.full(n, -1)
+    main[p[order][last]] = f[order][last]
+    to = np.arange(top)
+    tiny = size < small * m.area.sum()
+    for i in np.argsort(here):                    # where most of it lies counts
+        if tiny[f[i]] and size[main[p[i]]] > size[f[i]]:
+            to[f[i]] = main[p[i]]
+    for _ in range(4):
+        to = to[to]
+    out = np.where(face >= 0, to[np.maximum(face, 0)], -1)
+    strip = (face < 0) & (own >= 0) & (main[piece] >= 0)
+    out[strip] = to[main[piece[strip]]]
+    _, out[out >= 0] = np.unique(out[out >= 0], return_inverse=True)
+    return out
+
+
+def sized(m, solid=None, gentle=GENTLE):
+    """(the size of every face, whether it has anything behind it). solid: the same as a body made in the simulation. There a circle
+    has corners, and where a cut ends just at a round wall a film of a few hundredths is left that Fusion does not know"""
     if not len(m.F):
-        return 0
+        return np.zeros(0), np.zeros(0, bool)
     face = label(m, gentle=gentle)
+    own = walls(solid, len(m.F)) if solid is not None else None
+    if own is not None:
+        face = whole(m, face, own)
     n = int(face.max()) + 1
     if n < 1:
-        return 0
+        return np.zeros(0), np.zeros(0, bool)
     area = np.bincount(face + 1, weights=m.area, minlength=n + 1)[1:]
     real = area > 0
     if solid is not None:
         behind = np.asarray(solid.winding_number(np.ascontiguousarray(m.V[m.F].mean(1) - FILM * m.N))) != 0
         real &= np.bincount(face + 1, weights=m.area * behind, minlength=n + 1)[1:] > 0.5 * area
-    return int(real.sum())
+    return area[area > 0], real[area > 0]
+
+
+def areas(m, solid=None, gentle=GENTLE):
+    """The size of every face that has something behind it"""
+    A, real = sized(m, solid, gentle)
+    return A[real]
+
+
+def count(m, solid=None, gentle=GENTLE):
+    return len(areas(m, solid, gentle))
+
+
+def told(A, small):
+    """(faces, films) of a simulated solid from the sizes of its faces. Where two curved walls graze each other the facets of one come
+    through those of the other in dozens of specks. Those are no faces, but not clean either. small: so many faces of that
+    size does the part itself have"""
+    big = int((A >= SPECK * A.sum()).sum())
+    return big + min(len(A) - big, small), max(0, len(A) - big - small)
 
 
 def of_part(m):
@@ -163,12 +232,31 @@ def sides(P, within=None):
     return len(np.unique(np.tile(k, 3)[there]))
 
 
+def untidy(films):
+    """Points for films and specks. Ten of them are a flaw; whether two walls graze each other in fifty or in a hundred hardly matters"""
+    return 5 * float(np.log2(max(1.0, films / 8)))
+
+
 def allowed(part):
     """As many faces may be made for a part that has so many: the counts differ a little where edges are rounded"""
     return 1.1 * part + 3
 
 
-_part = {}                                        # the original is counted once
+def amiss(part, made, films=0, edges=0, whole=False):
+    """Points for a number of faces that is not that of the part. Twice as many cost as much as thirty percent of the surface. Too few
+    are a sign as well: then something small is missing, which covers next to nothing of the surface. whole: right everywhere,
+    so nothing can be missing (a thread, say, has no faces here), and what is left as thin as a hair is so in the simulation only.
+    edges: roundings and bevels that are not in the count"""
+    more = 30 * float(np.log2(max(1.0, made / allowed(part))))
+    return more if whole else more + 15 * float(np.log2(max(1.0, (0.85 * part - 3) / max(1, made + edges)))) + untidy(films)
+
+
+_part, _small = {}, {}                            # the original is counted once
+
+
+def small(m):
+    A = areas(m)
+    return int((A < SPECK * A.sum()).sum())
 
 
 def shape(m, made, solid, feats):
@@ -177,6 +265,7 @@ def shape(m, made, solid, feats):
     key = (len(m.F), round(float(m.area.sum()), 6), round(float(m.volume), 6))
     if key not in _part:
         _part[key] = m.faces if hasattr(m, "faces") else of_part(m)
+        _small[key] = small(m)
     adds = [f for f in feats if f.get("op") in ("new", "join") and "of" not in f and f["type"] not in ("fillet", "chamfer")]
     shares = [0.0]
     for f in adds[:12]:
@@ -186,5 +275,16 @@ def shape(m, made, solid, feats):
         except (ValueError, RuntimeError, IndexError, KeyError):
             shares.append(0.0)
     share = shares[1] if len(shares) > 1 else 0.0
-    real = count(made, solid)
-    return dict(part=_part[key], made=real, films=max(0, count(made) - real), edges=sum(len(f.get("edges", [])) for f in feats if f["type"] in ("fillet", "chamfer")), pieces=sum(f.get("op") in ("new", "join") and "of" not in f and not f.get("mark") for f in feats), first=round(share, 3), biggest=round(max(shares), 3))
+    A, thick = sized(made, solid)
+    bare, A = int((~thick).sum()), A[thick]
+    real, specks = told(A, _small[key])
+    films, k = bare + specks, next((i for i, f in enumerate(feats) if f["type"] == "shell" and "normals" in f), None)
+    if k:
+        # a Shell gives every face that stays one on the inside. In the simulation that inside runs through itself along tight
+        # roundings and is in pieces; what those pieces are is known, and comes off again
+        try:
+            before, after = (of_solid(simulate(feats[:i], 1)[0]) for i in (k, k + 1))
+            real, films = max(1, len(A) - after + 2 * before - len(feats[k]["open_faces"])), 0
+        except (ValueError, RuntimeError, IndexError):
+            pass
+    return dict(part=_part[key], made=real, films=films, edges=sum(len(f.get("edges", [])) for f in feats if f["type"] in ("fillet", "chamfer")), pieces=sum(f.get("op") in ("new", "join") and "of" not in f and not f.get("mark") for f in feats), first=round(share, 3), biggest=round(max(shares), 3))

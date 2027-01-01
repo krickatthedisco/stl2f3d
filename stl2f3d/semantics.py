@@ -384,6 +384,9 @@ def around(feats, same_solid):
     def shape(f):
         if f["type"] == "hole":
             return ("hole", f["kind"], f["through_all"]), (f["diameter"], f["depth"], f.get("cs_diameter") or 0, f.get("cb_diameter") or 0)
+        if f["type"] == "loft":
+            A = [abs(f[k][0].area) for k in ("loops", "loops2")]
+            return ("loft", f["op"]), (f["distance"], A[0] ** 0.5, A[1] ** 0.5)
         b = prism(f)                              # the same rib may be drawn from its end or from its side
         return (f["type"], f["op"]), (b.volume() ** (1 / 3), b.surface_area() ** 0.5)
 
@@ -393,6 +396,8 @@ def around(feats, same_solid):
             A = np.array(f["points"], float)
             A = np.vstack([A, A + np.array(f["dir"], float) * min(f["depth"], 5.0)])
             return A, A.mean(0)
+        if f["type"] == "loft":
+            return None, sum(np.asarray(_to3(f[p], _centroid(f[k][0].polygon())), float) for p, k in (("plane", "loops"), ("plane2", "loops2"))) / 2
         go = np.array(f["plane"]["n"], float) * f["dir"] * f["distance"]
         return prism(f), np.asarray(_to3(f["plane"], _centroid(f["loops"][0].polygon())), float) + go / 2
 
@@ -421,7 +426,8 @@ def around(feats, same_solid):
     for i, f in enumerate(feats):
         plain = i and id(f) not in linked and not f.get("residual") and (
             f["type"] == "hole" and len(f["points"]) == 1 or
-            f["type"] == "extrude" and f["op"] in ("join", "cut") and len(f["loops"]) == 1 and "until" not in f and "taper" not in f)
+            f["type"] == "extrude" and f["op"] in ("join", "cut") and len(f["loops"]) == 1 and "until" not in f and "taper" not in f or
+            f["type"] == "loft" and f["op"] in ("join", "cut") and len(f["loops"]) == 1 and "plane2" in f and "distance" in f and not f.get("closed"))
         if not plain:
             continue
         kind, size = shape(f)

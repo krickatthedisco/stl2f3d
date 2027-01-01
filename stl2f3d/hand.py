@@ -7,7 +7,7 @@ import time
 from types import SimpleNamespace
 
 import numpy as np
-from . import air, hollow, manner, rods, shells, turned, unrounded
+from . import air, faces, hollow, manner, rods, shells, turned, unrounded
 from .loops import Loop
 from .mesh import Mesh, area2, frame
 from .overshoot import overshoot
@@ -47,6 +47,9 @@ class Hand:
         r = np.sort(rng.random((len(f), 2)), axis=1)
         w = np.c_[r[:, 0], r[:, 1] - r[:, 0], 1 - r[:, 1]]
         self.P, self.Pf = (m.V[m.F[f]] * w[:, :, None]).sum(1), f
+        # what a step costs: on a part with hundreds of faces a whole pocket covers next to nothing of the surface
+        count = getattr(m, "faces", 0) or faces.of_part(m)
+        self.point = POINT * min(1.0, max(0.15, 60 / max(count, 1)))
         self.ds = [d for d in np.eye(3)]
         self.ds += [d for d in ways(m, 9) if not any(abs(d @ q) > 0.9999 for q in self.ds)]
 
@@ -220,7 +223,7 @@ class Hand:
         rows = []
         for fs, H in out:
             hit = self.far(self.P, H, NEAR) < NEAR
-            rows.append((100 * hit.mean() - POINT * cost(fs, self.volume), fs, H, hit))
+            rows.append((100 * hit.mean() - self.point * cost(fs, self.volume), fs, H, hit))
             trace("  base", kind, round(rows[-1][0], 1), "right %.1f%%" % (100 * hit.mean()), [f["type"] for f in fs], "sections", sum(1 + len(f.get("mids", [])) for f in fs))
         if not rows:
             return None
@@ -373,7 +376,9 @@ class Hand:
             got = S.stretches(z0, z1, dict(t), 0.08, self.until, False, 0)
             if not got:
                 return None
-            f = max(got, key=lambda g: g[0]["distance"])[0]
+            got = S.united([({}, f, off) for f, off in got], 0.08, self.until)
+            f = max((f for _, f, _ in got), key=lambda f: f["distance"])
+            f.pop("followed", None)
             for key, z in (("plane", z0), ("plane2", z1)):   # right to the ends, if it nearly gets there
                 if abs(f[key]["offset"] - z) < 0.06 * (z1 - z0):
                     S.move(f, key, z)
@@ -545,11 +550,40 @@ class Hand:
             bar = air.prism(s, d, l0 + e, l1 - e)
             wrong = (bar ^ near) if op == "cut" else (bar - near)
             if not wrong.is_empty():
+                for c, a, b in self.shorter(s, d, l0, l1, wrong, 0.05 * q.volume()):
+                    bar = air.prism(c, d, a, b)
+                    best = max(best, (bar ^ q).volume() / q.volume())
+                    yield c, d, a, b, bar
                 s = s - shadow(wrong, d)[0].simplify(1e-3)
             for c in parts(s, 0.05):
                 bar = air.prism(c, d, l0, l1)
                 best = max(best, (bar ^ q).volume() / q.volume())
                 yield c, d, l0, l1, bar
+
+    @staticmethod
+    def shorter(s, d, l0, l1, wrong, least):
+        """Bars that are wrong at their ends only, ended there: a round post that comes out through a slanted roof is one circle
+        as far as it goes, not one half of it up to the roof and the other half to the top"""
+        import manifold3d as md
+        d = np.asarray(d, float)
+        a, b = l0 + 0.3 * (l1 - l0), l1 - 0.3 * (l1 - l0)
+        middle = wrong.trim_by_plane(d.tolist(), a).trim_by_plane((-d).tolist(), -b)
+        if not middle.is_empty():
+            s = s - shadow(middle, d)[0].simplify(1e-3)
+        for c in parts(s, 0.05)[:6]:
+            if c.area() * (b - a) < least:
+                continue
+            col, x, y = wrong ^ air.prism(c.offset(-0.03, md.JoinType.Miter, 2.0), d, l0, l1), l0, l1
+            for w in col.decompose() if not col.is_empty() else []:
+                t = np.asarray(w.to_mesh64().vert_properties)[:, :3] @ d
+                if np.ptp(t) < 0.02:
+                    continue
+                if t.mean() < (a + b) / 2:
+                    x = max(x, float(t.max()))
+                else:
+                    y = min(y, float(t.min()))
+            if (x > l0 or y < l1) and y - x > 0.02:
+                yield c, x, y
 
     def outside(self, H, opens):
         """What is to be cut away from the outside of a body, not out of its hollow"""
@@ -659,7 +693,8 @@ class Hand:
         return self.seen[key, "turned"]
 
     def steps(self, H, hit, only=None):
-        """The best next step: (points, features, how, bar) or None"""
+        """The best next step: (points, features, how, bar) or None. The bigger leftovers come first. None of them may be good
+        for anything, say where a skin is a little off all over; then the smaller ones are looked at"""
         H = light(H).as_original()
         rims = self.bevels(H)
         less = lambda q, waste: q if waste is None else q - waste            # bevels and roundings are made at the end
@@ -668,8 +703,17 @@ class Hand:
         todo = [(op, q) for op, q in todo if q.volume() > 1e-5 * self.volume and 2 * q.volume() > 0.06 * q.surface_area()]
         todo = [(op, q) for op, q in todo if not self.is_rim(q, rims)]
         todo.sort(key=lambda x: -x[1].volume())
+        todo = [(op, q.simplify(0.01) if q.num_tri() > 20000 else q) for op, q in todo]       # those of a loft are far finer than needed
+        for k in range(0, min(len(todo), 64), 8):
+            best = self.step(H, hit, todo[k:k + 8])
+            if best or time.time() > self.until:
+                return best
+        return None
+
+    def step(self, H, hit, todo):
+        """The best step that mends one of these leftovers"""
         X, n, rows = self.P[~hit], len(self.P), []
-        for op, q in todo[:8]:
+        for op, q in todo:
             key = (op, *np.round(q.bounding_box(), 2), round(q.volume(), 1))
             if key not in self.seen:
                 got = list(self.bars(q, op))      # the bigger ones; the rest may come up once those are done
@@ -678,7 +722,7 @@ class Hand:
             for c, d, l0, l1, bar in self.seen[key]:
                 corners = sum(len(shells.straight(np.asarray(p, float), 0.06)) for p in c.to_polygons())
                 gain = 100 * self.won(X, bar) / n
-                rows.append((gain - POINT * (1 + 0.08 * min(corners, 30)), gain, op, c, d, l0, l1, bar))
+                rows.append((gain - self.point * (1 + 0.08 * min(corners, 30)), gain, op, c, d, l0, l1, bar))
             # a straight bar may be nearly all of it: then there is no need to look for anything fancier
             if any(b[4].volume() < 1.03 * q.volume() and (b[4] ^ q).volume() > 0.97 * q.volume() for b in self.seen[key]):
                 continue
@@ -696,22 +740,22 @@ class Hand:
                     if ((bar ^ self.b) if op == "cut" else (bar - self.b)).volume() < (0.03 if fs[0].get("mids") else 0.1) * bar.volume():
                         fs = [dict(f, op=op) for f in fs]
                         gain = 100 * self.won(X, bar) / n
-                        rows.append((gain - POINT * cost(fs, self.volume), gain, op, fs, "ready", 0, 0, bar))
+                        rows.append((gain - self.point * cost(fs, self.volume), gain, op, fs, "ready", 0, 0, bar))
             if q.volume() > 0.004 * self.volume:  # a bore with steps and cones in it, or a turned boss
                 for fs, bar, deep in self.lathe(q, key, hit):
                     fs = [dict(f, op=op) for f in fs]
                     gain = 100 * (self.won(X, bar) - int((hit & deep).sum())) / n      # less what it spoils
-                    rows.append((gain - POINT * cost(fs, self.volume), gain, op, fs, "ready", 0, 0, bar))
+                    rows.append((gain - self.point * cost(fs, self.volume), gain, op, fs, "ready", 0, 0, bar))
             # perhaps the leftover is a shape of its own, a drilled hole say
             if (key, "own") not in self.seen:
                 whole = air.mesh_of(q, self.tol) if q.num_tri() < 2500 else None
                 self.seen[key, "own"] = whole if whole is not None and len(whole.F) < 400 else None
             if self.seen[key, "own"] is not None:
-                rows.append((100 * self.won(X, q) / n - POINT, None, op, key, None, 0, 0, q))
+                rows.append((100 * self.won(X, q) / n - self.point, None, op, key, None, 0, 0, q))
         rows.sort(key=lambda r: -r[0])
         best = None
         for v, gain, op, c, d, l0, l1, bar in rows[:7]:
-            if best and best[0] >= v or v < 0.08 or time.time() > self.until:
+            if best and best[0] >= v or v < 0.27 * self.point or time.time() > self.until:
                 break
             if d is None:                         # looked at once: it stays the same until something cuts into it
                 own = self.seen[c, "own"]
@@ -724,8 +768,8 @@ class Hand:
             if fs:                                # what it really changes: it may put one place right and spoil another
                 now = self.far(self.P, H - bar if op == "cut" else H + bar, NEAR) < NEAR
                 spoilt = 100 * float((hit & ~now).mean())
-                v = (v + POINT if d is None else gain) - spoilt - POINT * cost(fs, self.volume)
-                if v > 0.05 and (best is None or v > best[0]):
+                v = (v + self.point if d is None else gain) - spoilt - self.point * cost(fs, self.volume)
+                if v > 0.17 * self.point and (best is None or v > best[0]):
                     best = v, fs, op, bar
         self.others = self.apart(best, rows) if best else []
         return best
@@ -733,14 +777,16 @@ class Hand:
     def apart(self, best, rows):
         """More steps out of the same look at the part: nearly as good as the best one, and nowhere near it or each other"""
         out, taken = [], [best[3]]
-        for v, gain, op, c, d, l0, l1, bar in rows[:14]:
-            if v < max(0.5, 0.4 * best[0]) or len(out) > 5 or time.time() > self.until:
+        fine = self.point < POINT                 # a part with many faces: no time for a look of its own for each of them
+        least = max(0.5 * self.point, 0.1 * best[0]) if fine else max(0.5, 0.4 * best[0])
+        for v, gain, op, c, d, l0, l1, bar in rows[:60 if fine else 14]:
+            if v < least or len(out) > (15 if fine else 5) or time.time() > self.until:
                 break
             if d is None or any((bar ^ t).volume() > 1e-3 * min(bar.volume(), t.volume()) for t in taken):
                 continue
             fs = c if isinstance(d, str) else self.teller.draw(c, d, l0, l1, op)
-            if fs and gain - POINT * cost(fs, self.volume) > max(0.5, 0.4 * best[0]):
-                out.append((gain - POINT * cost(fs, self.volume), fs, op, bar))
+            if fs and gain - self.point * cost(fs, self.volume) > least:
+                out.append((gain - self.point * cost(fs, self.volume), fs, op, bar))
                 taken.append(bar)
         return out
 
@@ -764,7 +810,7 @@ class Hand:
             return None
         G = H - hole
         now = self.far(self.P, G, NEAR) < NEAR
-        v = 100 * (now.mean() - hit.mean()) - POINT
+        v = 100 * (now.mean() - hit.mean()) - self.point
         trace("   shell", t, "open", len(opens), "worth", round(v, 1))
         if v > 1 and opens:
             n = np.asarray(opens[0][1], float)
@@ -800,13 +846,13 @@ class Hand:
     def grow(self, fs, H, hit):
         """Step after step -> (points lost, features, share that is right)"""
         self.seen, line, first = {}, [("base", fs, H)], fs
-        total = lambda: 100 * (1 - hit.mean()) + POINT * sum(cost(x[1], self.volume) for x in line)
+        total = lambda: 100 * (1 - hit.mean()) + self.point * sum(cost(x[1], self.volume) for x in line)
         # On a swept bar, cuts at opposite ends can share a useful cutting
         # plane. Recompute the residual after each one before choosing another.
         swept = any(f["type"] == "sweep" and "diameter" in f for f in fs)
         shelled, start, end = False, H, self.until
         self.until = end - 0.15 * max(0.0, end - time.time())       # some time to go over it all again at the end
-        while time.time() < self.until and len(line) < 45:
+        while time.time() < self.until and len(line) < 45 * POINT / self.point:
             sh = None if shelled or self.solid else self.shell(H, hit, first)
             if sh:                                # a bore in a round bar leaves an even wall as well: a hole is plainer
                 one = self.steps(H, hit, list((H - self.b).decompose()))
@@ -908,7 +954,7 @@ class Hand:
         """The history without the steps it can do without, and with the ends of the others where the part has a face.
         A step that looked good early on is often covered by later ones. (Going backwards like this is described for CADFit
         by Nehme et al. and, with adjusting the dimensions, for ICAD; see the README.)"""
-        lost = lambda line, hit: 100 * (1 - hit.mean()) + POINT * sum(cost(x[1], self.volume) for x in line)
+        lost = lambda line, hit: 100 * (1 - hit.mean()) + self.point * sum(cost(x[1], self.volume) for x in line)
         now = lost(line, hit)
         for x in sorted(line[1:], key=lambda x: x[2].volume() if x[2] is not None else 9e9):
             if time.time() > self.until:
