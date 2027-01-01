@@ -29,6 +29,33 @@ def mesh_of(b, tol):
     return None
 
 
+def thicker(b, by):
+    """The same body with every face moved outwards by so much (inwards where it is less than nothing): meant for hundredths,
+    the corners are not looked after"""
+    import manifold3d as md
+    g = b.to_mesh64()
+    V, F = np.asarray(g.vert_properties)[:, :3], np.asarray(g.tri_verts).astype(int)
+    same = np.arange(len(V))
+    if len(g.merge_from_vert):
+        same[np.asarray(g.merge_from_vert).astype(int)] = np.asarray(g.merge_to_vert).astype(int)
+        F = same[F]
+    N = np.cross(V[F[:, 1]] - V[F[:, 0]], V[F[:, 2]] - V[F[:, 0]])
+    size = np.linalg.norm(N, axis=1)
+    N = N / np.maximum(size, 1e-15)[:, None]
+    A, r = np.zeros((len(V), 3, 3)), np.zeros((len(V), 3))
+    for k in range(3):                            # where the moved faces round a corner meet again
+        e, o = V[F[:, (k + 1) % 3]] - V[F[:, k]], V[F[:, (k + 2) % 3]] - V[F[:, k]]
+        w = np.arctan2(size, (e * o).sum(1)) * (size > 1e-12)
+        np.add.at(A, F[:, k], w[:, None, None] * N[:, :, None] * N[:, None, :])
+        np.add.at(r, F[:, k], w[:, None] * N)
+    full = np.trace(A, axis1=1, axis2=2)
+    ok = full > 1e-9
+    x = np.zeros_like(V)
+    x[ok] = np.linalg.solve(A[ok] + 2e-3 * full[ok][:, None, None] * np.eye(3), r[ok][:, :, None])[:, :, 0]
+    x *= np.minimum(1.0, 2.5 / np.maximum(np.linalg.norm(x, axis=1), 1e-12))[:, None]
+    return md.Manifold(md.Mesh64(vert_properties=V + by * x, tri_verts=F.astype(np.uint64)))
+
+
 def prism(polys, a, lo, hi, more=0.0):
     """Straight bar along a between two heights, thicker by `more` all round."""
     import manifold3d as md

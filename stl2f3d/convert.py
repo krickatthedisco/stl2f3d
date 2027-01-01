@@ -1258,8 +1258,8 @@ LONG = max(1.0, BUDGET / 400)                     # a second look with more time
 SKINS = dict(relief=lambda r, m, tol, pick: relief.relief(r, m, tol, pick, timely(min(90 * LONG, 0.35 * BUDGET), m)),
              wing=lambda r, m, tol, pick: wings.wing(r, m, tol, pick, timely(min(300 * LONG, 0.45 * BUDGET), m)),
              shell=lambda r, m, tol, pick: shells.shell(r, m, tol, pick, timely(min(200 * LONG, 0.33 * BUDGET), m)),
-             blades=lambda r, m, tol, pick: blades.impeller(r, m, tol),
-             rods=lambda r, m, tol, pick: rods.rods(r, m, tol),
+             blades=lambda r, m, tol, pick: blades.impeller(r, m, tol, timely(min(200 * LONG, 0.4 * BUDGET), m)),
+             rods=lambda r, m, tol, pick: rods.rods(r, m, tol, timely(min(200 * LONG, 0.33 * BUDGET), m)),
              hand=lambda r, m, tol, pick: hand.model(r, m, tol, pick, timely(min(300 * LONG, 0.4 * BUDGET), m)),
              hull=lambda r, m, tol, pick: tube_hull.tube_hull(r, m, tol, pick, timely(min(400 * LONG, 0.48 * BUDGET), m)),
              puzzle=lambda r, m, tol, pick: puzzle.model(r, m, tol, pick, timely(min(300 * LONG, 0.35 * BUDGET, r.end - time.time()), m), r.pool),
@@ -1677,6 +1677,8 @@ def _attempt(m, path, unit_name, max_angle, limit, R, warnings, mode, pick, tell
     empty = {id(f) for f in feats if f["type"] == "extrude" and max(abs(q.area) for q in f["loops"]) < 0.01}
     feats = [f for f in feats if id(f) not in empty and not (f.get("of") and all(id(q) in empty for q in f["of"]))]
     flush(feats)
+    if r.bodies == 1 and any(f["type"] == "loft" for f in feats):
+        feats = semantics.plain_lofts(feats, air.solid_of(m))
     feats = semantics.around(feats, lambda a, b: same_solid(a, b, r.bodies)) or feats
     merged = retell.one_sketch(feats)             # equal cuts (or bosses) in one plane are one sketch
     if len(merged) < len(feats) and same_solid(feats, merged, r.bodies, True):

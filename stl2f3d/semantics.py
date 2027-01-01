@@ -375,6 +375,71 @@ def patterns(feats):
     return out
 
 
+def plain_lofts(feats, part):
+    """A loft from one circle to another is something plainer: about one axis a cone, which is turned; between equal circles that
+    lie beside each other a hole drilled at an angle. Kept where the body comes out at least as close to the part."""
+    from . import turned
+    from .loops import Loop
+    from .verify import simulate
+    from .mesh import frame
+
+    def plain(f):
+        L = [f["loops"], f["loops2"]] if f["type"] == "loft" and "loops2" in f and not f.get("mids") and not f.get("rails") else []
+        if not L or any(len(q) != 1 or len(q[0].ents) != 1 or q[0].ents[0]["t"] != "circle" for q in L):
+            return None
+        (c0, r0), (c1, r1) = [(_to3(pl, q[0].ents[0]["c"]), q[0].ents[0]["r"]) for pl, q in zip((f["plane"], f["plane2"]), L)]
+        n, d = np.asarray(f["plane"]["n"], float), c1 - c0
+        h = float(abs(d @ n))
+        aside = float(np.linalg.norm(d - (d @ n) * n))
+        if h < 0.05:
+            return None
+        if aside < 0.03 and abs(r1 - r0) > 0.02:
+            c = (c0 + c1) / 2
+            z = sorted([(float(c0 @ n), r0), (float(c1 @ n), r1)])
+            g = turned.ring([[0, z[0][0]], [z[0][1], z[0][0]], [z[1][1], z[1][0]], [0, z[1][0]]], n, c)
+            return g and dict(g, op=f["op"], body=f["body"])
+        if abs(r1 - r0) > 0.02 * r0 + 0.01:
+            return None
+        a = n * np.sign(d @ n) if aside < 0.03 else d / np.linalg.norm(d)
+        cos = abs(float(a @ n))
+        lean = np.degrees(np.arccos(min(cos, 1.0)))
+        if 0.05 < abs(lean - round(2 * lean) / 2) + 0.05 < 0.11 and lean > 1:      # 10 degrees, not 9.97
+            w, up = a - (a @ n) * n, n * np.sign(a @ n)
+            lean = np.radians(round(2 * lean) / 2)
+            a = np.cos(lean) * up + np.sin(lean) * w / np.linalg.norm(w)
+            cos = float(np.cos(lean))
+        if cos < 0.5 or cos < 0.9999 and f["op"] != "cut":      # its ends would be slanted
+            return None
+        r = (r0 + r1) / (1 + 1 / cos)             # its slices are ellipses, a little longer than wide
+        r = next((q for q in (round(2 * r, 1) / 2, round(2 * r, 2) / 2) if abs(q - r) < 0.012), r)
+        more = r * np.sqrt(1 - cos ** 2) / cos if cos < 0.9999 else 0.0
+        u, v = frame(a)
+        long = h / cos
+        o = (c0 + c1) / 2 - a * (long / 2 + more)
+        pl = dict(n=a.tolist(), u=u.tolist(), v=v.tolist(), o=(a * float(o @ a)).tolist(), offset=float(o @ a))
+        q = Loop([dict(t="circle", c=np.array([o @ u, o @ v]), r=float(r), ccw=True)], None)
+        q.raw = q.polygon(0.01)
+        return dict(type="extrude", op=f["op"], body=f["body"], plane=pl, loops=[q], dir=1, distance=float(long + 2 * more), on_face=False)
+    told = {id(f): plain(f) for f in feats if f["type"] == "loft" and not any(f is q for g in feats for q in g.get("of", ()))}
+    told = {k: g for k, g in told.items() if g}
+    off = lambda fs: sum((H - part).volume() + (part - H).volume() for H in simulate(fs, 1)[:1])
+    if not told or part is None:
+        return feats
+    try:
+        was = off(feats)
+        for k, g in told.items():
+            new = [g if id(f) == k else f for f in feats]
+            now = off(new)
+            f = next(f for f in feats if id(f) == k)
+            if "name" in f:
+                g["name"] = called(g)
+            if now < was + 0.004 * 2 * np.pi * f["loops"][0].ents[0]["r"] * f["distance"]:      # a few thousandths all round
+                feats, was = new, now
+    except (ValueError, RuntimeError, KeyError, IndexError):
+        pass
+    return feats
+
+
 def around(feats, same_solid):
     """What repeats round an axis but is drawn on planes of its own (the ribs of a knob, spokes, holes drilled
     towards the middle) -> one of them plus a circular pattern. None if there is nothing of the kind.

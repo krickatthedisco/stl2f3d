@@ -652,14 +652,18 @@ def rods(rec, m, tol, patience=120, bare=False):
     feats, H, miss, straight = best
     if bare:                                      # only the rods themselves
         return feats, H
-    teller, ds = Teller(rec, m, tol), list(np.eye(3))
-    ds += [d for d in [x.d for x in sorted(straight, key=lambda x: -x.long)[:4]] + ways(m, 5) if not any(abs(d @ q) > 0.999 for q in ds)]
     feats[0]["op"] = "new"
-    feats += details(teller, H - b, "cut", ds, until)
-    feats += details(teller, b - H, "join", ds, until + 30)
-    for q in feats:
+    from .hand import NEAR, Hand
+    from .worth import earned
+    h = Hand(rec, m, tol, until)                  # plates, ears and holes: whatever puts most of the rest right, step by step
+    lean = [x.d for x in sorted(straight, key=lambda x: -x.long)[:4]]
+    h.ds = list(h.ds) + [d for d in lean if not any(abs(d @ q) > 0.999 for q in h.ds)]
+    hit = h.far(h.P, H, NEAR) < NEAR
+    got = h.grow(feats, H, hit)
+    trace("  then, step by step: right %.1f%% -> %.1f%%" % (100 * hit.mean(), 100 * got[2]), "steps", len(got[1]))
+    for q in got[1]:
         q["body"] = 0
-    return feats
+    return earned(got[1], m, until + 0.3 * patience, log=trace)
 
 
 def reach(f):

@@ -359,9 +359,13 @@ def impeller(rec, m, tol, patience=170):
     trace("  missing", round((b - S).volume(), 1), "too much", round((S - b).volume(), 1))
     if (b - S).volume() + (S - b).volume() > 0.5 * m.volume:
         return None
-    ds = [a] + [d for d in ways(m, 6) if abs(d @ a) < 0.9999] + [u, v]
-    more = shells.details(teller, S - b, "cut", ds, until)
-    more += shells.details(teller, b - S, "join", ds, until + 30)
-    for q in more:
+    from .hand import NEAR, Hand
+    h = Hand(rec, m, tol, until)                  # bores, slots and ears: step by step, whatever puts most of the rest right
+    h.solid = True
+    h.ds = [a] + [d for d in h.ds if abs(d @ a) < 0.9999]
+    hit = h.far(h.P, S, NEAR) < NEAR
+    got = h.grow(feats, S, hit)
+    trace("  then, step by step: right %.1f%% -> %.1f%%" % (100 * hit.mean(), 100 * got[2]), "steps", len(got[1]))
+    for q in got[1]:
         q["body"] = 0
-    return feats + more
+    return got[1]

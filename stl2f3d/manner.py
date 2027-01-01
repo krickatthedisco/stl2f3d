@@ -317,6 +317,23 @@ def bare(feats, volume, solid, bodies=1):
     return feats
 
 
+def written(shapes, deep):
+    """Are these letters? Several of about one size, far larger than they are deep, and each close to the next. What is scattered
+    over a face are scraps of something else that has not been found yet."""
+    B = np.array([q.bounds() for q in shapes], float)
+    size = (B[:, 2:] - B[:, :2]).max(1)
+    usual = float(np.median(size))
+    if len(B) < 3 or size.max() > 3.5 * usual or deep > 0.6 * usual:
+        return False
+    if np.mean([q.area() for q in shapes] / np.maximum((B[:, 2:] - B[:, :2]).prod(1), 1e-9)) < 0.25:
+        return False                              # slivers
+    gap = np.linalg.norm(np.maximum(0, np.maximum(B[:, None, :2] - B[None, :, 2:], B[None, :, :2] - B[:, None, 2:])), axis=2)
+    word = np.arange(len(B))
+    for _ in B:                                   # what stands close together is a word
+        word = np.where(gap < 1.2 * usual, word[None], len(B)).min(1)
+    return float((np.bincount(word)[word] >= 3).mean()) >= 0.8
+
+
 def marks(feats, m, solid, volume, tol=1e-3):
     """Letters, numbers and logos: small shapes of one depth in one flat face, all of them one sketch and one shallow cut (or boss).
     Each by itself is too little to be missed; without them a part is not finished all the same. They are looked for in slices
@@ -340,6 +357,7 @@ def marks(feats, m, solid, volume, tol=1e-3):
         share = np.bincount(which.ravel(), a)
         big = float(np.linalg.norm(np.ptp(m.V, axis=0)))
         new = []
+        done = apart(H, solid) < 4e-3 * abs(volume)          # nothing else is missing: then it is what it looks like
         for d in np.argsort(-share)[:8]:          # the sides with the largest flat faces; d looks out of the part
             n = kinds[d] / np.linalg.norm(kinds[d])
             on = N @ n > 0.99999
@@ -371,6 +389,9 @@ def marks(feats, m, solid, volume, tol=1e-3):
                             if q.area() > 0.05 and q.offset(-0.05).area() > 0.35 * q.area() and np.linalg.norm(np.ptp(np.array(q.bounds()).reshape(2, 2), axis=0)) < 0.35 * big]
                     if not left or len(left) > 80 or not 0.6 < sum(q.area() for q in left) / small < 1.5:      # their floors are what lies at that height
                         continue
+                    text = written(left, deep)
+                    if not text and not done:
+                        continue
                     loops = []
                     for q in left:
                         for p in q.simplify(0.003).to_polygons():
@@ -387,7 +408,7 @@ def marks(feats, m, solid, volume, tol=1e-3):
                         continue
                     lo = min(face, other)
                     f = dict(type="extrude", op=op, loops=loops, dir=1, distance=deep, on_face=False, body=0, mark=True,
-                             name=("Lettering" if len(left) > 1 else "Engraving") if op == "cut" else "Raised Lettering" if len(left) > 1 else "Raised Mark",
+                             name=("Lettering" if op == "cut" else "Raised Lettering") if text else "Extrude Cut" if op == "cut" else "Extrude Join",
                              plane=dict(n=n.tolist(), u=np.asarray(u).tolist(), v=np.asarray(v).tolist(), o=(n * lo).tolist(), offset=lo))
                     G = simulate([f], 1, start=[H])[0]
                     if apart(H, solid) - apart(G, solid) > 0.6 * deep * sum(q.area() for q in left):

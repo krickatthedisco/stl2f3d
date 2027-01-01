@@ -1500,6 +1500,133 @@ def test_post_through_a_roof():
     assert not list(Hand.shorter(post, up, 0.0, 20.0, md.Manifold.extrude(post, 20) - beam, 1.0))    # wrong all along: nothing to end sooner
 
 
+def test_lofts_of_circles():
+    """Between two equal circles side by side lies a hole drilled at an angle, and about one axis a cone: nobody lofts those"""
+    from stl2f3d.semantics import plain_lofts
+    from stl2f3d.loops import Loop
+
+    def round_(x, r, z):
+        q = Loop([dict(t="circle", c=np.array([x, 0.0]), r=r, ccw=True)], None)
+        q.raw = q.polygon(0.01)
+        return dict(FLOOR, o=[0, 0, z], offset=z), [q]
+    way = np.radians(10)
+    block = md.Manifold.cube((30, 30, 16), True).translate((0, 0, 8))
+    drill = md.Manifold.cylinder(60, 1.75, 1.75, 96, True).rotate((0, np.degrees(way), 0)).translate((0, 0, 8))
+    (p0, l0), (p1, l1) = round_(-8 * np.tan(way), 1.7635, 0.0), round_(8 * np.tan(way), 1.7635, 16.0)
+    Q = np.array([[-15.0, -15], [15, -15], [15, 15], [-15, 15]])
+    q = Loop([dict(t="line", a=Q[k], b=Q[(k + 1) % 4]) for k in range(4)], None)
+    q.raw = Q
+    body = dict(type="extrude", op="new", body=0, plane=FLOOR, loops=[q], dir=1, distance=16.0)
+    loft = dict(type="loft", op="cut", body=0, plane=p0, plane2=p1, loops=l0, loops2=l1, dir=1, distance=16.0, name="Loft Cut")
+    got = plain_lofts([body, loft], block - drill)[1]
+    assert got["type"] == "extrude" and got["name"] == "Extrude Cut" and abs(got["loops"][0].ents[0]["r"] - 1.75) < 1e-6 and abs(got["plane"]["n"][2] - np.cos(way)) < 1e-6, got
+    (p0, l0), (p1, l1) = round_(0, 5.0, 0.0), round_(0, 4.0, 16.0)
+    loft = dict(loft, plane=p0, plane2=p1, loops=l0, loops2=l1)
+    got = plain_lofts([body, loft], block - md.Manifold.cylinder(16, 5, 4, 200))[1]
+    assert got["type"] == "revolve" and got["op"] == "cut"
+    assert plain_lofts([body, loft], block - md.Manifold.cylinder(16, 5, 4, 200).translate((3, 0, 0)))[1]["type"] in ("loft", "revolve")
+
+
+def test_pieces_that_hang_together_by_a_film():
+    """A tube two hundredths too thin leaves a film all along it, and by that two plates at its ends are one leftover: taken apart
+    they are two plates, each offered in one piece with its hole, also one that looks no way the world does"""
+    from stl2f3d import air, hand
+    from stl2f3d.recognize import Recognizer
+    tilt = lambda q: q.rotate((0, 24, 17))
+    plate = md.Manifold.cube((30, 24, 2), True) - md.Manifold.cylinder(9, 2, 2, 48, True).translate((9, 5, 0))
+    one, two = tilt(plate).translate((-40, 0, 0)), md.Manifold.cube((2, 20, 20), True).translate((40, 0, 0))
+    tube = lambda r: md.Manifold.cylinder(80, r, r, 64, True).rotate((0, 90, 0))
+    part, H = one + two + tube(3.0), tube(2.98)
+    m = of(part)
+    h = hand.Hand(Recognizer(m, 31.0), m, 0.02, 9e99)
+    h.seen = {}
+    left = max((h.b - H).decompose(), key=lambda q: q.volume())
+    got = [q for q in h.freed("join", left) if q.volume() > 100]
+    assert len(got) == 2 and abs(sum(q.volume() for q in got) / (one + two - H).volume() - 1) < 0.02, got
+    q = max(got, key=lambda q: q.volume())
+    n = np.array(tilt(md.Manifold.cube((1, 1, 1)).translate((0, 0, 1e6))).bounding_box()).reshape(2, 3).mean(0)
+    n = n / np.linalg.norm(n)
+    assert any(abs(d @ n) > 0.99999 for d in hand.flats(hand.mesh(q)))
+    best = max(h.bars(q, "join"), key=lambda b: (b[4] ^ q).volume())
+    assert abs(best[1] @ n) > 0.99999 and best[0].num_contour() == 2 and abs(best[4].volume() / plate.volume() - 1) < 0.02, best[4].volume()
+    big = air.thicker(md.Manifold.cube((10, 10, 10)), 0.05)
+    assert abs(big.volume() - 10.1 ** 3) < 3 and abs(air.thicker(tube(3.0), -0.05).volume() / tube(2.95).volume() - 1) < 3e-3
+
+
+def test_what_is_lettering():
+    """Letters stand close together and are of one size; scraps all over a face are something else that is still missing"""
+    from stl2f3d.manner import written
+    L = md.CrossSection([np.array([[0, 0], [4, 0], [4, 1], [1, 1], [1, 6], [0, 6.0]])])
+    at = lambda X: [L.translate(x) for x in X]
+    assert written(at([(0, 0), (5, 0), (10, 0), (15, 0)]), 0.6)
+    assert not written(at([(0, 0), (60, 0), (0, 40), (60, 40)]), 0.6) and not written(at([(0, 0), (5, 0)]), 0.6)
+    assert not written(at([(0, 0), (5, 0), (200, 0), (205, 0)]), 0.6) and not written(at([(0, 0), (5, 0), (10, 0)]), 5.0)
+    hair = [md.CrossSection.square((0.1, 6)).rotate(40).translate((3 * k, 0)) for k in range(5)]
+    assert not written(hair, 0.6)
+
+
+def test_crumpled_crust():
+    """What a loft leaves over can be a crust with thousands of folds. Grown by a few hundredths it cuts through itself everywhere, and
+    the next look at it never came back"""
+    from stl2f3d import air
+    from stl2f3d.hand import Hand
+    n, r = 60, np.random.default_rng(1)
+    g = np.arange(n + 1) * 0.2
+    x, y = np.meshgrid(g, g, indexing="ij")
+    k = (np.arange(n)[:, None] * (n + 1) + np.arange(n)).ravel()
+    F = np.vstack([np.c_[k, k + n + 1, k + n + 2], np.c_[k, k + n + 2, k + 1]])
+    rim = np.concatenate([np.arange(n) * (n + 1), n * (n + 1) + np.arange(n), (n - np.arange(n)) * (n + 1) + n, n - np.arange(n)])
+    a, b, m = rim, np.roll(rim, -1), (n + 1) ** 2
+    F = np.vstack([F, F[:, ::-1] + m, np.c_[a, a + m, b + m], np.c_[a, b + m, b]]).astype(np.uint64)
+    fold = r.uniform(0, 0.3, x.shape)
+    layer = lambda z: np.c_[x.ravel(), y.ravel(), (z + fold + r.uniform(-0.02, 0.02, x.shape)).ravel()]
+    crust = md.Manifold(md.Mesh64(vert_properties=np.vstack([layer(0.4), layer(0)]), tri_verts=F))
+    bare = crust ^ air.thicker(crust, -0.05)
+    assert bare.num_tri() > 10000 and Hand.grown(bare, crust).num_tri() < 1.1 * bare.num_tri()
+    cube = md.Manifold.cube((5, 5, 5), True)
+    assert abs(Hand.grown(md.Manifold.cube((4.9, 4.9, 4.9), True), cube).volume() - 125) < 0.1
+
+
+def test_outlines_run_into_what_is_there():
+    """A plate that meets a tube is drawn on into the tube, not along the line where they meet; a round bar through it is no hole in it;
+    and a notch in the rim of a disc goes on into the open"""
+    from stl2f3d import air, eased
+    up = np.array([0, 0, 1.0])
+    tube = md.Manifold.cylinder(60, 3, 3, 96, True).rotate((90, 0, 0))
+    post = md.Manifold.cylinder(30, 3, 3, 96, True).translate((12, 0, 0))
+    plate = md.Manifold.cube((20, 20, 2), True).translate((10, 0, 0))
+    H, b = tube + post, tube + post + plate
+    c = (b - H).slice(0.0)
+    assert c.num_contour() == 2
+    got = eased.eased("join", c, up, -1.0, 1.0, H, b)
+    assert got[0].num_contour() == 1 and got[0].num_vert() < 8 and got[0].bounds()[0] < 2.75 and got[2:] == (-1.0, 1.0), got
+    G = H + air.prism(*got)
+    assert (G - b).volume() + (b - G).volume() < 0.01
+    disc = md.Manifold.cylinder(4, 20, 20, 200, True)
+    b = disc - md.Manifold.cube((10, 8, 10), True).translate((18, 0, 0))
+    got = eased.eased("cut", (disc - b).slice(0.0), up, -2.0, 2.0, disc, b)
+    assert got[0].num_vert() < 8 and got[2] < -2.1 and got[3] > 2.1, got
+    G = disc - air.prism(*got)
+    assert (G - b).volume() + (b - G).volume() < 0.01
+
+
+def test_strip_in_the_open():
+    """What was left standing far from every wall of the part is no less wrong for that"""
+    from stl2f3d import hand
+    from stl2f3d.recognize import Recognizer
+    box = md.Manifold.cube((60, 40, 30), True) - md.Manifold.cube((50, 60, 40), True).translate((0, 0, 20))
+    strip = md.Manifold.cube((52, 1, 1), True).translate((0, 0, 10))
+    m = of(box)
+    h = hand.Hand(Recognizer(m, 31.0), m, 0.02, 9e99)
+    h.seen = {}
+    H = box + strip
+    hit = h.far(h.P, H, 0.08) < 0.08
+    best = h.steps(H, hit)
+    assert best and best[2] == "cut" and (strip - box - best[3]).volume() < 1, best
+    Y, n = h.astray(box)
+    assert len(Y) == 0 and len(h.astray(H)[0]) > 0
+
+
 def test_errors_of_the_geometry_kernel():
     """They have to be of a kind that the guards catch"""
     def bad(*a):
