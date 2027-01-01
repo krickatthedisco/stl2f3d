@@ -679,7 +679,9 @@ def convert(path, unit_name="mm", align=True, max_angle=31.0, limit=0.1, log=lam
         m = Mesh((m.V - c) @ R.T + c, m.F)
         warnings.append("the part was tilted, so it was rotated square to the axes")
     parts = separate(m)
-    if len(parts) < 2 or len(parts) > 60:
+    about = [(round(np.log(max(p.volume, 1e-9)) / 0.01), round(np.log(float(p.area.sum())) / 0.01)) for p in parts]
+    # a whole machine may well have a hundred bodies, half of them in pairs; thousands are scraps and no bodies
+    if len(parts) < 2 or len(set(about)) > 150:
         return best_history(m, path, unit_name, max_angle, limit, R, warnings, log, BUDGET)[:3]
     # every body gets a search of its own: what suits one may not suit the next
     end, out, known, solved = time.time() + 1.3 * BUDGET, [], [], []
@@ -692,7 +694,6 @@ def convert(path, unit_name="mm", align=True, max_angle=31.0, limit=0.1, log=lam
                      bodies=1, cost=round(float(retell.cost(feats, p.volume)), 1), slivers=0, longest=0)
             return plain(q)
         return make
-    about = [(round(np.log(max(p.volume, 1e-9)) / 0.01), round(np.log(float(p.area.sum())) / 0.01)) for p in parts]
     alike = lambda i, j: max(abs(a - b) for a, b in zip(about[i], about[j])) <= 1       # copies and mirror images need no time of their own
     lost = []
     for k, p in enumerate(parts):
@@ -728,7 +729,7 @@ def convert(path, unit_name="mm", align=True, max_angle=31.0, limit=0.1, log=lam
             continue
         try:
             rec, _, feats, way = best_history(p, path, unit_name, max_angle, limit, R, warnings, log,
-                                              max(40, (end - time.time()) / len(ahead) * (1.5 if len(ahead) > 1 else 1)), hint)
+                                              max(40 + min(60, len(p.F) / 2000), (end - time.time()) / len(ahead) * (1.5 if len(ahead) > 1 else 1)), hint)
         except (RuntimeError, ValueError, IndexError) as e:
             log("body %d has no history (%s)" % (k + 1, e))
             lost.append(k)
@@ -983,8 +984,8 @@ def with_slits(rec, m, feats, cuts, limit):
 
 def _history(m, path, unit_name, max_angle, limit, R, warnings, log, budget, hint=None):
     """Try several ways of explaining one body -> (recipe, mesh, raw features, the way that won)"""
-    args = (m, path, unit_name, max_angle, limit, R, list(warnings))
     t0 = time.time()
+    args = (prepared(m, limit), path, unit_name, max_angle, limit, R, list(warnings))
     if hint:                                      # what worked for its twin
         r = quiet(*args, *hint)
         if r is not None and not rate(r[0], limit)[1]:
@@ -1029,7 +1030,10 @@ def _history(m, path, unit_name, max_angle, limit, R, warnings, log, budget, hin
             ways = [("relief", 0), ("blades", 0), ("rods", 0), ("hull", 0), ("hand", 3), ("hand", 4),
                     ("puzzle", 0), ("first", 0), ("hand", 0), ("puzzle", 1), ("wing", 0), ("puzzle", 5), ("hull", 1), ("=puzzle", 0), ("hand", 1),
                     ("shell", 5), ("wing", 2), ("=first", 0), ("=hand", 0), ("hand", 2), ("=hand", 1), ("=story", 0), ("shell", 0)] + [("!first", 0)] * (len(m.F) > THIN)
-            ways = [w for w in ways if w not in tried]
+            if free_form(m) > 0.3:                # mostly skin: sketches of it only come close, lofts are likely the answer
+                lofts = [("shell", 5), ("wing", 0), ("shell", 0), ("wing", 2)]
+                ways = ways[:4] + lofts[:2] + [("puzzle", 0), ("hand", 0)] + lofts[2:] + ways[4:]
+            ways = [w for w in dict.fromkeys(ways) if w not in tried]
             tried |= set(ways)
             both = [(rate(r[0], limit), k, r) for k, r in enumerate(search(args, ways, left((0.66 if len(m.F) > THIN else 0.6) * budget))) if r is not None]
             if not both:
@@ -1210,11 +1214,12 @@ def quiet(*a):
         return attempt(*(a + (None,))[:10], lambda s: None)
     except Exception as e:                        # one odd variant must not spoil the others (MemoryError is one as well)
         log = os.environ.get("STL2F3D_ERRORS")
-        if log and isinstance(e, (KeyError, NameError, AttributeError, TypeError, IndexError)):      # but a slip in the program has to be seen
+        if log:                                   # but a slip in the program has to be seen: everything that was not raised on purpose
             import traceback
-            at = traceback.extract_tb(e.__traceback__)[-1]
-            with open(log, "a", encoding="utf-8") as f:
-                f.write("%s in %s:%d (%s), variant %s/%s, %s\n" % (type(e).__name__, os.path.basename(at.filename), at.lineno, str(e)[:80], a[7], a[8], os.path.basename(str(a[1]))))
+            at = [q for q in traceback.extract_tb(e.__traceback__) if "stl2f3d" in q.filename][-1:]
+            if at and not (at[0].line or "").startswith("raise"):
+                with open(log, "a", encoding="utf-8") as f:
+                    f.write("%s in %s:%d (%s), variant %s/%s, %s\n" % (type(e).__name__, os.path.basename(at[0].filename), at[0].lineno, str(e)[:80], a[7], a[8], os.path.basename(str(a[1]))))
         if os.environ.get("STL2F3D_DEBUG"):
             import traceback
             print("variant %s/%s:" % (a[7], a[8]), file=sys.stderr)
@@ -1484,16 +1489,44 @@ def search(args, variants, patience=1e9):
 THIN = 10000
 
 
-def thinned(m):
+def thinned(m, most=0.004):
     """A very fine mesh with fewer triangles: the points that stay are the original ones, and no surface moves by more
-    than 0.004 mm. It explains itself several times faster, and the result is compared with the full one."""
+    than that. It explains itself several times faster, and the result is compared with the full one."""
     import manifold3d as md
     try:
-        got = air.mesh_of(air.solid_of(m).simplify(0.004), max(1e-3, 1e-5 * m.diag))
+        got = air.mesh_of(air.solid_of(m).simplify(most), max(1e-3, 1e-5 * m.diag))
     except (md.ManifoldError, ValueError, RuntimeError):
         return m
     same = got is not None and len(got.F) < 0.7 * len(m.F) and abs(got.volume - m.volume) < 2e-3 * abs(m.volume)
     return got if same and got.components().max() == m.components().max() else m
+
+
+def free_form(m):
+    """How much of the surface is neither flat nor upright along x, y or z (as all that is extruded would be)"""
+    w = m.area / m.area.sum()
+    key = np.c_[np.round(m.N, 2), np.round((m.N * m.V[m.F[:, 0]]).sum(1) / (2e-3 * m.diag))]
+    inv = np.unique(key, axis=0, return_inverse=True)[1].reshape(-1)
+    return float(w[(np.bincount(inv, w)[inv] <= 0.004) & (np.abs(m.N) > 0.01).all(1)].sum())
+
+
+def light(m, limit=0.1):
+    """The mesh to look for a history with. With too many triangles nothing is found in time, and the finest ones say no
+    more about the shape: a fifth of what the result may be off is given away for it, if that is what it takes."""
+    got = m
+    for most in (0.004, 0.01, 0.02):
+        if most > 0.2 * limit or len(got.F) <= 2 * THIN:
+            break
+        got = thinned(got, most)
+    return got
+
+
+def prepared(m, limit):
+    """What every way of telling a part needs of a large mesh, worked out once for all of them."""
+    if len(m.F) > THIN and not hasattr(m, "ready"):
+        true, k = rings.true(m)
+        true.faces = faces.of_part(true)
+        m.ready = true, k, light(true, limit)
+    return m
 
 
 def attempt(m, path, unit_name, max_angle, limit, R, warnings, mode, pick, tell, log):
@@ -1521,8 +1554,12 @@ def _attempt(m, path, unit_name, max_angle, limit, R, warnings, mode, pick, tell
     if pool:                                      # it must not travel back with the answer
         m = copy.copy(m)
         m.pool = ()
-    whole = m
-    m, k = rings.true(m)                          # measured against the file as it is, explained without its rounding
+    whole, thin = m, None
+    if hasattr(m, "ready"):                       # (that does not travel back either)
+        whole = copy.copy(m)
+        m, k, thin = whole.__dict__.pop("ready")
+    else:
+        m, k = rings.true(m)                      # measured against the file as it is, explained without its rounding
     exact = m
     if k:
         log("put %d rings of points back on their circles" % k)
@@ -1531,11 +1568,11 @@ def _attempt(m, path, unit_name, max_angle, limit, R, warnings, mode, pick, tell
         got = toothed.told(m, max(1e-3, 2e-5 * m.diag))
         if got is None:
             return None
-        (m, teeth), mode = got, mode[1:]
+        (m, teeth), mode, thin = got, mode[1:], None
     if mode.startswith("!"):
         mode = mode[1:]
-    elif len(m.F) > THIN and not mode.startswith("="):
-        m = thinned(m)
+    elif len(m.F) > (THIN if not mode.startswith("=") else 4 * THIN):
+        m = thinned(m) if mode == "relief" else thin or light(m, limit)      # (a knurl is a matter of hundredths)
     if mode.startswith("="):                      # explain it without its roundings, and find those again at the end
         got = sharpen.sharpen(m, max(1e-3, 2e-5 * m.diag), mode.startswith("=="))
         if got is None:

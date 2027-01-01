@@ -176,7 +176,7 @@ def shape(m, made, solid, feats):
     from .verify import simulate
     key = (len(m.F), round(float(m.area.sum()), 6), round(float(m.volume), 6))
     if key not in _part:
-        _part[key] = of_part(m)
+        _part[key] = m.faces if hasattr(m, "faces") else of_part(m)
     adds = [f for f in feats if f.get("op") in ("new", "join") and "of" not in f and f["type"] not in ("fillet", "chamfer")]
     shares = [0.0]
     for f in adds[:12]:

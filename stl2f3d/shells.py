@@ -119,10 +119,11 @@ class Rails:
                 row.append(float(y[np.argmin(np.hypot(*(at(y) - g).T))] % L))
             S.append(row)
         S = np.array(S)                           # rail x slice
+        z, L = zs[run], np.array([B[i][2] for i in run])
+        # where an outline begins is chance, and jumps from slice to slice: count from the corner that is the sharpest of them
+        zero = S[max(range(len(tracks)), key=lambda k: (len(tracks[k][0]) > 0.9 * len(run), np.median(tracks[k][1])))].copy()
         for t, row in zip(tracks, S):             # a weak corner wanders: keep to the smooth line through it
-            z = zs[run]
-            L = np.array([B[i][2] for i in run])
-            f = np.unwrap(row / L * 2 * np.pi)
+            f = np.unwrap((row - zero) / L * 2 * np.pi)
             for _ in range(2):
                 g = f.copy()
                 for c in range(2, len(f) - 2):
@@ -131,7 +132,7 @@ class Rails:
                     if abs(y - f[c]) * L[c] / 2 / np.pi > 0.002 * size and np.median(t[1]) < 25:
                         g[c] = np.median(f[c - 2:c + 3])
                 f = g
-            row[:] = (f / 2 / np.pi) % 1 * L
+            row[:] = (f / 2 / np.pi * L + zero) % L
         order = np.argsort(S[:, len(run) // 2] / B[run[len(run) // 2]][2])
         S = S[order]
         good = []
@@ -191,10 +192,12 @@ def points(curves, close=0.03, most=27):
     for q in curves:
         d = np.diff(q, axis=0)
         L = np.hypot(*d.T)
+        if L.sum() < 1e-9:                        # a side that shrinks to a point
+            continue
         w = np.unwrap(np.arctan2(d[:, 1], d[:, 0]))
         w = np.convolve(np.pad(w, 4, mode="edge"), np.ones(9) / 9, "valid")          # a step of a few hundredths is no bend
         dense += L / L.sum() + 0.5 * np.sqrt(np.abs(np.gradient(w)) * L / L.sum())
-    c = np.r_[0, np.cumsum(dense)] / dense.sum()
+    c = np.r_[0, np.cumsum(dense)] / dense.sum() if dense.sum() > 0 else np.linspace(0, 1, n + 1)
     at = [0, n // 4, n // 2, 3 * n // 4, n]
     for k in (5, 7, 9, 11, 14, 17, 21, most):
         at = np.unique(np.r_[0, np.round(np.interp(np.linspace(0, 1, k), c, np.arange(n + 1))).astype(int), n]).tolist()
@@ -546,7 +549,11 @@ class Stack:
             for c in (skin - s).decompose():      # a shallow step in the outline belongs to the skin; only real openings are bridged
                 if c.area() > 1e-6 * self.size ** 2 and (c ^ deep).is_empty() and not (c - skin.offset(-1e-3, J, 2.0)).is_empty():
                     skin = skin - c
+            if skin.is_empty():
+                return []
             skin = max(skin.decompose(), key=lambda q: q.area()).simplify(5e-3)
+            if skin.is_empty():
+                return []
             out = [max((np.asarray(p, float) for p in skin.to_polygons()), key=area2)]
             # openings reach a little way out of the skin, else a film is left on them
             for c in (skin.offset(0.05, J, 2.0) - s).offset(-e, J, 2.0).offset(e, J, 2.0).decompose():

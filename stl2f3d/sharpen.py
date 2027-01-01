@@ -18,7 +18,7 @@ SMOOTH = np.radians(42)                           # between two facets of one ro
 
 
 def groups(n, a, b):
-    return connected_components(coo_matrix((np.ones(len(a)), (a, b)), shape=(n, n)), directed=False)[1]
+    return connected_components(coo_matrix((np.ones(len(a)), (a, b)), shape=(n, n)), directed=False)[1].astype(np.int64)      # (numbers of pairs do not fit into 32 bits)
 
 
 def nearest(X, T):

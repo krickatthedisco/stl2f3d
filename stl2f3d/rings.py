@@ -206,6 +206,8 @@ def true(m):
                         Z[ch], R[ch] = X.T
             for q, z, r in zip(group, Z, R):
                 i = q["i"][~moved[q["i"]]]
+                if not len(i):                    # all of them on a ring about another axis already
+                    continue
                 W = np.c_[m.V[i] @ u, m.V[i] @ v] - c
                 W *= (r / np.hypot(*W.T))[:, None]
                 new = (c + W) @ np.array([u, v]) + z * a

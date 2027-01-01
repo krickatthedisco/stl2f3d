@@ -178,16 +178,18 @@ def uneven_legs(X, n1, n2, sides, half, d, on, m, tol):
 def named(runs, feats):
     """Which run does every marker lie on? -> [(feature, edge, run or None)]"""
     out = []
+    lo = np.array([P.min(0) - 0.2 for P, *_ in runs]).reshape(-1, 3)
+    hi = np.array([P.max(0) + 0.2 for P, *_ in runs]).reshape(-1, 3)
     for f in feats:
         for e in f["edges"] if f["type"] in ("fillet", "chamfer") else ():
             q, best = np.array(e["p"], float), (0.1, None)
-            for k, (P, *_) in enumerate(runs):
-                if ((q > P.min(0) - 0.2) & (q < P.max(0) + 0.2)).all():
-                    A, d = P[:-1], np.diff(P, axis=0)
-                    t = np.clip(((q - A) * d).sum(1) / np.maximum((d * d).sum(1), 1e-18), 0, 1)
-                    g = float(np.linalg.norm(A + t[:, None] * d - q, axis=1).min())
-                    if g < best[0]:
-                        best = (g, k)
+            for k in np.flatnonzero(((q > lo) & (q < hi)).all(1)).tolist():
+                P = runs[k][0]
+                A, d = P[:-1], np.diff(P, axis=0)
+                t = np.clip(((q - A) * d).sum(1) / np.maximum((d * d).sum(1), 1e-18), 0, 1)
+                g = float(np.linalg.norm(A + t[:, None] * d - q, axis=1).min())
+                if g < best[0]:
+                    best = (g, k)
             out.append((f, e, best[1]))
     return out
 

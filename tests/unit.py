@@ -1227,6 +1227,73 @@ def test_relief_span():
 
 
 
+def test_rings_about_two_axes():
+    """Points that were put right on a ring about one axis are left alone by the next: an empty ring once ended every way of telling a part"""
+    from stl2f3d import rings, straighten
+    m = of(md.Manifold.cylinder(20, 8, 8, 64))
+    r = np.hypot(m.V[:, 0], m.V[:, 1])
+    rough = mesh.Mesh(m.V * np.c_[1 + 0.01 / r * np.where(np.arange(len(r)) % 2, 1, -1), 1 + 0.01 / r * np.where(np.arange(len(r)) % 2, 1, -1), np.ones(len(r))], m.F)
+    assert rings.true(rough)[1] == 2
+    old, z = straighten.axes, np.array([0., 0., 1.])
+    try:
+        straighten.axes = lambda m: [z, z]
+        got, n = rings.true(rough)
+    finally:
+        straighten.axes = old
+    assert n == 2 and np.ptp(np.hypot(got.V[:, 0], got.V[:, 1])) < 2e-3
+
+
+def test_rails_from_any_start():
+    """Where the outline of a slice begins is chance: faint corners stay where they are all the same, and a hull stays one loft"""
+    from stl2f3d import shells
+    rng, zs = np.random.default_rng(3), np.linspace(0, 130, 48)
+    C = np.array([[0, 0], [60, -12], [105, -4], [118, 30], [60, 62], [2, 30]], float)      # (some of these turn by little)
+    rings = []
+    for z in zs:
+        k, P = 1 - 0.6 * (z / 130) ** 2, []
+        for a, b in zip(C, np.roll(C, -1, 0)):
+            P += [a + (b - a) * t for t in np.linspace(0, 1, 12, endpoint=False)]
+        rings.append(np.roll(np.array(P) * k, int(rng.integers(0, 9)), 0))
+    R = shells.Rails(zs, rings)
+    assert len(R.run) == 48 and len(R.S) >= 5
+    for row in R.S:
+        q = np.array([R.B[i][1](np.array([x]))[0] / (1 - 0.6 * (zs[i] / 130) ** 2) for i, x in zip(R.run, row)])
+        assert np.ptp(q, axis=0).max() < 0.5
+
+
+def test_free_form():
+    """What is extruded or turned square to the axes is no skin; an egg is nothing else"""
+    from stl2f3d import convert
+    rod = md.Manifold.cylinder(40, 9, 9, 200).rotate([0, 90, 0])
+    egg = md.Manifold.sphere(20, 160).scale([1, 1.5, 0.7])
+    assert convert.free_form(of(CUBE.scale([3, 2, 1]) + rod)) < 0.02 and convert.free_form(of(egg)) > 0.9
+
+
+def test_many_facets():
+    """With more than 46340 facets the numbers of their pairs once ran out of 32 bits, and no rounding of a large part was ever taken off"""
+    from stl2f3d import sharpen
+    f = sharpen.Facets(of(md.Manifold.sphere(40, 400)), 1e-3)
+    assert f.n > 46340 and f.a.min() >= 0 and f.b.max() < f.n
+
+
+def test_side_that_shrinks_to_a_point():
+    from stl2f3d import shells
+    line = np.c_[np.linspace(0, 10, 129), np.zeros(129)]
+    assert shells.points([np.zeros((129, 2)), line]) == shells.points([line]) == [0, 32, 64, 96, 128]
+
+
+def test_light_mesh():
+    """A very fine mesh is looked at with far fewer triangles, that hardly move, and its faces are counted on the full one"""
+    from stl2f3d import convert, faces
+    m = of(md.Manifold.sphere(30, 400) + md.Manifold.cylinder(60, 12, 12, 200))
+    q = convert.prepared(m, 0.1)
+    true, k, thin = q.ready
+    assert len(m.F) > 50000 and len(thin.F) < 0.5 * len(m.F) and abs(thin.volume / m.volume - 1) < 2e-3
+    assert verify.compare(m, thin)["max"] < 0.03 and true.faces == faces.of_part(true)
+    small = convert.prepared(of(CUBE), 0.1)
+    assert not hasattr(small, "ready")
+
+
 if __name__ == "__main__":
     bad = 0
     for n, f in list(globals().items()):

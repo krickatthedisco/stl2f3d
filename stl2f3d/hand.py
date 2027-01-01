@@ -777,7 +777,7 @@ class Hand:
         """Flat ends of the first body where the part shows its hollow: [(a point on the rim, outward normal)]"""
         out = []
         f = base[0]
-        if "plane" not in f:
+        if "plane" not in f or "plane2" not in f and "dir" not in f:      # a sweep or a revolve has no flat ends of this kind
             return out
         n = np.asarray(f["plane"]["n"], float)
         z = [f["plane"]["offset"], f["plane2"]["offset"] if "plane2" in f else f["plane"]["offset"] + f["dir"] * f["distance"]]
