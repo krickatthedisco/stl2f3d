@@ -1276,10 +1276,80 @@ def test_many_facets():
     assert f.n > 46340 and f.a.min() >= 0 and f.b.max() < f.n
 
 
+def test_openings():
+    """A duct that changes on its way is found by itself, whatever the block around it is like; one that would cut into the part is not taken"""
+    from stl2f3d import shells
+    duct = md.Manifold.extrude(md.CrossSection.square((18, 12), True), 30, 30, 0, (0.6, 0.9))
+    b = md.Manifold.cube((40, 30, 30)).translate((-20, -15, 0)) - duct
+    lofts = [f for _, f in shells.Stack(b, np.array([0., 0., 1.]), 41, 0.0).lofts(0.05, time.time() + 60)]
+    got = shells.openings(b, lofts)
+    assert len(got) == 1 and got[0]["type"] == "loft" and abs(got[0]["distance"] - 30) < 0.1
+    assert shells.openings(b.translate((-9, 0, 0)), got) == []
+
+
+def test_round_ducts():
+    """An outline without corners is followed as well, and drawn as one curve: a circle, an ellipse or a closed spline; a duct that stays the same is no loft"""
+    from stl2f3d import shells
+    t, n = np.arange(96) * 2 * np.pi / 96, 40
+
+    def duct(outline):
+        P = [outline(h) for h in np.linspace(0, 1, n)]
+        V, k = np.vstack([np.c_[p, np.full(96, 30 * i / (n - 1))] for i, p in enumerate(P)]), 96
+        F = [w for i in range(n - 1) for j in range(k) for w in ((i * k + j, i * k + (j + 1) % k, (i + 1) * k + (j + 1) % k), (i * k + j, (i + 1) * k + (j + 1) % k, (i + 1) * k + j))]
+        F += [(0, j + 1, j) for j in range(1, k - 1)] + [((n - 1) * k, (n - 1) * k + j, (n - 1) * k + j + 1) for j in range(1, k - 1)]
+        return md.Manifold(md.Mesh64(vert_properties=V, tri_verts=np.array(F, np.uint64)))
+    for outline, kind, most, curve in ((lambda h: np.c_[9 * (1 - 0.4 * h) * np.cos(t), 6 * (1 - 0.1 * h) * np.sin(t)], "loft", 3, ("circle", "ellipse")),
+                                       (lambda h: np.c_[7 * np.cos(t) + 6 * h * h, 7 * np.sin(t)], "loft", 3, ("circle",)),
+                                       (lambda h: np.c_[(8 + 1.5 * np.cos(t) - 2 * h) * np.cos(t), (6 + h) * np.sin(t)], "loft", 3, ("spline",)),
+                                       (lambda h: np.c_[9 * np.cos(t), 5 * np.sin(t)], "extrude", 2, ("ellipse",))):
+        d = duct(outline)
+        b = md.Manifold.cube((44, 34, 30)).translate((-20, -17, 0)) - d
+        got = shells.openings(b, [shells.upright(f) for _, f in shells.Stack(b, np.array([0., 0., 1.]), 41, 0.0).lofts(0.05, time.time() + 60)])
+        assert len(got) == 1 and got[0]["type"] == kind and 2 + len(got[0].get("mids", [])) <= most
+        assert all(len(q.ents) == 1 and q.ents[0]["t"] in curve for q in got[0]["loops"] + got[0].get("loops2", []))
+        q = verify.simulate([dict(got[0], op="new", body=0)], 1)[0]
+        assert (q - d).volume() + (d - q).volume() < 0.006 * d.volume()
+    cone = duct(lambda h: np.c_[(9 - 4 * h) * np.cos(t), (9 - 4 * h) * np.sin(t)])      # round about one axis: turned, not lofted
+    assert not [f for _, f in shells.Stack(md.Manifold.cube((44, 34, 30)).translate((-20, -17, 0)) - cone, np.array([0., 0., 1.]), 41, 0.0).lofts(0.05, time.time() + 60) if f["op"] == "cut"]
+
+
 def test_side_that_shrinks_to_a_point():
     from stl2f3d import shells
     line = np.c_[np.linspace(0, 10, 129), np.zeros(129)]
     assert shells.points([np.zeros((129, 2)), line]) == shells.points([line]) == [0, 32, 64, 96, 128]
+
+
+def test_as_long_as_it_helps():
+    """Without a limit a part is searched again with twice the time until it is right, or until two rounds in a row bring nothing; what was found is never lost"""
+    from stl2f3d import convert
+    faces = dict(part=10, made=10, films=0, edges=0, pieces=1, first=1.0, biggest=1.0)
+    rec = lambda within: (dict(features=[], deviation=dict(within=within, max=0.01 if within == 1 else 5.0), unexplained=[], complete=within == 1, faces=faces, cost=3), None, [], ("puzzle", 0))
+
+    def run(results, patient, budget=400):
+        asked, todo = [], list(results)
+
+        def fake(*a):
+            asked.append(a[8])
+            got = todo.pop(0)
+            if got is None:
+                raise RuntimeError("no history found in time")
+            return rec(got)
+        old, env = convert.best_history, os.environ.get("STL2F3D_PATIENT")
+        convert.best_history, os.environ["STL2F3D_PATIENT"] = fake, str(int(patient))
+        try:
+            got = convert.thorough(None, "x", "mm", 31.0, 0.1, None, [], lambda s: None, budget)
+        except RuntimeError:
+            got = None
+        finally:
+            convert.best_history = old
+            os.environ.pop("STL2F3D_PATIENT") if env is None else os.environ.update(STL2F3D_PATIENT=env)
+        return got and got[0]["deviation"]["within"], asked
+    assert run([1.0, 0.5], True) == (1.0, [400])
+    assert run([0.5, 0.7, 0.6, 1.0, 0.9], True) == (1.0, [400, 800, 1600, 1600])
+    assert run([0.5, 0.7, 0.6, 0.7, 0.9], True) == (0.7, [400, 800, 1600, 1600])
+    assert run([None, 0.4, 1.0], True, 40) == (1.0, [40, 80, 160])
+    assert run([None] * 9, True)[0] is None
+    assert run([0.5, 0.9], False) == (0.5, [400]) and run([None, 0.9], False, 40) == (0.9, [40, 120]) and run([None, 0.9], False) == (None, [400])
 
 
 def test_light_mesh():

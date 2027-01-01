@@ -252,6 +252,8 @@ class Window:
                 self.list.see(self.rows[f]) if f in self.rows else None
                 self.bar.configure(value=1000 * (n.get("part", 1) - 1 + part) / max(1, n.get("of", 1)))
                 self.where = "%s (%d of %d)" % (os.path.basename(f), n.get("part", 1), n.get("of", 1))
+            elif n["stage"] == "think":
+                self.put(f, "Working", "finding the features, so far " + n["note"])
             elif n["stage"] == "file":
                 self.settle(n["result"])
             elif n["stage"] == "end":

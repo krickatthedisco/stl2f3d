@@ -99,6 +99,8 @@ class Run:
                 self.results.append(data)
                 part = 1
             self.bar.progressValue = int(100 * (k - 1 + part) / n)
+        elif kind == "news" and data["stage"] == "think":
+            self.where = "%s\nWorking out the features, so far\n%s" % (data["name"], data["note"])
         if kind in ("news", "tick"):
             if self.bar.wasCancelled:
                 self.cancel()

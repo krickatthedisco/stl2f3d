@@ -82,8 +82,6 @@ def faithful_both(loop, P, tol):
 
 def endpoint_arc(P, err):
     """Fit one circle through both endpoints of a smooth open run."""
-    from scipy.optimize import least_squares
-
     P = np.asarray(P, float)
 
     if len(P) < 4:
@@ -110,30 +108,41 @@ def endpoint_arc(P, err):
     if denom < 1e-16:
         return None
 
-    initial = float(y @ rhs) / denom
+    # Only one unknown is left: how far the centre lies off the chord. Least squares with a soft l1 loss by Gauss and Newton,
+    # a good ten times faster than a general solver, and this is asked many thousand times for one part
+    h, x2 = float(y @ rhs) / denom, (X * X).sum(axis=1) - y * y
+    scale = max(err * 0.5, 1e-5)
 
     def residual(h):
-        centre = midpoint + h[0] * normal
-        radius = np.hypot(half, h[0])
+        return np.sqrt(np.maximum(x2 + (y - h) ** 2, 0.0)) - np.hypot(half, h)
 
-        return np.linalg.norm(P - centre, axis=1) - radius
+    def soft(r):
+        return float(np.sqrt(1 + (r / scale) ** 2).sum())
+    r = residual(h)
+    worth = soft(r)
+    for _ in range(20):
+        J = (h - y) / np.maximum(r + np.hypot(half, h), 1e-12) - h / np.hypot(half, h)
+        w = J / np.sqrt(1 + (r / scale) ** 2)
+        step = -float(w @ r) / max(float(w @ J), 1e-300)
+        for _ in range(6):
+            r2 = residual(h + step)
+            now = soft(r2)
+            if now <= worth:
+                break
+            step /= 2
+        else:
+            break
+        h, r, done, worth = h + step, r2, abs(step) < 1e-9 * (1 + abs(h)) or worth - now < 1e-9 * worth, now
+        if done:
+            break
 
-    result = least_squares(
-        residual,
-        np.array([initial]),
-        loss="soft_l1",
-        f_scale=max(err * 0.5, 1e-5),
-        max_nfev=20,
-    )
-
-    h = float(result.x[0])
     centre = midpoint + h * normal
     radius = float(np.hypot(half, h))
 
     if radius > 40.0 * max(np.ptp(P, axis=0).max(), 1e-9):
         return None
 
-    if np.max(np.abs(residual([h]))) > err:
+    if np.max(np.abs(r)) > err:
         return None
 
     V = P - centre

@@ -682,7 +682,7 @@ def convert(path, unit_name="mm", align=True, max_angle=31.0, limit=0.1, log=lam
     about = [(round(np.log(max(p.volume, 1e-9)) / 0.01), round(np.log(float(p.area.sum())) / 0.01)) for p in parts]
     # a whole machine may well have a hundred bodies, half of them in pairs; thousands are scraps and no bodies
     if len(parts) < 2 or len(set(about)) > 150:
-        return best_history(m, path, unit_name, max_angle, limit, R, warnings, log, BUDGET)[:3]
+        return thorough(m, path, unit_name, max_angle, limit, R, warnings, log, BUDGET)[:3]
     # every body gets a search of its own: what suits one may not suit the next
     end, out, known, solved = time.time() + 1.3 * BUDGET, [], [], []
 
@@ -727,9 +727,9 @@ def convert(path, unit_name="mm", align=True, max_angle=31.0, limit=0.1, log=lam
         if any(alike(k, i) for i in lost) and time.time() > end - 40:
             log("  like one that has no history")
             continue
+        share = max(40 + min(60, len(p.F) / 2000), (end - time.time()) / len(ahead) * (1.5 if len(ahead) > 1 else 1))
         try:
-            rec, _, feats, way = best_history(p, path, unit_name, max_angle, limit, R, warnings, log,
-                                              max(40 + min(60, len(p.F) / 2000), (end - time.time()) / len(ahead) * (1.5 if len(ahead) > 1 else 1)), hint)
+            rec, _, feats, way = thorough(p, path, unit_name, max_angle, limit, R, warnings, log, share, hint)
         except (RuntimeError, ValueError, IndexError) as e:
             log("body %d has no history (%s)" % (k + 1, e))
             lost.append(k)
@@ -815,7 +815,10 @@ def together(recs, m, bodies, weight):
 
 def pooled(args, results, picks, patience, log):
     """The puzzle once more, with the steps of every history found so far to choose from, from several starts at once"""
-    feats = [r[2] for r in sorted((r for r in results if r is not None and r[0]["deviation"]), key=lambda r: rate(r[0], args[4]))[:14]]
+    known = sorted((r for r in results if r is not None and r[0]["deviation"]), key=lambda r: rate(r[0], args[4]))
+    # the best ones first, and then lofts, which the puzzle cannot draw itself: there may not be time for all of them
+    lofted = [r for r in known[3:] if any(f["type"] == "loft" for f in r[2])][:4]
+    feats = [r[2] for r in known[:3] + lofted + [r for r in known[3:14] if not any(r is q for q in lofted)]]
     if not feats or solids(args[0]) > 1 or patience < 25:
         return []
     m = copy.copy(args[0])
@@ -878,7 +881,60 @@ def histories(items, preference=lambda x: x[:2], peak=0.0):
     return by_coverage(items, lambda x: x[2][0]["deviation"], preference, peak)
 
 
-def best_history(m, path, unit_name, max_angle, limit, R, warnings, log, budget, hint=None):
+def perfect(rec):
+    """Right everywhere, and with about as many faces as the part has: nothing is left to look for"""
+    return bool(rec["complete"]) and absurd(rec) <= 3
+
+
+HURRY = False
+
+
+def thorough(m, path, unit_name, max_angle, limit, R, warnings, log, budget, hint=None):
+    """As much time as the part needs (STL2F3D_PATIENT=1, see cli.py), or one search of this many seconds. Every further round has
+    twice the time and starts from all that was found before; the last one is the second in a row that brought nothing."""
+    global HURRY
+    patient = os.environ.get("STL2F3D_PATIENT") == "1" and not HURRY
+    past, best, idle, begun = dict(round=0, kept=[], settled=set()), None, 0, time.time()
+    old = os.environ.get("STL2F3D_THINK")
+    points = lambda r: rate(r[0], limit)[0] if r else 9e9
+    try:
+        while True:
+            before, tries = points(best), past["round"]
+            try:
+                got = best_history(m, path, unit_name, max_angle, limit, R, warnings, log, budget, hint if not tries else None, past)
+                if points(got) < points(best):
+                    best = got
+            except KeyboardInterrupt:             # somebody has seen enough: what there is counts
+                if best is None:
+                    raise
+                log("stopped; the best so far it is")
+                HURRY = True                      # other bodies of the same file get one search each
+                break
+            except (RuntimeError, ValueError, IndexError):
+                # a body that is missing is worse than one that took longer: that much also without being asked for patience
+                if best is None and (budget >= 4 * BUDGET if patient else tries or budget >= 0.5 * BUDGET):
+                    raise
+            if best is not None and (not patient or perfect(best[0])):
+                break
+            if best is not None:
+                idle = 0 if before - points(best) > max(0.3, 0.02 * before) else idle + 1
+                if idle > 1:
+                    log("going on no longer helps")
+                    break
+            budget = min(budget * (2 if patient else 3), max(budget, 4 * BUDGET))
+            log("so far %s after %d min, up to %d min more" % ("%.1f%% right, %s faces of %s," % (100 * (best[0]["deviation"] or dict(within=0))["within"],
+                *((best[0].get("faces") or {}).get(k, "?") for k in ("made", "part"))) if best else "nothing", (time.time() - begun) / 60, np.ceil(budget / 60)))
+            past["round"] += 1
+            os.environ["STL2F3D_THINK"] = str(int(max(budget, BUDGET)))        # the workers read it: with more time every way goes deeper
+    finally:
+        if old is None:
+            os.environ.pop("STL2F3D_THINK", None)
+        else:
+            os.environ["STL2F3D_THINK"] = old
+    return best
+
+
+def best_history(m, path, unit_name, max_angle, limit, R, warnings, log, budget, hint=None, past=None):
     """The best history of one body. If it is made for printing in one continuous line, with hair-thin slits that lead the
     nozzle inside: that of the same body without them, and the slits cut at the end."""
     from . import slits
@@ -887,7 +943,7 @@ def best_history(m, path, unit_name, max_angle, limit, R, warnings, log, budget,
     except (ValueError, RuntimeError, IndexError, MemoryError, np.linalg.LinAlgError):
         got = None
     if got is None:
-        return _history(m, path, unit_name, max_angle, limit, R, warnings, log, budget, hint)
+        return _history(m, path, unit_name, max_angle, limit, R, warnings, log, budget, hint, past)
     body, cuts, whole = *got, m
     log("%d hair-thin slits, as for printing in vase mode: they are cut last" % len(cuts))
     m = body
@@ -898,7 +954,7 @@ def best_history(m, path, unit_name, max_angle, limit, R, warnings, log, budget,
         rec, _, feats = both[0][2][:3]
         rec["alternatives"] = []                  # (each of them would need the slits as well, and to be measured with them)
         return with_slits(rec, whole, feats, cuts, limit), whole, feats + cuts, ways[both[0][1]]
-    rec, _, feats, won = _history(m, path, unit_name, max_angle, limit, R, warnings, log, budget, hint)
+    rec, _, feats, won = _history(m, path, unit_name, max_angle, limit, R, warnings, log, budget, hint, past)
     return with_slits(rec, whole, feats, cuts, limit), whole, feats + cuts, won
 
 
@@ -982,8 +1038,11 @@ def with_slits(rec, m, feats, cuts, limit):
     return rec
 
 
-def _history(m, path, unit_name, max_angle, limit, R, warnings, log, budget, hint=None):
-    """Try several ways of explaining one body -> (recipe, mesh, raw features, the way that won)"""
+def _history(m, path, unit_name, max_angle, limit, R, warnings, log, budget, hint=None, past=None):
+    """Try several ways of explaining one body -> (recipe, mesh, raw features, the way that won). past: what earlier rounds have
+    found (kept), and the ways that had all the time they wanted (settled): they would only say the same again"""
+    past = past or dict(round=0, kept=[], settled=set())
+    again, settled = past["round"], past["settled"]
     t0 = time.time()
     args = (prepared(m, limit), path, unit_name, max_angle, limit, R, list(warnings))
     if hint:                                      # what worked for its twin
@@ -994,7 +1053,7 @@ def _history(m, path, unit_name, max_angle, limit, R, warnings, log, budget, hin
     # the best history found when the time is up is the one that counts
     left = lambda want: max(5, min(want, t0 + budget - time.time()))
     tried, done = set(), []                       # done: other histories that were worked out on the way
-    if rods.likely(m):                            # round bars: swept, most likely, and that is quick to see
+    if rods.likely(m) and not again:              # round bars: swept, most likely, and that is quick to see
         ways = [("hand", 3), ("=hand", 3)]
         both = [(rate(r[0], limit), k, r) for k, r in enumerate(search(args, ways, left(0.4 * budget))) if r is not None and round_bar(r)]
         both = [x for x in both if (x[2][0]["deviation"] or {}).get("within", 0) > 0.88]        # else the others are looked at as well
@@ -1010,7 +1069,7 @@ def _history(m, path, unit_name, max_angle, limit, R, warnings, log, budget, hin
             log("round bars, swept along their lines")
             return best[0], best[1], best[2], ways[k]
         tried = set(ways)
-    if toothed.likely(m):                         # gears, belt pulleys, sprockets: the wheel first, then its teeth
+    if toothed.likely(m) and not again:           # gears, belt pulleys, sprockets: the wheel first, then its teeth
         known = toothed.standard(m)               # a ring of equal notches may be simpler to tell as one outline
         ways = [("@first", 0), ("@hand", 0), ("@=first", 0), ("@hand", 2), ("@divide", 0), ("@hand", 1)] if known else [("@first", 0), ("first", 0), ("@hand", 0), ("relief", 0)]
         both = histories([(rate(r[0], limit), k, r) for k, r in enumerate(search(args, ways, left(0.5 * budget))) if r is not None])
@@ -1033,13 +1092,17 @@ def _history(m, path, unit_name, max_angle, limit, R, warnings, log, budget, hin
             if free_form(m) > 0.3:                # mostly skin: sketches of it only come close, lofts are likely the answer
                 lofts = [("shell", 5), ("wing", 0), ("shell", 0), ("wing", 2)]
                 ways = ways[:4] + lofts[:2] + [("puzzle", 0), ("hand", 0)] + lofts[2:] + ways[4:]
-            ways = [w for w in dict.fromkeys(ways) if w not in tried]
+            ways = [w for w in dict.fromkeys(ways) if w not in tried and w not in settled]
             tried |= set(ways)
-            both = [(rate(r[0], limit), k, r) for k, r in enumerate(search(args, ways, left((0.66 if len(m.F) > THIN else 0.6) * budget))) if r is not None]
+            both = [(rate(r[0], limit), k, r) for k, r in enumerate(search(args, ways, left((0.66 if len(m.F) > THIN else 0.6) * budget), settled)) if r is not None]
+            for r, w in past["kept"]:
+                ways.append(w)
+                both.append((rate(r[0], limit), len(ways) - 1, r))
             if not both:
                 raise RuntimeError("no history found in time; this looks like a sculpted shape")
             if min(x[0] for x in both)[1]:        # not there yet: put the best steps of all of them together
-                for w, r in pooled(args, [x[2] for x in both], PIECED, left(0.22 * budget), log):
+                # (other picks are other starting points; the price of a step goes by pick % 3)
+                for w, r in pooled(args, [x[2] for x in both], [(q, k + 12 * again) for q, k in PIECED], left(0.22 * budget), log):
                     both.append((rate(r[0], limit), len(ways), r))
                     ways.append(w)
             _, k, first = histories(both)[0]
@@ -1049,6 +1112,7 @@ def _history(m, path, unit_name, max_angle, limit, R, warnings, log, budget, hin
             first, start = attempt(*args, "first", 0, None, log), ("first", 0)
             if first is None:
                 raise RuntimeError("nothing but cuts")
+            done = [(rate(r[0], limit), 0, r) for r, _ in past["kept"]]
     except Exception as e:                        # try the others before giving up
         ways = [("divide", 0), ("repair", 0), ("first", 1), ("fair", 0), ("first~", 0)]
         found = [(rate(r[0], limit), k, r) for k, r in enumerate(search(args, ways, left(120))) if r is not None]
@@ -1097,13 +1161,13 @@ def _history(m, path, unit_name, max_angle, limit, R, warnings, log, budget, hin
             more = [("=story", 0), ("divide" + soft, 0), ("=first", 0)] + skins + [("=divide", 0), ("story", 0), ("first" + soft, 1), ("=story", 1), ("==story", 0),
                     ("story", 1), ("==first", 0), ("repair" + soft, 0), ("==divide", 0), ("=story", 2)] + rest
             more = steps + [("=divide", 0)] + more
-        more = [w for w in dict.fromkeys(more) if w not in tried and w != start]
-        for k, r in enumerate(search(args, more, left(max(0.6 * budget, 90) if far else min(240, 90 + 8 * took)))):
+        more = [w for w in dict.fromkeys(more) if w not in tried and w != start and w not in settled]
+        for k, r in enumerate(search(args, more, left(max(0.6 * budget, 90) if far else min(240, 90 + 8 * took)), settled)):
             if r is not None:
                 found.append((rate(r[0], limit), k + 1, r))
                 log("alternative %s/%d: %d features, off by %s mm" % (*more[k], len(r[0]["features"]), (r[0]["deviation"] or {}).get("max")))
         if min(x[0] for x in found)[1] and len(found) + len(done) > 1:
-            for w, r in pooled(args, [x[2] for x in found + done], [(q, k + 4) for q, k in PIECED], left(0.2 * budget), log):
+            for w, r in pooled(args, [x[2] for x in found + done], [(q, k + 4 + 12 * again) for q, k in PIECED], left(0.2 * budget), log):
                 more.append(w)
                 found.append((rate(r[0], limit), len(more), r))
     found = histories(found, peak=peak)
@@ -1118,6 +1182,8 @@ def _history(m, path, unit_name, max_angle, limit, R, warnings, log, budget, hin
                 found.append((rate(r[0], limit), 100 + t, r))
                 log("told differently (%d): %d features, off by %s mm" % (t, len(r[0]["features"]), (r[0]["deviation"] or {}).get("max")))
         found = histories(found, peak=peak)
+    every = {id(x[2]): x[2] for x in sorted(found + done, key=lambda x: x[0]) if x[2][0]["deviation"]}
+    past["kept"] = [(r, (r[0].get("way") or "puzzle", 0)) for r in list(every.values())[:14]]
     rec, m, feats = found[0][2][:3]
     k = found[0][1]
     won = (start if not k else more[k - 1]) if k < 100 else (*way, k - 100)
@@ -1197,14 +1263,15 @@ def timely(want, m):
     return min(want, max(6.0, 0.75 * (UNTIL - time.time()) - 6e-4 * len(m.F)))
 
 
-SKINS = dict(relief=lambda r, m, tol, pick: relief.relief(r, m, tol, pick, timely(min(90, 0.35 * BUDGET), m)),
-             wing=lambda r, m, tol, pick: wings.wing(r, m, tol, pick, timely(min(300, 0.45 * BUDGET), m)),
-             shell=lambda r, m, tol, pick: shells.shell(r, m, tol, pick, timely(min(200, 0.33 * BUDGET), m)),
+LONG = max(1.0, BUDGET / 400)                     # a second look with more time takes it, too
+SKINS = dict(relief=lambda r, m, tol, pick: relief.relief(r, m, tol, pick, timely(min(90 * LONG, 0.35 * BUDGET), m)),
+             wing=lambda r, m, tol, pick: wings.wing(r, m, tol, pick, timely(min(300 * LONG, 0.45 * BUDGET), m)),
+             shell=lambda r, m, tol, pick: shells.shell(r, m, tol, pick, timely(min(200 * LONG, 0.33 * BUDGET), m)),
              blades=lambda r, m, tol, pick: blades.impeller(r, m, tol),
              rods=lambda r, m, tol, pick: rods.rods(r, m, tol),
-             hand=lambda r, m, tol, pick: hand.model(r, m, tol, pick, timely(min(300, 0.4 * BUDGET), m)),
-             hull=lambda r, m, tol, pick: tube_hull.tube_hull(r, m, tol, pick, timely(min(400, 0.48 * BUDGET), m)),
-             puzzle=lambda r, m, tol, pick: puzzle.model(r, m, tol, pick, timely(min(300, 0.35 * BUDGET, r.end - time.time()), m), r.pool),
+             hand=lambda r, m, tol, pick: hand.model(r, m, tol, pick, timely(min(300 * LONG, 0.4 * BUDGET), m)),
+             hull=lambda r, m, tol, pick: tube_hull.tube_hull(r, m, tol, pick, timely(min(400 * LONG, 0.48 * BUDGET), m)),
+             puzzle=lambda r, m, tol, pick: puzzle.model(r, m, tol, pick, timely(min(300 * LONG, 0.35 * BUDGET, r.end - time.time()), m), r.pool),
              story=retell.outright)
 
 
@@ -1278,6 +1345,8 @@ def errand(line, path, variant, until=float("inf")):
     """What a worker process does: one variant, and back with the result. One that takes long is handed over early, and
     once more when it is finished."""
     global EARLY, UNTIL
+    import signal
+    signal.signal(signal.SIGINT, signal.SIG_IGN)  # Ctrl+C is for the program that started this: it still wants what there is
     UNTIL = until
     leave_with_parent()
     bounded()
@@ -1288,11 +1357,12 @@ def errand(line, path, variant, until=float("inf")):
     line.close()
 
 
-def search(args, variants, patience=1e9):
+def search(args, variants, patience=1e9, settled=None):
     """Run the variants side by side. What is not done after `patience` seconds is left out: now and
     then one of them gets lost in a heap of slivers. Every variant has a process and a line of its own: a shared
     queue can lock up for good when a process that is using it is ended. What they all need goes into a file: handed
-    over directly, every start would wait until the new process is up and has read it."""
+    over directly, every start would wait until the new process is up and has read it. settled: a set for the variants that
+    were done long before their time was up, and would say the same with more of it."""
     import multiprocessing
     from multiprocessing.connection import wait
 
@@ -1397,6 +1467,8 @@ def search(args, variants, patience=1e9):
 
                     if not finished:
                         continue
+                    if settled is not None and time.time() - since < 0.15 * min(BUDGET, patience):
+                        settled.add(tuple(variants[i]))
 
                 except (EOFError, OSError, pickle.UnpicklingError):
                     crashed = True
@@ -1871,6 +1943,6 @@ if __name__ == "__main__":                        # used by the command line to 
     import sys
     path, out, unit_, square, angle, lim = sys.argv[1:7]
     bounded(0.2)
-    r = convert(path, unit_, square == "1", float(angle), float(lim))[0]
+    r = convert(path, unit_, square == "1", float(angle), float(lim), log=lambda s: print(s, flush=True))[0]
     with open(out, "w", encoding="utf8") as fh:
         json.dump(r, fh)

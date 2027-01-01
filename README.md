@@ -98,7 +98,8 @@ on, and says how each came out:
 If some files have an `.f3d` already, it asks first whether to replace them. Files you add while it is running are
 queued. **Cancel** stops at once; finished files stay. **Open results table** shows everything as a spreadsheet.
 
-A big folder takes hours: count on one to five minutes per part. The computer stays usable, but Fusion keeps opening
+A big folder takes hours: every part gets the time it needs, seconds for a simple one and an hour or more for a
+sculpted one. The list shows how far it is. The computer stays usable, but Fusion keeps opening
 and closing designs, so do not work in it meanwhile.
 
 ## Use it in Fusion
@@ -112,7 +113,7 @@ and closing designs, so do not work in it meanwhile.
    setting is ignored for it.
 4. Click **Choose...** and pick the files or the folder.
 5. Wait. A window shows which part is being worked on and lets you cancel. A simple part takes under a minute, a
-   hard one several minutes. You will see designs open and close: those are the attempts.
+   hard one gets as long as that helps, an hour or more if need be; the window shows how far it is. You will see designs open and close: those are the attempts.
 6. A message tells you how each part came out, for example:
 
        bracket: matches the original to within 0.004 mm.
@@ -166,7 +167,7 @@ converted once.
 | `--recipe-only` | Only recognise the features and write them as JSON, without Fusion |
 | `-r`, `--recipe` | Where to save that JSON |
 | `--close` | Close the design in Fusion when it is done. Always on for several files |
-| `--think 400` | Seconds to look for the best history of one part. Hard parts gain from 1200 |
+| `--think 400` | At most about this many seconds to look for the best history of one part. Without it a part gets all the time it needs: it is searched again and again, each time with more time and from what was found before, until it is right everywhere or until going on no longer helps. Simple parts take seconds, sculpted ones an hour or more. Ctrl+C takes the best one so far |
 | `--patience 240` | Seconds to go on trying other ways of building one part in Fusion |
 | `--wait 300` | Seconds to wait for Fusion per build. Parts with many features get more by themselves |
 

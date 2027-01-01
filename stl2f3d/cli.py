@@ -161,7 +161,8 @@ def main(argv=None):
     ap.add_argument("--max-angle", type=float, default=31.0, help="largest facet-to-facet angle still treated as a curve")
     ap.add_argument("--close", action="store_true", help="close the Fusion document afterwards")
     ap.add_argument("--patience", type=int, default=240, help="seconds to go on trying other ways of building one part (default 240)")
-    ap.add_argument("--think", type=int, default=400, help="seconds to look for the best history of one part (default 400)")
+    ap.add_argument("--think", type=int, default=0, help="no more than about this many seconds to look for the best history of one part. Without it a part "
+                                                         "gets all the time it needs: until it is right, or until going on no longer helps")
     ap.add_argument("--restart-fusion", action="store_true", help="for long runs: end Fusion when it hangs and start it again. Designs that are "
                                                                   "open in it and not saved are lost")
     ap.add_argument("--wait", type=int, default=300, help="seconds to wait for Fusion; parts with many features get more")
@@ -176,7 +177,8 @@ def main(argv=None):
             a.stl += [q.strip() for q in fh if q.strip()]
     if not a.stl:
         ap.error("name at least one file or folder")
-    os.environ["STL2F3D_THINK"] = str(a.think)    # the workers read it as well
+    os.environ["STL2F3D_THINK"] = str(a.think or 400)             # the workers read it as well
+    os.environ["STL2F3D_PATIENT"] = "0" if a.think else "1"
     mesh = lambda q: q.lower().endswith((".stl", ".3mf"))
     files = []
     for f in a.stl:
@@ -230,7 +232,7 @@ def main(argv=None):
     code = 2 if any(r["status"] == "failed" for r in RESULTS) else 0
     STOPPING.clear()
     with ThreadPoolExecutor(side) as ex:
-        jobs = [(f, ex.submit(recognise, f, a)) for f in todo]
+        jobs = [(f, ex.submit(recognise, f, a, dict(part=i + 1, of=len(todo)))) for i, f in enumerate(todo)]
         try:
             for i, (f, job) in enumerate(jobs):
                 print("\n== %s (%d of %d)" % (stem(f), i + 1, len(todo)), flush=True)
@@ -311,27 +313,44 @@ def end(q):
         pass
 
 
-def recognise(path, a):
+def so_far(path, text, at):
+    """A search may take an hour: what it has found until now is news, too"""
+    if text.strip().startswith("so far "):
+        tell("think", os.path.splitext(os.path.basename(path))[0], file=path, note=text.strip()[7:], **at)
+
+
+def recognise(path, a, at={}):
     """Recognition in a process of its own -> recipe with its alternatives."""
     import tempfile
     with tempfile.TemporaryDirectory() as d:
         r = os.path.join(d, "r.json")
         cmd = [sys.executable, "-m", "stl2f3d.convert", os.path.abspath(path), r, a.unit, str(int(not a.keep_orientation)), str(a.max_angle), str(a.limit)]
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        with GUARD:
-            if STOPPING.is_set():
-                raise RuntimeError("stopped")
-            q = subprocess.Popen(cmd, cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace")
-            BUSY.add(q)
-        try:
-            err = q.communicate(timeout=2.5 * a.think)[1]
-        except subprocess.TimeoutExpired:
-            end(q)
-            q.communicate()
-            raise RuntimeError("no history found in %d minutes; this looks like a sculpted shape" % round(2.5 * a.think / 60))
-        finally:
+        errors, late = open(os.path.join(d, "errors.txt"), "w+", encoding="utf8", errors="replace"), threading.Event()
+        with errors:
             with GUARD:
-                BUSY.discard(q)
+                if STOPPING.is_set():
+                    raise RuntimeError("stopped")
+                q = subprocess.Popen(cmd, cwd=root, stdout=subprocess.PIPE, stderr=errors, text=True, errors="replace")
+                BUSY.add(q)
+            watch = threading.Timer(10 * a.think, lambda: (late.set(), end(q))) if a.think else None
+            try:
+                if watch:
+                    watch.daemon = True
+                    watch.start()
+                with q.stdout:
+                    for line in q.stdout:
+                        so_far(path, line, at)
+                q.wait()
+            finally:
+                if watch:
+                    watch.cancel()
+                with GUARD:
+                    BUSY.discard(q)
+            if late.is_set():
+                raise RuntimeError("no history found in %d minutes; this looks like a sculpted shape" % round(10 * a.think / 60))
+            errors.seek(0)
+            err = errors.read()
         if q.returncode or not os.path.exists(r):
             raise RuntimeError((err.strip().splitlines() or ["recognition failed"])[-1])
         with open(r, encoding="utf8") as fh:
@@ -421,7 +440,7 @@ def one(path, a, ready, at):
             rec, m = ready, straightened(path, a.unit, ready["rotation"])
         else:
             tell("recognise", name, file=path, **at)
-            rec, m, _ = convert(path, a.unit, not a.keep_orientation, a.max_angle, a.limit, lambda s: print("  " + s, flush=True))
+            rec, m, _ = convert(path, a.unit, not a.keep_orientation, a.max_angle, a.limit, lambda s: (print("  " + s, flush=True), so_far(path, s, at)))
     except (MeshError, OSError) as e:
         raise Stopped(str(e), 2)
     others = [r for r in rec.pop("alternatives", []) if r["features"]]
