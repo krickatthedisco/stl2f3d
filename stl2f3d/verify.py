@@ -459,8 +459,38 @@ def simulate(features, bodies, raw=False, start=None):
             t += c(r, 0, r / np.tan(np.radians(f["tip_angle"] / 2)), L)
         return t.transform(np.c_[u, v, d, A3(p)])
 
+    def copies(f):
+        """Where a pattern puts its copies: one move for each"""
+        if f["type"] == "pattern_rect":
+            D = [(A3(d["dir"]) * d["spacing"], d["count"]) for d in f["directions"]] + [(np.zeros(3), 1)]
+            return [np.c_[np.eye(3), i * D[0][0] + j * D[1][0]] for i in range(D[0][1]) for j in range(D[1][1]) if i or j]
+        a, c, mv = A3(f["axis"]), A3(f["point"]), []
+        K = np.array([[0, -a[2], a[1]], [a[2], 0, -a[0]], [-a[1], a[0], 0]])
+        step = np.radians(f["angle"]) / (f["count"] - 1) if "angle" in f else 2 * np.pi / f["count"]
+        for i in range(1, f["count"]):
+            g = step * i
+            R = np.eye(3) + np.sin(g) * K + (1 - np.cos(g)) * K @ K
+            mv.append(np.c_[R, c - R @ c])
+        return mv
+
+    def what(s):
+        """Does this step take away or add? A pattern does what the step does that it repeats"""
+        while s["type"] in ("pattern_rect", "pattern_circ", "mirror") and s.get("of"):
+            s = s["of"][0]
+        return s.get("op", "cut")
+
     def piece(s, body):
-        """What a pattern or a mirror repeats of this step: of a hole, every one of its places"""
+        """What a pattern or a mirror repeats of this step: of a hole, every one of its places; of a pattern, all its copies"""
+        if s["type"] in ("fillet", "chamfer", "thread"):       # goes along with what it is on; edges are not simulated
+            return None
+        if s["type"] in ("pattern_rect", "pattern_circ", "mirror"):
+            T = [t for t in (piece(q, body) for q in s["of"]) if t is not None and not t.is_empty()]
+            if s["type"] == "mirror":
+                n, off = A3(s["plane"]["n"]), s["plane"]["offset"]
+                T = [t.mirror(list(map(float, n))).translate(list(map(float, 2 * off * n))) for t in T]
+            else:
+                T = [t.transform(M) for t in T for M in copies(s)]
+            return md.Manifold.batch_boolean(T, md.OpType.Add) if T else None
         if s["type"] != "hole":
             return tool(s)
         out = None
@@ -495,26 +525,19 @@ def simulate(features, bodies, raw=False, start=None):
         elif k == "mirror":
             n, off = A3(f["plane"]["n"]), f["plane"]["offset"]
             for s in f["of"]:
-                t = piece(s, B[b]).mirror(list(map(float, n))).translate(list(map(float, 2 * off * n)))
-                B[b] = B[b] - t if s.get("op", "cut") == "cut" else B[b] + t
+                t = piece(s, B[b])
+                if t is None or t.is_empty():
+                    continue
+                t = t.mirror(list(map(float, n))).translate(list(map(float, 2 * off * n)))
+                B[b] = B[b] - t if what(s) == "cut" else B[b] + t
         elif k in ("pattern_rect", "pattern_circ"):
-            if k == "pattern_rect":
-                D = [(A3(d["dir"]) * d["spacing"], d["count"]) for d in f["directions"]] + [(np.zeros(3), 1)]
-                mv = [np.c_[np.eye(3), i * D[0][0] + j * D[1][0]] for i in range(D[0][1]) for j in range(D[1][1]) if i or j]
-            else:
-                a, c, mv = A3(f["axis"]), A3(f["point"]), []
-                K = np.array([[0, -a[2], a[1]], [a[2], 0, -a[0]], [-a[1], a[0], 0]])
-                step = np.radians(f["angle"]) / (f["count"] - 1) if "angle" in f else 2 * np.pi / f["count"]
-                for i in range(1, f["count"]):
-                    g = step * i
-                    R = np.eye(3) + np.sin(g) * K + (1 - np.cos(g)) * K @ K
-                    mv.append(np.c_[R, c - R @ c])
+            mv = copies(f)
             for s in f["of"]:
                 t = piece(s, B[b])
                 if not mv or t is None or t.is_empty():
                     continue
                 t = md.Manifold.batch_boolean([t.transform(M) for M in mv], md.OpType.Add)      # all copies at once: much quicker
-                B[b] = B[b] - t if s.get("op", "cut") == "cut" else B[b] + t
+                B[b] = B[b] - t if what(s) == "cut" else B[b] + t
         else:
             t = tool(f)
             if t is None or t.is_empty():         # manifold3d 4.0.0 can crash later on after joining nothing

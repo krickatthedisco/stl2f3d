@@ -674,6 +674,26 @@ def test_part_turned_on_its_base_is_squared():
     assert convert.turned_flat(mesh(leg.rotate((0, 0, 24)) + leg.rotate((0, 0, -24)))) is None
 
 
+def test_pattern_of_a_pattern():
+    """A row of holes that is repeated itself: every copy of the row is cut, and a row of pins is added, not cut"""
+    from stl2f3d.loops import Loop
+    from stl2f3d.verify import simulate
+    flat = lambda z: dict(n=[0, 0, 1], u=[1, 0, 0], v=[0, 1, 0], o=[0, 0, z], offset=z)
+    box = lambda x, y, w, h: Loop([dict(t="line", a=np.array(a, float), b=np.array(b, float)) for a, b in zip(
+        [(x, y), (x + w, y), (x + w, y + h), (x, y + h)], [(x + w, y), (x + w, y + h), (x, y + h), (x, y)])], None)
+    plate = dict(type="extrude", op="new", body=0, plane=flat(0), loops=[box(0, 0, 60, 40)], dir=1, distance=5.0)
+    for op, sign in (("cut", -1), ("join", 1)):
+        one = dict(type="extrude", op=op, body=0, plane=flat(0 if op == "cut" else 5), loops=[box(4, 4, 2, 2)], dir=1, distance=5.0)
+        row = dict(type="pattern_rect", op="pattern", body=0, of=[one], directions=[dict(dir=[1, 0, 0], spacing=10.0, count=5)])
+        rows = dict(type="pattern_rect", op="pattern", body=0, of=[one, row], directions=[dict(dir=[0, 1, 0], spacing=10.0, count=3)])
+        assert abs(simulate([plate, one, row, rows], 1)[0].volume() - (12000 + sign * 15 * 20)) < 2      # every step overlaps by a hair
+        edge = dict(type="fillet", body=0, size=0.5, size2=0.5, edges=[])      # a step that is repeated together with its rounding
+        both = dict(row, of=[one, edge])
+        half = dict(type="mirror", op="mirror", body=0, of=[one, edge], plane=dict(n=[1, 0, 0], u=[0, 1, 0], v=[0, 0, 1], o=[30, 0, 0], offset=30.0))
+        assert abs(simulate([plate, one, edge, both], 1)[0].volume() - (12000 + sign * 5 * 20)) < 1
+        assert abs(simulate([plate, one, edge, half], 1)[0].volume() - (12000 + sign * 2 * 20)) < 1
+
+
 def test_no_hole_is_missing():
     """Two small holes in a large plate and a blind one from the side: a history without them gets them, a pin is none"""
     from stl2f3d import bores
