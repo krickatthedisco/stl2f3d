@@ -1438,6 +1438,16 @@ class Builder(construct.Construct):
     def mirror(self, f):
         mf = self.root.features.mirrorFeatures
         pl = self.plane(f["plane"], f["name"], True)
+        if f.get("whole"):                          # the part was drawn as one half: its body, and the other side joined to it
+            why = None
+            for joined in (True, False):            # (what is not joined at once is combined in finish)
+                try:
+                    inp = mf.createInput(coll(self.parts(f)), pl)
+                    inp.isCombine = joined
+                    return self.finish(f, mf.add(inp))
+                except (RuntimeError, Failed) as e:
+                    why = e
+            raise Failed("the other half could not be mirrored: %s" % str(why).split("\n")[0][:120])
         try:
             return self.repeat(f, mf, lambda: mf.createInput(self.sources(f), pl))
         except (RuntimeError, Failed) as e:

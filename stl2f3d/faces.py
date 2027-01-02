@@ -8,16 +8,17 @@ FLAT, SMOOTH, ALIKE = np.cos(np.radians(0.4)), np.cos(np.radians(24)), 2.6
 GENTLE = np.cos(np.radians(0.8))                  # where a curve changes from left to right it is all but straight: no edge there
 HAIR = 0.03                                       # mm: steps between walls that are meant to be one
 FILM = 0.08                                       # mm: thinner than this is nothing anybody drew
+GHOST = 0.005                                     # mm: and thinner than this is only there because the simulation lets joined bodies overlap
 SPECK = 5e-5                                      # of the whole surface
 
 
-def across(m, patch, N, of, along, turns=24):
-    """Extent of the flat pieces `of`, in their own planes and square to the directions `along`"""
+def across(m, tris, patch, N, of, along, turns=24):
+    """Extent of the flat pieces `of`, in their own planes and square to the directions `along`. patch: the piece of each of these triangles"""
     k = len(N)
     u = np.cross(N, np.eye(3)[np.abs(N).argmin(1)])
     u /= np.maximum(np.linalg.norm(u, axis=1), 1e-12)[:, None]
     v = np.cross(N, u)
-    X, own = m.V[m.F.ravel()], np.repeat(patch, 3)
+    X, own = m.V[m.F[tris].ravel()], np.repeat(patch, 3)
     x, y = np.einsum("ij,ij->i", X, u[own]), np.einsum("ij,ij->i", X, v[own])
     order = np.argsort(own, kind="stable")
     start = np.searchsorted(own[order], np.arange(k))
@@ -78,9 +79,15 @@ def label(m, hair=HAIR, gentle=GENTLE):
     np.maximum.at(level, at, dot)
     p, q = pair // k, pair % k
     # how wide each of the two is, square to the edge between them: a hole may cut a strip short, not make it narrower
-    along = np.cross(N[p], N[q])
-    a, b = across(m, patch, N, p, along), across(m, patch, N, q, along)
-    same = (level > gentle) | (np.maximum(a, b) < ALIKE * np.maximum(np.minimum(a, b), 1e-12))
+    same = level > gentle
+    e = np.flatnonzero(~same)
+    if len(e):
+        along, turned = np.cross(N[p[e]], N[q[e]]), np.zeros(k, bool)
+        turned[p[e]], turned[q[e]] = True, True   # the others need not be measured
+        at = np.cumsum(turned) - 1
+        use = np.flatnonzero(turned[patch])
+        a, b = (across(m, use, at[patch[use]], N[turned], at[w[e]], along) for w in (p, q))
+        same[e] = np.maximum(a, b) < ALIKE * np.maximum(np.minimum(a, b), 1e-12)
     first = group(p[same], q[same], k)
     # what bends hangs together, whatever the shape of its facets
     area = np.bincount(first, weights=size)
@@ -116,6 +123,7 @@ def whole(m, face, own, small=2e-3):
     and bent there, because in the original they are counted like that as well"""
     from scipy.sparse import coo_matrix
     from scipy.sparse.csgraph import connected_components
+    from .verify import DRAWN
     n, twin = len(face), m.twin
     h = np.flatnonzero((twin >= 0) & (np.arange(3 * n) < twin))
     a, b = h // 3, twin[h] // 3
@@ -134,8 +142,10 @@ def whole(m, face, own, small=2e-3):
     main[p[order][last]] = f[order][last]
     to = np.arange(top)
     tiny = size < small * m.area.sum()
+    drawn = np.zeros(int(piece.max()) + 1, bool)  # what stands on a spline of a sketch is one face in Fusion, no matter how large its pieces
+    drawn[piece[use & (own % 4096 >= DRAWN)]] = True
     for i in np.argsort(here):                    # where most of it lies counts
-        if tiny[f[i]] and size[main[p[i]]] > size[f[i]]:
+        if (tiny[f[i]] or drawn[p[i]]) and size[main[p[i]]] > size[f[i]]:
             to[f[i]] = main[p[i]]
     for _ in range(4):
         to = to[to]
@@ -161,8 +171,12 @@ def sized(m, solid=None, gentle=GENTLE):
     area = np.bincount(face + 1, weights=m.area, minlength=n + 1)[1:]
     real = area > 0
     if solid is not None:
-        behind = np.asarray(solid.winding_number(np.ascontiguousarray(m.V[m.F].mean(1) - FILM * m.N))) != 0
-        real &= np.bincount(face + 1, weights=m.area * behind, minlength=n + 1)[1:] > 0.5 * area
+        def solid_at(depth):
+            there = np.asarray(solid.winding_number(np.ascontiguousarray(m.V[m.F].mean(1) - depth * m.N))) != 0
+            return np.bincount(face + 1, weights=m.area * there, minlength=n + 1)[1:] > 0.5 * area
+        real &= solid_at(FILM)
+        if not real.all():                        # a cut along the wall of a join: the same wall, but here one is a hair wider
+            area = np.where(real | solid_at(GHOST), area, 0)
     return area[area > 0], real[area > 0]
 
 
@@ -274,6 +288,8 @@ def shape(m, made, solid, feats):
             shares.append(float((one ^ solid).volume() / max(solid.volume(), 1e-9)))
         except (ValueError, RuntimeError, IndexError, KeyError):
             shares.append(0.0)
+    twice = 2 if any(f["type"] == "mirror" and f.get("whole") for f in feats) else 1          # every step of a half counts for both
+    shares = [min(1.0, twice * s) for s in shares]
     share = shares[1] if len(shares) > 1 else 0.0
     A, thick = sized(made, solid)
     bare, A = int((~thick).sum()), A[thick]
@@ -287,4 +303,5 @@ def shape(m, made, solid, feats):
             real, films = max(1, len(A) - after + 2 * before - len(feats[k]["open_faces"])), 0
         except (ValueError, RuntimeError, IndexError):
             pass
-    return dict(part=_part[key], made=real, films=films, edges=sum(len(f.get("edges", [])) for f in feats if f["type"] in ("fillet", "chamfer")), pieces=sum(f.get("op") in ("new", "join") and "of" not in f and not f.get("mark") for f in feats), first=round(share, 3), biggest=round(max(shares), 3))
+    from .shells import lumps
+    return dict(part=_part[key], made=real, films=films, lumps=lumps(solid), edges=twice * sum(len(f.get("edges", [])) for f in feats if f["type"] in ("fillet", "chamfer")), pieces=sum(f.get("op") in ("new", "join") and "of" not in f and not f.get("mark") for f in feats), first=round(share, 3), biggest=round(max(shares), 3))

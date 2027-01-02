@@ -109,7 +109,9 @@ class Loop:
     def area(self):
         return area2(self.polygon())
 
-    def polygon(self, step=0.1):
+    def polygon(self, step=0.1, lean=False, sides=False):
+        """Points along the outline. lean: no more of them on a spline than it needs to be right to 0.003 mm. sides: and the number of
+        the curve that each point begins a piece of"""
         out = []
         for e in self.ents:
             if e["t"] == "line":
@@ -122,7 +124,7 @@ class Loop:
                     turn = np.abs((np.diff(w) + np.pi) % (2 * np.pi) - np.pi).max()
                     if turn > 0.14:
                         Q = spline_curve(np.asarray(e["pts"]), int(min(48, 8 * np.ceil(turn / 0.1))), e.get("closed", False))
-                out.append(Q[:-1])
+                out.append((evened(Q) if lean and not e.get("raw") else Q)[:-1])
             elif e["t"] == "ellipse":
                 k = np.linspace(0, 2 * np.pi, max(64, int(4 * np.pi / step)) + 1)[:-1]
                 k = k if e.get("ccw", True) else k[::-1]
@@ -137,7 +139,8 @@ class Loop:
                 fine = min(step, np.sqrt(0.032 / max(e["r"], 1e-6)))        # chords stay within 0.004 mm of a wide arc
                 k = a0 + sw * np.linspace(0, 1, max(3, int(abs(sw) / fine) + 2))[:-1]
                 out.append(e["c"] + e["r"] * np.c_[np.cos(k), np.sin(k)])
-        return np.vstack(out)
+        P = np.vstack(out)
+        return (P, np.repeat(np.arange(len(out)), [len(q) for q in out])) if sides else P
 
     def key_points(self):
         if self.ents[0]["t"] == "ellipse":
@@ -617,6 +620,31 @@ def spline_curve(P, n=8, closed=False):
     c = CubicSpline(s, P, bc_type="periodic" if closed else "not-a-knot" if len(P) > 3 else "natural")
     u = np.unique(np.r_[s, np.linspace(0, s[-1], n * (len(P) - 1) + 1)])
     return c(u)
+
+
+def evened(Q, off=0.003, turn=0.14):
+    """A finely drawn curve with as few points as it takes: chords stay within `off` of it and turn by no more than `turn` from one to
+    the next. Their length changes little by little, so that what stands on them still looks like one round face"""
+    Q = np.asarray(Q, float)
+    Q = Q[np.r_[True, np.hypot(*np.diff(Q, axis=0).T) > 1e-5]]
+    if len(Q) < 6:
+        return Q
+    d = np.diff(Q, axis=0)
+    long = np.hypot(*d.T)
+    w = np.unwrap(np.arctan2(d[:, 1], d[:, 0]))
+    bend = np.r_[0, np.abs(np.diff(w)) / ((long[1:] + long[:-1]) / 2), 0]
+    bend[0], bend[-1] = bend[1], bend[-2]
+    s = np.r_[0, np.cumsum(long)]
+    size = np.minimum(np.minimum(np.sqrt(8 * off / np.maximum(bend, 1e-9)), turn / np.maximum(bend, 1e-9)), s[-1] / 3)
+    size = np.minimum(np.minimum.accumulate(size - 0.4 * s) + 0.4 * s, np.minimum.accumulate((size + 0.4 * s)[::-1])[::-1] - 0.4 * s)
+    many = np.r_[0, np.cumsum(long * (1 / size[1:] + 1 / size[:-1]) / 2)]
+    n = int(np.ceil(many[-1]))
+    if n + 1 >= len(Q):
+        return Q
+    at = np.interp(np.linspace(0, many[-1], n + 1), many, s)
+    P = np.c_[np.interp(at, s, Q[:, 0]), np.interp(at, s, Q[:, 1])]
+    P[0], P[-1] = Q[0], Q[-1]
+    return P
 
 
 def thin(P, err, closed=False):

@@ -175,6 +175,7 @@ def plain_errors(make):
 
 
 SIDE = np.uint64(1 << 29)                         # a triangle of a loft knows which curve of the outline it belongs to, see faces.walls
+DRAWN = 2048                                      # and one that stands on a spline of a sketch has this much more: one face, and no doubt about it
 
 
 @plain_errors
@@ -197,8 +198,9 @@ def simulate(features, bodies, raw=False, start=None):
             side, lead, tail = side / 10, lead / 40, tail / 10
         ex, rings = None, []
         for q in loops:
-            P = np.asarray(q.raw) if raw and not taper and q.raw is not None else q.polygon(0.05)
+            P = np.asarray(q.raw) if raw and not taper and q.raw is not None else q.polygon(0.05, lean=True)
             rings.append(P if Mesh2(P) > 0 else P[::-1])
+        bent = [None if raw or taper else curved(q, 0.05) for q in loops]
         # an outline inside another one is an opening in it, one inside that is solid again: as Fusion reads a sketch
         deep = nesting(rings) if len(rings) > 1 else [0]
         for k in np.argsort(deep, kind="stable"):
@@ -214,8 +216,34 @@ def simulate(features, bodies, raw=False, start=None):
                 b = skin(P, R, d)
             else:
                 b = md.Manifold.extrude(md.CrossSection([P]).offset(-side if hole else side, md.JoinType.Miter, 4.0), d + lead + tail).translate([0, 0, -lead])
+                b = told(b, bent[k], lambda V: V[:, :2], True)
             ex = ex - b if hole else add(ex, b)
         return ex
+
+    def curved(q, step):
+        """The middle of every piece of an outline, and the curve it belongs to, if there are splines in it"""
+        if all(e["t"] != "spline" for e in q.ents):
+            return None
+        P, side = q.polygon(step, lean=True, sides=True)
+        return (P + np.roll(P, -1, 0)) / 2, side, np.array([e["t"] == "spline" for e in q.ents])
+
+    def told(b, bent, flat, ends):
+        """The same solid, but every triangle on a spline knows which one: that is one face, however it bends (see faces.walls)"""
+        if bent is None:
+            return b
+        from scipy.spatial import cKDTree
+        g = b.to_mesh64()
+        V, F = np.asarray(g.vert_properties)[:, :3], np.asarray(g.tri_verts).astype(int)
+        T = flat(V)[F]
+        off, near = cKDTree(bent[0]).query((T.min(1) + T.max(1)) / 2)        # the two ends of a piece, one of them twice
+        side = bent[1][near]
+        n = np.cross(V[F[:, 1]] - V[F[:, 0]], V[F[:, 2]] - V[F[:, 0]])
+        n /= np.maximum(np.linalg.norm(n, axis=1), 1e-300)[:, None]
+        on = (off < 0.02) & bent[2][side] & (not ends or np.abs(n[:, 2]) < 0.5)
+        # everything else is known by the plane it lies in
+        plane = np.round(np.c_[n * 1e5, np.einsum("ij,ij->i", n, V[F[:, 0]]) * 1e4]).astype(np.int64)
+        ids = np.where(on, int(SIDE) + DRAWN + side % DRAWN, np.unique(plane, axis=0, return_inverse=True)[1].reshape(-1))
+        return md.Manifold(md.Mesh64(vert_properties=V, tri_verts=F.astype(np.uint64), face_id=ids.astype(np.uint64)))
 
     def skin(P, R, d):
         if Mesh2(P) < 0:
@@ -444,13 +472,15 @@ def simulate(features, bodies, raw=False, start=None):
             return ex.transform(M)
         if k == "revolve":
             x0 = f["axis2d"][0][0]
-            P = [q.polygon(0.05) - [x0, 0] for q in f["loops"]]
+            P = [q.polygon(0.1, lean=True) - [x0, 0] for q in f["loops"]]      # every point is a whole ring of triangles
             P = [np.c_[np.maximum(p[:, 0], 0), p[:, 1]] for p in P]
             P, ex = [p if Mesh2(p) > 0 else p[::-1] for p in P], None
             deep = nesting(P) if len(P) > 1 else [0]
             round_ = segments(max(p[:, 0].max() for p in P), 96)
             for i in np.argsort(deep, kind="stable"):
-                ring = md.Manifold.revolve(md.CrossSection([P[i]]), round_)
+                bent = curved(f["loops"][i], 0.1)
+                ring = told(md.Manifold.revolve(md.CrossSection([P[i]]), round_), bent and (np.maximum(bent[0] - [x0, 0], [0, -np.inf]), *bent[1:]),
+                            lambda V: np.c_[np.hypot(V[:, 0], V[:, 1]), V[:, 2]], False)
                 ex = ex - ring if deep[i] % 2 else add(ex, ring)
             # manifold revolves (x, y) -> (x, z); map z onto the axis
             a = A3(pl["v"])
@@ -548,6 +578,9 @@ def simulate(features, bodies, raw=False, start=None):
             hi = z[1] + 1 if any(abs(q - z[1]) < .01 for q in s) else z[1] - t
             c = md.Manifold.extrude(P, hi - lo).translate([0, 0, lo])
             B[b] -= c.transform(np.c_[pl["u"], pl["v"], pl["n"], pl["o"]].astype(float))
+        elif k == "mirror" and f.get("whole"):    # the body as it is, and a hair of overlap as with every join
+            n, off = A3(f["plane"]["n"]), f["plane"]["offset"]
+            B[b] = B[b] + B[b].mirror(n.tolist()).translate(((2 * off + 2e-3) * n).tolist())
         elif k == "mirror":
             n, off = A3(f["plane"]["n"]), f["plane"]["offset"]
             for s in f["of"]:

@@ -1004,7 +1004,10 @@ class Stack:
     def lofts(self, close, until):
         """[(depth, feature)] from the outside in"""
         out = []
-        for t in sorted(self.tracks, key=lambda t: -len(t) * abs(area2(t[len(t) // 2][1]))):
+        size = lambda t: len(t) * abs(area2(t[len(t) // 2][1]))
+        rest = sum(np.sqrt(size(t)) for t in self.tracks)
+        for t in sorted(self.tracks, key=lambda t: -size(t)):
+            part, rest = np.sqrt(size(t)) / max(rest, 1e-9), rest - np.sqrt(size(t))
             i0, i1 = t[0][0], t[-1][0]
             P = t[len(t) // 2][1]
             rim = np.hypot(*(np.roll(P, -1, 0) - P).T).sum()
@@ -1015,8 +1018,8 @@ class Stack:
             h = z1 - z0
             if h < max(0.4, 0.004 * (self.hi - self.lo)) or len(t) < 3 and h < 0.02 * (self.hi - self.lo) and len(self.tracks) > 12:
                 continue
-            now = time.time()                     # a skin that is all steps and ledges must not take the time of the ducts inside it
-            for f, off in self.seams(self.stretches(z0, z1, dict(t), close, now + 0.5 * (until - now), len(t) < 6), z0, z1):
+            now = time.time()                     # a skin that is all steps and ledges must not take the time of what comes after it
+            for f, off in self.seams(self.stretches(z0, z1, dict(t), close, now + max(0.15, min(0.5, 1.5 * part)) * (until - now), len(t) < 6), z0, z1):
                 f["body"] = 0
                 out.append(({i: P for i, P in t if f["plane"]["offset"] <= self.zs[i] <= f["plane2"]["offset"]}, f, off))
         out = self.united(out, close, time.time() + 0.3 * (until - time.time()))
@@ -1150,8 +1153,36 @@ def change(b, a, n=24):
     return sum((p ^ q).area() for p, q in zip(S, S[1:])) / -max(1e-9, sum(p.area() + q.area() for p, q in zip(S, S[1:])))
 
 
-def weed(feats, b, until):
-    """Leave out every loft without which the rest comes closer to the solid b -> (lofts, solid, volume missed)"""
+class Gauge:
+    """How much of the part a solid lacks or has too much, by their surfaces, as a share of its volume. The volume itself says the wrong
+    thing of a thin wall: as long as its hollow is not cut, the part comes out closer without that stretch of the wall altogether"""
+
+    def __init__(self, m, b, n=1500):
+        from .verify import sample
+        self.m, self.n, self.volume = m, n, b.volume()
+        self.P, _ = sample(m, n, np.random.default_rng(3))
+        self.whole = lumps(b) < 2
+
+    def __call__(self, H):
+        from .hand import mesh
+        from .verify import closest, sample
+        if H.is_empty():
+            return 9e99
+        M = mesh(H)
+        Q, _ = sample(M, self.n, np.random.default_rng(3))
+        a, b = closest(self.P, M, 2.5)[0], closest(Q, self.m, 2.5)[0]
+        return self.volume * float(1 - np.mean([(a < t).mean() + (b < t).mean() for t in (0.1, 0.5, 2.0)]) / 2)
+
+
+def lumps(b, least=1e-3):
+    """Of how many pieces a solid consists, leaving out crumbs"""
+    v = np.array([q.volume() for q in b.decompose()]) if not b.is_empty() else np.zeros(0)
+    return int((v > least * v.sum()).sum())
+
+
+def weed(feats, b, until, gauge=None):
+    """Leave out every loft without which the rest comes closer to the solid b -> (lofts, solid, how much is missed). By the volume, if
+    there is no gauge"""
     from .verify import simulate
     bars = []
     for f in feats:
@@ -1168,7 +1199,7 @@ def weed(feats, b, until):
         H = bars[0][1]
         for f, q in bars[1:]:
             H = H + q if f["op"] == "join" else H - q
-        return H, (b - H).volume() + (H - b).volume()
+        return H, gauge(H) if gauge else (b - H).volume() + (H - b).volume()
     if not bars:
         return [], None, 9e99
     H, miss = build(bars)
@@ -1179,10 +1210,10 @@ def weed(feats, b, until):
                 break
             less = [x for x in bars if x[0] is not f]
             G, now = build(less)
-            if now < miss - 1e-5 * b.volume():
+            if now < miss - (1e-3 if gauge else 1e-5) * b.volume() and not (gauge and gauge.whole and f["op"] == "join" and lumps(G) > lumps(H)):
                 trace("    without", f["type"], f["op"], "z %.2f..%.2f" % (f["plane"]["offset"], f["plane2"]["offset"]) if "plane2" in f else "", round(miss), "->", round(now))
                 bars, H, miss = less, G, now
-        if miss > before - 1e-4 * b.volume():
+        if miss > before - 1e-3 * b.volume():
             break
     return [f for f, _ in bars], H, miss
 
@@ -1239,7 +1270,7 @@ def openings(b, lofts, most=12):
     return [f for *_, f in sorted(out, reverse=True)[:most]]
 
 
-def walled(skin, b, m, t):
+def walled(skin, b, m, t, gauge):
     """The outer skin made solid, and one Shell for all that is hollow in it, as anybody would make a wall of one thickness
     -> (features, solid, volume missed) or None"""
     from .verify import simulate
@@ -1255,7 +1286,7 @@ def walled(skin, b, m, t):
         H = simulate(fs + [f], 1)[0]
     except (ValueError, RuntimeError, IndexError):
         return None
-    return fs + [f], H, (b - H).volume() + (H - b).volume()
+    return fs + [f], H, gauge(H)
 
 
 def shell(rec, m, tol, pick=0, patience=200):
@@ -1274,6 +1305,7 @@ def shell(rec, m, tol, pick=0, patience=200):
     ds = list(np.eye(3)) + [key[k] / np.linalg.norm(key[k]) for k in np.argsort(-w)[:3]]
     ds += [d for d in ways(m, 6) if not any(abs(d @ q) > 0.999 for q in ds)]
     best, seen, all_, gap = None, [], [], (0.0, 0.08, TAUT)[pick % 3]
+    gauge = Gauge(m, b)
     thick = hollow.wall(m) if pick > 5 else (0.0, 0.0)
     if pick > 5 and thick[1] < 0.25:
         return None
@@ -1284,7 +1316,7 @@ def shell(rec, m, tol, pick=0, patience=200):
         told = [(depth, upright(f)) for depth, f in Stack(b, a, 81, gap).lofts(0.25 if 2 < pick < 6 else 0.05, until - 0.3 * patience)]
         lofts = [f for _, f in told]
         all_ += lofts
-        got = walled([f for depth, f in told if not depth and f["op"] == "join"], b, m, thick[0]) if thick[1] else weed(list(lofts), b, until - 0.2 * patience)
+        got = walled([f for depth, f in told if not depth and f["op"] == "join"], b, m, thick[0], gauge) if thick[1] else weed(list(lofts), b, until - 0.2 * patience, gauge)
         if got is None:
             continue
         trace("  along", a.round(3), gap or "", "misses", round(got[2], 1), "of", round(m.volume, 1))

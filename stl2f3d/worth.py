@@ -18,9 +18,10 @@ def earned(feats, m, until, near=0.1, n=900, log=lambda *a: None):
     part, tiny = m.faces if hasattr(m, "faces") else faces.of_part(m), faces.small(m)
     kinds = ("fillet", "chamfer")
 
-    def judge(fs):
+    def judge(fs, k=0):
+        """With the first k steps as they are: the body they make is known already"""
         try:
-            H = simulate(fs, 1)[0]
+            H = (simulate(fs[k:], 1, start=[before[k]]) if k and k < len(before) else simulate(fs, 1))[0]
         except (ValueError, RuntimeError, IndexError, KeyError):
             return None
         if H.is_empty():
@@ -33,6 +34,18 @@ def earned(feats, m, until, near=0.1, n=900, log=lambda *a: None):
         return points(right, made, films, part, len(fs)), made, right, films
     if len(feats) < 3 or any(f["type"] in kinds or "of" in f for f in feats):
         return feats
+
+    def bodies(fs, k):
+        """The body after every number of steps; the first k of them have not changed"""
+        del before[k + 1:]
+        if any(f["type"] == "shell" and "normals" not in f and "general" not in f for f in fs):
+            return                                # that one looks at the steps before it
+        try:
+            for f in fs[len(before) - 1:-1]:
+                before.append(simulate([f], 1, start=before[-1:] if before[-1] is not None else None)[0])
+        except (ValueError, RuntimeError, IndexError, KeyError):
+            pass
+    before = [None]
     start = time.time()
     now = judge(feats)
     each = time.time() - start
@@ -41,6 +54,7 @@ def earned(feats, m, until, near=0.1, n=900, log=lambda *a: None):
     log("  faces %d and %d films, part %d, right %.1f%%" % (now[1], now[3], part, 100 * now[2]))
     # the later ones first: what comes early is what the others were fitted to
     skip = set()
+    bodies(feats, 0)
     while time.time() + 2 * each < until:
         best = None
         for k in range(len(feats) - 1, 0, -1):
@@ -48,7 +62,7 @@ def earned(feats, m, until, near=0.1, n=900, log=lambda *a: None):
                 continue
             if time.time() + each > until:
                 break
-            got = judge(feats[:k] + feats[k + 1:])
+            got = judge(feats[:k] + feats[k + 1:], k)
             if got is None or got[0] > now[0] + 3:          # not this one, not later either
                 skip.add(id(feats[k]))
             elif got[0] < now[0] - 1 and (best is None or got[0] < best[0][0]):
@@ -60,6 +74,7 @@ def earned(feats, m, until, near=0.1, n=900, log=lambda *a: None):
         now, k = best
         log("    not worth its faces:", feats[k]["type"], feats[k].get("op"), "-> %d faces, %d films, right %.1f%%" % (now[1], now[3], 100 * now[2]))
         feats = feats[:k] + feats[k + 1:]
+        bodies(feats, k)
     return feats
 
 

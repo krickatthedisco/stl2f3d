@@ -230,6 +230,7 @@ points and near every corner. In the table and the summary:
 | Fillet, chamfer | along lines, arcs and splines, between curved edges, as thick as the block; bevels with two different legs; fillets whose radius grows along a straight edge |
 | Shapes that are two outlines meeting | one outline pulled through, the other cut across it, as with a finned plate |
 | Rectangular and circular pattern, mirror | yes, also of repeated groups; notches and teeth in an outline become one cut or boss and a pattern |
+| Parts that are their own mirror image | sculpted ones, such as body panels, are built as one half and finished with a Mirror of the whole body, if that gives the better result. New: checked with the recogniser's own model so far, not yet in Fusion |
 | Several bodies in one file | each stays a body of its own. If one is the mirror image or a copy of another, it is made with Mirror or Copy; small differences, such as an extra hole, are added on top |
 | Construction planes and axes | offset, at an angle, midway between two faces, tangent, through edges or corners, along a path; axes of round faces, along edges, where faces meet |
 
@@ -296,6 +297,7 @@ if you may share it.
 | `stl2f3d/retell.py` | Looks for a simpler history of the same body, and keeps it only if the body is the same |
 | `stl2f3d/sharpen.py` | Takes all fillets off the mesh, so that a part with every edge rounded can be explained like a sharp one |
 | `stl2f3d/twins.py` | Bodies that are mirror images or copies of each other |
+| `stl2f3d/halves.py` | Finds the plane a part is mirrored in and builds one half and a Mirror |
 | `stl2f3d/hand.py` | Builds a history the way a person does: a first body, then whatever step mends most, and at the end every step that is not needed is dropped again |
 | `stl2f3d/puzzle.py`, `tiles.py` | Searches whole histories at once, with the steps of all the others to choose from (see below) |
 | `stl2f3d/relief.py` | Knurls and treads: unrolls the skin of a turned part and finds what repeats |

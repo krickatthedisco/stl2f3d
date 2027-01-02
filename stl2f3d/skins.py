@@ -541,6 +541,8 @@ def blend(Z, M, zs):
         t = ((zs - Z[0]) / (Z[1] - Z[0]))[:, None, None]
         return M[0] * (1 - t) + M[1] * t
     d = np.sqrt((np.diff(M, axis=0) ** 2).sum(2) + np.diff(Z)[:, None] ** 2).mean(1)
+    if not d.min() > 0:
+        raise ValueError("two sections of a loft in one place")
     k = np.r_[0, np.cumsum(d)]
     fine = np.linspace(0, k[-1], 2001)
     h = CubicSpline(k, Z)(fine)

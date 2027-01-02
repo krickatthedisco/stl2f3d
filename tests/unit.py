@@ -1669,6 +1669,98 @@ def test_light_mesh():
     assert not hasattr(small, "ready")
 
 
+def test_one_face_on_one_spline():
+    """A wall that stands on a spline is drawn with few points, and counted as one face: extruded, turned, and with a slot cut into it"""
+    from stl2f3d import faces, verify
+    from stl2f3d.loops import Loop, evened, spline_curve
+    x = np.linspace(0, 40, 60)
+    top = np.c_[x, 12 + 3 * np.sin(x / 5) + 0.02 * x][::-1]
+    fine = spline_curve(top, 32)
+    lean = evened(spline_curve(top, 8))
+    off = [np.hypot(*(np.c_[np.interp(fine[:, 0], lean[::-1, 0], lean[::-1, 0]), np.interp(fine[:, 0], lean[::-1, 0], lean[::-1, 1])] - fine).T).max()]
+    assert len(lean) < 130 and max(off) < 0.006, (len(lean), off)
+    assert np.abs(lean[0] - top[0]).max() < 1e-9 and np.abs(lean[-1] - top[-1]).max() < 1e-9
+    P = [np.array(p, float) for p in ((0, 0), (40, 0), top[0], top[-1])]
+    line = lambda a, b: dict(t="line", a=a, b=b)
+    q = Loop([line(P[0], P[1]), line(P[1], P[2]), dict(t="spline", a=P[2], b=P[3], pts=top), line(P[3], P[0])], None)
+    pl = dict(u=[1, 0, 0], v=[0, 1, 0], n=[0, 0, 1], o=[0, 0, 0], offset=0.0)
+    f = dict(type="extrude", op="new", body=0, plane=pl, loops=[q], dir=1, distance=10.0)
+    b = verify.simulate([f], 1)[0]
+    assert faces.of_solid(b) == 6, faces.of_solid(b)
+    box = [np.array(p, float) for p in ((18, 5), (22, 5), (22, 30), (18, 30))]
+    slot = dict(type="extrude", op="cut", body=0, plane=pl, loops=[Loop([line(a, c) for a, c in zip(box, box[1:] + box[:1])], None)], dir=1, distance=10.0)
+    assert faces.of_solid(verify.simulate([f, slot], 1)[0]) == 10         # the spline is in two pieces now
+    turn = dict(type="revolve", op="new", body=0, loops=[q], axis2d=[[0, 0], [0, 1]], point=[0, 0, 0], angle=360,
+                plane=dict(u=[1, 0, 0], v=[0, 0, 1], n=[0, -1, 0], o=[0, 0, 0], offset=0.0))
+    b = verify.simulate([turn], 1)[0]
+    assert faces.of_solid(b) == 3 and b.num_tri() < 20000, (faces.of_solid(b), b.num_tri())
+
+
+def test_steps_weighed_from_where_they_are():
+    """Weighing a history step by step from the bodies in between says the same as working all of it out every time"""
+    import time
+    from stl2f3d import verify, worth
+    from stl2f3d.loops import Loop
+
+    def block(op, x0, y0, x1, y1, z, h):
+        P = [np.array(p, float) for p in ((x0, y0), (x1, y0), (x1, y1), (x0, y1))]
+        return dict(type="extrude", op=op, body=0, loops=[Loop([dict(t="line", a=a, b=b) for a, b in zip(P, P[1:] + P[:1])], None)], dir=1, distance=float(h),
+                    plane=dict(u=[1, 0, 0], v=[0, 1, 0], n=[0, 0, 1], o=[0, 0, z], offset=float(z)))
+    good = [block("new", 0, 0, 40, 30, 0, 10), block("join", 5, 5, 15, 25, 10, 8), block("cut", 20, 5, 35, 25, 4, 6)]
+    g = verify.simulate(good, 1)[0].to_mesh64()
+    m = mesh.Mesh(np.asarray(g.vert_properties)[:, :3], np.asarray(g.tri_verts).astype(int))
+    combs = [block("cut", 22 + 0.9 * k, 26, 22.3 + 0.9 * k, 29.9, 9.9, 0.1) for k in range(14)]       # faces, and nothing for them
+    kept = worth.earned(good[:2] + combs[:7] + good[2:] + combs[7:], m, time.time() + 60)
+    assert all(any(f is q for q in kept) for f in good)
+    assert len(kept) < 12, len(kept)
+
+
+def test_one_half_and_a_mirror():
+    """A part that is the same on both sides of a plane, a tilted one too, is told as one half and a Mirror of it"""
+    import json
+    from stl2f3d import convert, halves, shells
+    box = lambda a, b: md.Manifold.cube([float(y - x) for x, y in zip(a, b)]).translate([float(x) for x in a])
+    b = box((0, 0, 0), (40, 30, 6)) + box((4, 3, 5), (10, 27, 20)) + box((30, 3, 5), (36, 27, 20)) - box((15, -1, 3), (25, 12, 7)) - box((33, 8, 10), (41, 14, 15)) - box((-1, 8, 10), (7, 14, 15))
+    of = lambda b: mesh.Mesh(np.asarray(b.to_mesh64().vert_properties)[:, :3], np.asarray(b.to_mesh64().tri_verts).astype(int))
+    n, off = halves.plane(of(b))
+    assert np.allclose(n, [1, 0, 0]) and abs(off - 20) < 1e-9, (n, off)
+    turn = b.rotate([0, 17, 31]).translate([3, 4, 5])
+    n, off = halves.plane(of(turn))
+    x = np.array(turn.bounding_box()).reshape(2, 3)
+    want = np.asarray(md.Manifold.cube([1, 1e-3, 1e-3]).rotate([0, 17, 31]).to_mesh64().vert_properties)[:, :3]
+    want = want[np.argmax(np.linalg.norm(want, axis=1))] / np.linalg.norm(want, axis=1).max()
+    assert abs(abs(n @ want) - 1) < 1e-5 and halves.share(of(turn).V, of(turn), n, off, 1e-3) > 0.999
+    assert halves.plane(of(b - box((3, 2, -1), (12, 20, 30)))) is None     # a large piece of one side is gone
+    m = of(b)
+    m.mirror = halves.plane(m)
+    rec, _, feats = convert.attempt(m, "x.stl", "mm", 31.0, 0.1, None, [], "|first", 0, None, lambda s: None)[:3]
+    assert rec["complete"] and rec["way"] == "|first" and halves.doubled(feats) and rec["features"][-1]["type"] == "mirror" and rec["features"][-1]["whole"]
+    assert rec["features"][-1]["of"] == list(range(len(feats) - 1)) and abs(rec["deviation"]["volume"] - b.volume()) < 3e-3 * b.volume()
+    json.dumps(rec)
+    assert not halves.doubled(halves.single(feats)) and "Mirror" in convert.describe(rec)
+    # a body in two pieces is not the part, however much of its surface is right
+    both = dict(rec["faces"], lumps=2)
+    assert shells.lumps(box((0, 0, 0), (5, 5, 5)) + box((9, 0, 0), (12, 5, 5))) == 2
+    assert convert.absurd(dict(rec, faces=both)) >= convert.absurd(rec) + 15
+
+
+def test_thin_wall_keeps_its_skin():
+    """A stretch of an outer wall is not left out because its hollow is not cut yet"""
+    from stl2f3d import shells
+    from stl2f3d.loops import Loop
+
+    def ring(r, op, z, h):
+        pl = dict(u=[1, 0, 0], v=[0, 1, 0], n=[0, 0, 1], o=[0, 0, z], offset=float(z))
+        c = lambda: [Loop([dict(t="circle", c=np.zeros(2), r=float(r), ccw=True)], None)]
+        return dict(type="extrude", op=op, body=0, loops=c(), dir=1, distance=float(h), plane=pl)
+    tube = md.Manifold.cylinder(60, 20, 20, 120) - md.Manifold.cylinder(62, 19, 19, 120).translate([0, 0, -1])
+    m = mesh.Mesh(np.asarray(tube.to_mesh64().vert_properties)[:, :3], np.asarray(tube.to_mesh64().tri_verts).astype(int))
+    fs = [ring(20, "join", 0, 20), ring(20, "join", 19.99, 20.02), ring(20, "join", 40, 20), ring(19, "cut", -1, 21), ring(19, "cut", 40, 21)]
+    kept = shells.weed(list(fs), tube, time.time() + 60, shells.Gauge(m, tube))
+    assert sum(f["op"] == "join" for f in kept[0]) == 3 and shells.lumps(kept[1]) == 1
+    assert sum(f["op"] == "join" for f in shells.weed(list(fs), tube, time.time() + 60)[0]) < 3          # by volume the middle would go
+
+
 if __name__ == "__main__":
     bad = 0
     for n, f in list(globals().items()):
