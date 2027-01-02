@@ -155,12 +155,22 @@ def other_side(f, n, off):
 
 def whole(got, m, n, off, limit):
     """The history of a half made into one of the part: the Mirror at its end, and measured against all of it"""
-    from . import convert, faces, unrounded, verify
+    from . import bores, convert, faces, islands, manner, retell, unrounded, verify
     if got is None or got[0]["bodies"] != 1 or not got[0].get("deviation"):
         return None
     rec, _, feats, *rest = got
     last = step(feats, n, off)
     told = list(feats) + [last]
+    # what lies in the plane itself is cut in two in each half, and comes after the Mirror
+    more = bores.drill(islands.added(told, getattr(m, "across", ()), m, max(1e-3, 2e-5 * m.diag)), m)[len(told):]
+    if more:
+        told = manner.as_holes(told + more)
+        more = told[-len(more):]
+        names = {f.get("name") for f in feats}
+        for f in more:
+            base = "Hole D%g" % round(f["diameter"], 2) if f["type"] == "hole" else "Extrude Cut" if f["op"] == "cut" else "Extrude Join"
+            f["name"] = next(x for x in [base] + ["%s (%d)" % (base, k) for k in range(2, 999)] if x not in names)
+            names.add(f["name"])
     B = verify.simulate(told, 1)
     if not B or B[0].is_empty():
         return None
@@ -171,7 +181,9 @@ def whole(got, m, n, off, limit):
     ids = [i for i, f in enumerate(rec["features"]) if f["type"] not in ("fillet", "chamfer")]
     one = convert.plain(dict({k: v for k, v in last.items() if k != "of"}, id=len(rec["features"]), of=ids))
     rec = {k: v for k, v in rec.items() if k != "alternatives"}
-    rec.update(features=rec["features"] + [one], complete=bool(dev["max"] <= limit and not rec["unexplained"]), cost=round(rec.get("cost", 0) + 0.6, 1),
+    late = [dict(f, id=len(rec["features"]) + 1 + i) for i, f in enumerate(convert.serialise(more))]
+    rec.update(features=rec["features"] + [one] + late, complete=bool(dev["max"] <= limit and not rec["unexplained"]),
+               cost=round(rec.get("cost", 0) + 0.6 + (float(retell.cost(more, m.volume)) if more else 0), 1),
                way="|" + (rec.get("way") or ""), deviation=dev,
                source=dict(rec["source"], triangles=len(m.F), volume=round(m.volume, 3), area=round(float(m.area.sum()), 3), bbox=[m.V.min(0).tolist(), m.V.max(0).tolist()]))
     rec["halved"] = cut_in_two(feats, np.asarray(n, float), off)

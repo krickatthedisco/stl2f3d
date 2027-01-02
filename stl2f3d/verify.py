@@ -56,11 +56,21 @@ def _net(T):
     C = T.mean(1)
     R = np.linalg.norm(T - C[:, None], axis=2).max(1)
     size = np.floor(np.log(np.maximum(R, 1e-9)) / np.log(2.5)).astype(int)
+    size = np.maximum(size, size.max(initial=0) - 4)                   # every tree takes its time, however little is in it
     trees = []
     for k in np.unique(size):
         i = np.nonzero(size == k)[0]
         trees.append((i, R[i].max(), cKDTree(C[i])))
-    return C, R, T[:, 0], T[:, 1] - T[:, 0], T[:, 2] - T[:, 0], cKDTree(C), trees
+    # most of them are needles: the line each one lies along, how far it reaches on it and to its sides
+    e = np.roll(T, -1, 1) - T
+    L = np.linalg.norm(e, axis=2)
+    k = L.argmax(1)
+    at = np.arange(len(T))
+    line = e[at, k] / np.maximum(L[at, k], 1e-300)[:, None]
+    X = T - C[:, None]
+    far = np.einsum("ijk,ik->ij", X, line)
+    wide = np.sqrt(np.maximum((X * X).sum(2) - far ** 2, 0)).max(1)
+    return C, R, T[:, 0], T[:, 1] - T[:, 0], T[:, 2] - T[:, 0], cKDTree(C), trees, line, np.abs(far).max(1), wide
 
 
 def closest(P, m, cap=None):
@@ -95,38 +105,57 @@ def closest(P, m, cap=None):
 
 
 def _search(P, net, who=None, out=None, cap=None):
-    C, R, A, AB, AC, whole, trees = net
+    """Exact distances, given those to some triangle (who, out) as something to beat"""
+    from scipy.spatial import cKDTree
+    C, R, A, AB, AC, whole, trees, line, half, wide = net
     if who is None:
         who = whole.query(P)[1]
         out = _exact(P, A[who], AB[who], AC[who])     # something to beat
+
+    def look(x, k, v):
+        """These pairs of points and triangles; v: how far each point is from the middle of the triangle"""
+        ok = v <= R[k] + out[x] + 1e-9
+        x, k, v = x[ok], k[ok], v[ok]
+        s, o = np.einsum("ij,ij->i", P[x] - C[k], line[k]), out[x] + 1e-7
+        ok = (np.abs(s) <= half[k] + o) & (v * v - s * s <= (wide[k] + o) ** 2 + 1e-9 * v * v)
+        x, k = x[ok], k[ok]
+        if not len(x):
+            return
+        by = np.argsort(x, kind="stable")
+        x, k = x[by], k[by]
+        for a in range(0, len(x), 200000):
+            X, y = x[a:a + 200000], k[a:a + 200000]
+            rows = P[X], A[y], AB[y], AC[y]
+            D = None
+            if len(X) >= 16384 and os.getenv("STL2F3D_OPENCL") == "1":
+                from .opencl_distance import distances
+                D = distances(*rows)
+            if D is None:
+                D = _exact(*rows)
+            at = np.r_[0, np.nonzero(np.diff(X))[0] + 1]
+            low = np.minimum.reduceat(D, at)
+            hit = np.nonzero(D == np.repeat(low, np.diff(np.r_[at, len(X)])))[0]
+            first = hit[np.searchsorted(hit, at)]
+            better = low < out[X[at]]
+            out[X[at][better]], who[X[at][better]] = low[better], y[first[better]]
     for idx, most, tree in trees:
         reach = (out if cap is None else np.minimum(out, cap)) + most + 1e-9
-        i = 0
-        while i < len(P):                         # all candidate pairs at once, in handy portions
-            j = min(i + 2000, len(P))
-            near = tree.query_ball_point(P[i:j], reach[i:j])
+        if len(P) < 400:
+            near = tree.query_ball_point(P, reach)
             many = np.array([len(k) for k in near])
             if many.sum():
-                own = np.repeat(np.arange(i, j), many)
-                k = idx[np.concatenate([q for q in near if q]).astype(int)]
-                ok = np.linalg.norm(P[own] - C[k], axis=1) <= R[k] + out[own] + 1e-9
-                own, k = own[ok], k[ok]
-                for a in range(0, len(own), 200000):
-                    x, y = own[a:a + 200000], k[a:a + 200000]
-                    rows = P[x], A[y], AB[y], AC[y]
-                    D = None
-                    if len(x) >= 16384 and os.getenv("STL2F3D_OPENCL") == "1":
-                        from .opencl_distance import distances
-                        D = distances(*rows)
-                    if D is None:
-                        D = _exact(*rows)
-                    at = np.r_[0, np.nonzero(np.diff(x))[0] + 1]
-                    low = np.minimum.reduceat(D, at)
-                    hit = np.nonzero(D == np.repeat(low, np.diff(np.r_[at, len(x)])))[0]
-                    first = hit[np.searchsorted(hit, at)]
-                    better = low < out[x[at]]
-                    out[x[at][better]], who[x[at][better]] = low[better], y[first[better]]
-            i = j
+                x, k = np.repeat(np.arange(len(P)), many), idx[np.concatenate([q for q in near if q]).astype(int)]
+                d = P[x] - C[k]
+                look(x, k, np.sqrt(np.einsum("ij,ij->i", d, d)))
+            continue
+        kind = np.floor(np.log(reach) / np.log(1.4)).astype(int)        # those that reach about as far, together
+        for c in np.unique(kind):
+            x = np.flatnonzero(kind == c)
+            for i in range(0, len(x), 2000):      # all candidate pairs at once, in handy portions
+                y = x[i:i + 2000]
+                got = cKDTree(P[y]).sparse_distance_matrix(tree, float(reach[y].max()), output_type="ndarray")
+                if len(got):
+                    look(y[got["i"]], idx[got["j"]], got["v"])
     return out, who
 
 
@@ -748,7 +777,7 @@ def film(Q, n, m, thick=0.02, own=None):
     if not len(Q):
         return out
     closest(Q[:1], m)                             # makes the trees
-    _, _, A, AB, AC, _, trees = m._near
+    _, _, A, AB, AC, _, trees = m._near[:7]
     for i in range(0, len(Q), 500):               # only triangles within reach of a point can be behind it
         P = Q[i:i + 500]
         pairs = [np.zeros((0, 2), int)]

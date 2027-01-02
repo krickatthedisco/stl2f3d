@@ -31,7 +31,8 @@ def earned(feats, m, until, near=0.1, n=900, log=lambda *a: None):
         Q, _ = sample(M, n, np.random.default_rng(3))
         right = 0.5 * float((closest(P, M)[0] < near).mean() + (closest(Q, m)[0] < near).mean())
         made, films = faces.told(faces.areas(M, H), tiny)
-        return points(right, made, films, part, len(fs)), made, right, films
+        # (holes and roundings are still to come: a step less is no better because what is left in pieces has as many faces as the part)
+        return points(right, max(made, part), films, part, len(fs)), made, right, films
     if len(feats) < 3 or any(f["type"] in kinds or "of" in f for f in feats):
         return feats
 

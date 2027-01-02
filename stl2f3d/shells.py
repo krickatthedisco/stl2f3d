@@ -5,7 +5,7 @@ outlines can: cut into slices, the same corners turn up in every slice and run a
 corners give the sections of a loft; the hollow is a second loft; what sticks out or is cut in comes after."""
 import time
 import numpy as np
-from . import air, hollow, skins
+from . import air, hollow, islands, skins
 from .loops import Loop, cubic, spline_curve
 from .mesh import area2, frame
 from .retell import Teller, parts, shadow
@@ -1527,7 +1527,10 @@ def shell(rec, m, tol, pick=0, patience=200):
     other, pick = divmod(pick, 9)
     until = time.time() + patience
     b = air.solid_of(m)
-    teller = Teller(rec, m, tol)
+    teller, part = Teller(rec, m, tol), m
+    sheet = getattr(rec, "sheet", None)           # without the bosses and holes on it: nobody lofts round those, they come afterwards
+    if sheet is not None:
+        m, b = sheet, air.solid_of(sheet)
     # square to the world or to a big flat face; facets of a curved skin only come close to that
     key, inv = np.unique(np.round(m.N * np.sign(m.N[np.arange(len(m.N)), np.abs(m.N).argmax(1)])[:, None], 4), axis=0, return_inverse=True)
     w = np.bincount(inv.reshape(-1), m.area)
@@ -1574,6 +1577,15 @@ def shell(rec, m, tol, pick=0, patience=200):
     feats[0]["op"] = "new"
     from .hand import Hand
     from .worth import earned
+    whole = [dict(f, body=0) for f in feats]
+    feats = islands.added(whole, getattr(rec, "details", ()), part, tol)
+    if len(feats) > len(whole):
+        from .verify import simulate
+        try:
+            H = simulate(feats, 1)[0]
+        except (ValueError, RuntimeError, IndexError):
+            feats = whole
+    m = part
     h = Hand(rec, m, tol, until)                  # what is still to come has to put more of the surface right, step by step
     hit = h.far(h.P, H, 0.08) < 0.08
     got = h.grow(feats, H, hit)

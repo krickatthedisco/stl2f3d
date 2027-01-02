@@ -7,7 +7,7 @@ import sys
 import tempfile
 import time
 import numpy as np
-from . import __version__, air, bends, blades, bores, constrain, curves, faces, halves, hand, hardware, manner, numbers, puzzle, relief, retell, rings, rods, semantics, sharpen, shells, toothed, tube_hull, twins, unrounded, verify, wings, worth
+from . import __version__, air, bends, blades, bores, constrain, curves, faces, halves, hand, hardware, islands, manner, numbers, puzzle, relief, retell, rings, rods, semantics, sharpen, shells, toothed, tube_hull, twins, unrounded, verify, wings, worth
 from .mesh import Mesh, load
 from .flush import flush
 from .recognize import SLACK, Recognizer
@@ -1055,6 +1055,10 @@ def _history(m, path, unit_name, max_angle, limit, R, warnings, log, budget, hin
         m.mirror = halves.plane(m.ready[2] if hasattr(m, "ready") else m) if len(m.F) > 60 and solids(m) == 1 else None
         if m.mirror:
             log("the same on both sides of a plane: normal %s, %g mm from the origin" % (np.round(m.mirror[0], 4).tolist(), round(m.mirror[1], 3)))
+            m.one_side = halves.half(m, *m.mirror)                     # once for all the ways that begin with one half of it
+            if m.one_side:
+                prepared(m.one_side, limit)
+        bare_of_details(m, log)
 
     def both_sides(ways, after):
         """The ways of telling the part, and from the one named `after` on each of them for one half of it as well. What is plain is
@@ -1257,6 +1261,7 @@ def absurd(rec):
         return 0.0
     dev = rec.get("deviation") or {}
     wrong = 100 * max(0.0, 0.9 - dev.get("within", 0.0)) + 60 * (1 - dev.get("near", 1.0))
+    wrong += 1.2 * np.log2(1 + max(0.0, min(dev.get("max") or 0.0, 1e3) - 0.5))          # a spike that sticks out is next to nothing of the surface, and ugly
     return round(wrong + faces.amiss(f["part"], f["made"], f.get("films", 0), f.get("edges", 0), rec.get("complete")) + 1.0 * max(0, f["pieces"] - 5) + 15 * min(2, max(0, f.get("lumps", 1) - 1)) +
                  8 * max(0.0, 0.4 - f["first"]) + 12 * max(0.0, 0.85 * f.get("biggest", 0.0) - f["first"]), 2)
 
@@ -1624,7 +1629,7 @@ def light(m, limit=0.1):
     """The mesh to look for a history with. With too many triangles nothing is found in time, and the finest ones say no
     more about the shape: a fifth of what the result may be off is given away for it, if that is what it takes."""
     got = m
-    for most in (0.004, 0.01, 0.02):
+    for most in (0.004, 0.01, 0.02) if len(m.F) < 8 * THIN else (0.02,):        # (each of them takes seconds with so many)
         if most > 0.2 * limit or len(got.F) <= 2 * THIN:
             break
         got = thinned(got, most)
@@ -1641,16 +1646,28 @@ def prepared(m, limit):
     return m
 
 
+def bare_of_details(m, log=lambda s: None):
+    """What stands on the part or is drilled into it, known once for all ways of telling it: m.sheet, the part without that, and m.details"""
+    thin = m.ready[2] if hasattr(m, "ready") else m
+    got = islands.bare(thin, log=log) if solids(m) == 1 else None
+    if not got:
+        return
+    m.sheet, m.details = got[0], islands.bars(thin, got[0], time.time() + 20, log)
+    if getattr(m, "one_side", None):              # what the plane cuts through is put on after the Mirror, in one piece
+        here, m.across = islands.sides(m.details, *m.mirror)
+        m.one_side.sheet, m.one_side.details = halves.half(m.sheet, *m.mirror), here
+
+
 def one_half(m, path, unit_name, max_angle, limit, R, warnings, mode, pick, tell, log):
     """The same way, but only for one half of the part, and a Mirror at the end"""
     global EARLY
     at = getattr(m, "mirror", None)
-    g = at and halves.half(m, *at)
+    g = at and (getattr(m, "one_side", None) or halves.half(m, *at))
     if not g:
         return None
     full = copy.copy(m)
-    full.pool, full.mirror = (), None
-    g = prepared(g, limit)
+    full.pool, full.mirror, full.one_side, full.sheet, full.details = (), None, None, None, ()
+    g = copy.copy(prepared(g, limit))
     g.halved = True                               # its faces are counted once it is whole again, see halves.whole
     g.pool, g.end = tuple(halves.single(fs) for fs in getattr(m, "pool", ()) if halves.doubled(fs)), getattr(m, "end", 9e99)
     if hasattr(full, "ready"):                    # measured against the file as it is
@@ -1692,6 +1709,7 @@ def attempt(m, path, unit_name, max_angle, limit, R, warnings, mode, pick, tell,
 def _attempt(m, path, unit_name, max_angle, limit, R, warnings, mode, pick, tell, log, graph=None):
     """One complete history. tell: how to look for a better way of telling it (see retell.py)."""
     warnings, upto, pool, end, halved = list(warnings), None, getattr(m, "pool", ()), getattr(m, "end", 9e99), getattr(m, "halved", False)
+    sheet, details = getattr(m, "sheet", None), getattr(m, "details", ())
     if mode != "more":                            # the steps of a half say nothing about the other one
         pool = tuple(fs for fs in pool if not halves.doubled(fs))
     if pool:                                      # it must not travel back with the answer
@@ -1700,6 +1718,7 @@ def _attempt(m, path, unit_name, max_angle, limit, R, warnings, mode, pick, tell
     whole, thin = m, None
     if hasattr(m, "ready"):                       # (that does not travel back either)
         whole = copy.copy(m)
+        whole.one_side = whole.sheet = whole.details = None
         m, k, thin = whole.__dict__.pop("ready")
     else:
         m, k = rings.true(m)                      # measured against the file as it is, explained without its rounding
@@ -1727,7 +1746,7 @@ def _attempt(m, path, unit_name, max_angle, limit, R, warnings, mode, pick, tell
     if mode in SKINS:                             # skins lofted through outlines or led round an axis
         if solids(m) > 1:                         # these look at one body as a whole
             return None
-        r.tol, r.solid_volume = max(1e-3, 2e-5 * m.diag), m.volume
+        r.tol, r.solid_volume, r.sheet, r.details = max(1e-3, 2e-5 * m.diag), m.volume, sheet if upto is None else None, details
         feats = SKINS[mode](r, m, r.tol, pick)
         if not feats or mode == "story" and max([len(q.ents) for f in feats for q in retell.loops_of(f)] or [0]) > 50:
             return None                           # nobody draws that
@@ -1771,7 +1790,7 @@ def _attempt(m, path, unit_name, max_angle, limit, R, warnings, mode, pick, tell
     if not teeth and not any(f["type"] in ("fillet", "chamfer") for f in feats):      # those know their curves by number
         feats = bends.smooth(feats)[0]            # after everything that draws an outline anew
     if r.bodies == 1 and not teeth:
-        feats = bores.drill(feats, m)             # no hole may be missing, however little of the surface it is
+        feats = bores.drill(islands.added(feats, details, m, r.tol), m)          # no hole may be missing, however little of the surface it is
     feats = manner.as_holes(manner.in_order(feats, r.bodies), r.bodies)
     curves.lighter(feats)
     real_openings(feats, r.bodies)

@@ -214,7 +214,7 @@ points and near every corner. In the table and the summary:
 | Sweep, pipe | round pipe (as a Pipe feature), any section along lines, arcs or a free curve, and an edge profile led round an outline |
 | Twisted extrusion | yes, as a sweep with a twist angle |
 | Loft | two or more sections, blended the way Fusion does it; between two plain sketches where that is enough: a slot that becomes round, a square that becomes round, a flared foot; also for a hollow with one free-form side |
-| Hulls, ducts and housings | a skin and its hollows, each lofted through outlines whose corners run along smooth rails; also when one side is open, as in a boat hull with a cockpit. A bent sheet, such as a body panel, is sliced across its walls, so that a few long lofts follow it (also new, and not yet tried in Fusion) |
+| Hulls, ducts and housings | a skin and its hollows, each lofted through outlines whose corners run along smooth rails; also when one side is open, as in a boat hull with a cockpit. A bent sheet, such as a body panel, is sliced across its walls, so that a few long lofts follow it. What stands on it or is cut into it, such as a ring, a block or holes, is taken off first and added back afterwards as plain steps (also new, and not yet tried in Fusion) |
 | Impellers, propellers, augers | a turned hub, with each blade lofted through sections on planes turned about the axis |
 | Holes and cuts that run into each other | an opening with a ragged mouth is cut in one go, whatever stands behind the wall |
 | Shell | yes |
@@ -305,6 +305,7 @@ if you may share it.
 | `stl2f3d/facegraph.py`, `bevels.py`, `pockets.py`, `seats.py`, `endplane.py` | Optional: features read off the neighbourhood of faces ([how to turn it on](docs/geometry-options.md)) |
 | `stl2f3d/manner.py` | How a history is told: the order of its steps, corners in the sketch, bosses before openings |
 | `stl2f3d/curves.py` | One arc or spline where the mesh has many short lines |
+| `stl2f3d/islands.py` | Takes details off a smooth sheet before it is lofted and adds them back as plain steps |
 | `stl2f3d/shells.py`, `skins.py`, `blades.py`, `rods.py`, `tube_hull.py` | Lofted skins and hollows; hubs with blades; round bars led along their centre line; hulls with flanges, decks and forks |
 | `stl2f3d/toothed.py`, `hardware.py`, `helix.py` | Gears, pulleys, sprockets and knobs; names of bought parts; threads and coils |
 | `stl2f3d/slits.py` | Hair-thin slits of parts made for vase mode |

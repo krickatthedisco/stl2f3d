@@ -123,6 +123,41 @@ def arc_bar(b, V, d, u, v, c, r, outline):
                 path=[dict(t="arc", a=at(a), b=at(z), mid=at((a + z) / 2), c=(point + d * h).tolist(), r=r)])
 
 
+def mended(P, turn=40.0, off=9.0):
+    """An outline without the slots and notches that were cut into it: where a side stops at a corner and goes on behind it in the same
+    direction, as if nothing had been there. Those are steps of their own, and at another height they look different"""
+    P = np.asarray(P, float)
+    lean = lambda a, v: np.abs(np.degrees((a - v + np.pi) % (2 * np.pi) - np.pi))
+    for _ in range(12):
+        n = len(P)
+        d = np.roll(P, -1, 0) - P
+        long = np.hypot(*d.T)
+        if n < 6 or long.min() < 1e-9:
+            return P
+        w = np.arctan2(d[:, 1], d[:, 0])
+        bend = np.degrees((w - np.roll(w, 1) + np.pi) % (2 * np.pi) - np.pi)
+        I = np.flatnonzero(bend > 8)              # the corners of its mouth stick out, and may be rounded a little
+        if len(I) < 2 or len(I) > 400:
+            return P
+        i, j = (q.ravel() for q in np.meshgrid(I, I, indexing="ij"))
+        c = P[j] - P[i]
+        far, v = np.hypot(*c.T), np.arctan2(c[:, 1], c[:, 0])
+        s = np.r_[0, np.cumsum(long)]
+        way = (s[j] - s[i]) % s[-1]               # round the notch
+        ok = (i != j) & (far > 1e-6) & (lean(w[i - 1], v) < off) & (lean(w[j], v) < off) & (far < 0.6 * (s[-1] - way)) & (way > 1.05 * far) & (way < 0.5 * s[-1])
+        for k in np.flatnonzero(ok)[np.argsort(-far[ok])]:
+            at = np.arange(i[k], i[k] + (j[k] - i[k]) % n) % n          # the sides of the notch, and how far along each one begins and ends
+            run = np.r_[0, np.cumsum(long[at])]
+            steep, near = lean(w[at], v[k]) > turn, min(0.25 * far[k], 2.5)
+            side = (c[k, 0] * (P[at, 1] - P[i[k], 1]) - c[k, 1] * (P[at, 0] - P[i[k], 0])) / far[k]
+            if (steep & (run[:-1] < near)).any() and (steep & (run[-1] - run[1:] < near)).any() and side.min() > -0.02 and side.max() > 0.1:
+                P = P[np.arange(j[k], j[k] + (i[k] - j[k]) % n + 1) % n]
+                break
+        else:
+            return P
+    return P
+
+
 class Tiles:
     def tool_plane(self, s, z):
         """Recipe plane in the exact coordinate system of a Side."""
@@ -445,130 +480,59 @@ class Tiles:
         return made
 
     def add_drafts(self, deadline, most=36):
-        """Constant-angle molded walls inferred from measured sections."""
-        from scipy.spatial import ConvexHull, QhullError
-
-        made = 0
-
+        """Walls that lean at one angle all round, as on moulded parts and plates with a sloping rim: an outline of any shape pulled with
+        a taper, and openings that widen in the same way"""
+        import manifold3d as md
+        made, miter = 0, md.JoinType.Miter
+        around = lambda P: float(np.hypot(*(np.roll(P, -1, 0) - P).T).sum())
         for s in self.sides:
-            if time.time() >= deadline or made >= most:
-                break
+            z = np.asarray(s.levels, float)
+            spans = sorted({(float(a), float(b)) for i, a in enumerate(z) for b in z[i + 1:i + 5] if b - a > 0.6}, key=lambda q: q[0] - q[1])
+            b, rings = self.local_solid(s), {}
 
-            z = np.asarray(s.levels)
-
-            if len(z) < 2:
-                continue
-
-            intervals = [
-                (float(a), float(b))
-                for a, b in zip(z[:-1], z[1:])
-                if b - a > 0.6
-            ]
-
-            if len(z) > 2:
-                intervals.append((float(z[0]), float(z[-1])))
-
-            intervals.sort(key=lambda q: q[0] - q[1])
-
-            for lo, hi in intervals[:8]:
-                if time.time() >= deadline or made >= most:
-                    break
-
-                width = hi - lo
-                eps = min(0.04, 0.03 * width)
-
-                sections = self.tool_sections(
-                    s, [lo + eps, hi - eps], deadline, maximum=3
-                )
-
-                if len(sections) != 2:
-                    continue
-
-                for P in sections[0][1]:
-                    if time.time() >= deadline:
-                        break
-
+            def cut(h):
+                """The outlines at this height, the openings as well: (area, length, points), large ones first"""
+                if h not in rings:
                     try:
-                        hull = ConvexHull(P)
-                    except QhullError:
-                        continue
-
-                    if abs(area2(P)) < 0.92 * hull.volume:
-                        continue
-
-                    E = hull.equations[:, :2]
-                    support = (P @ E.T).max(axis=0)
-
-                    for Q in sections[1][1]:
-                        if time.time() >= deadline or made >= most:
-                            break
-
-                        if not 0.15 < abs(area2(Q) / area2(P)) < 6:
+                        P = [np.asarray(p, float) for p in b.slice(h).simplify(0.003).to_polygons()]
+                    except (ValueError, RuntimeError):
+                        P = []
+                    rings[h] = sorted(((area2(p), around(p), p) for p in P if abs(area2(p)) > 0.3), key=lambda q: -abs(q[0]))[:10]
+                return rings[h]
+            done = []                             # (the lower end of a wall that was found, its upper end, where it stands)
+            for lo, hi in spans[:24]:
+                eps = min(0.04, 0.03 * (hi - lo))
+                up = hi - lo - 2 * eps
+                for A, long, P in cut(lo + eps):
+                    if time.time() >= deadline or made >= most:
+                        return made
+                    c = P.mean(0)
+                    if any(x <= lo + 1e-6 and y >= hi - 1e-6 and abs(np.sign(A) - g) < 1 and np.hypot(*(c - o)) < 0.5 for x, y, g, o in done):
+                        continue                  # part of a taller one
+                    for B, far, Q in cut(hi - eps):
+                        if A * B <= 0 or not 0.1 < B / A < 10 or (P.min(0) > Q.max(0)).any() or (Q.min(0) > P.max(0)).any():
                             continue
-
-                        offset = support - (Q @ E.T).max(axis=0)
-                        delta = float(np.median(offset))
-                        spread = float(np.median(np.abs(offset - delta)))
-
-                        if abs(delta) < 0.035:
+                        by = 2 * (abs(A) - abs(B)) / (long + far)       # every side moved in by this much
+                        if not 0.0035 * up < abs(by) < up:
                             continue
-
-                        if spread > max(0.04, 0.15 * abs(delta)):
+                        way = 1 if A > 0 else -1
+                        one, two = md.CrossSection([P[::way]]), md.CrossSection([Q[::way]])
+                        for _ in range(2):
+                            got = one.offset(-by, miter, 10.0)
+                            by += (got.area() - abs(B)) / max(around(Q), 1e-9)
+                        got = one.offset(-by, miter, 10.0)
+                        if (got - two).area() + (two - got).area() > max(0.01, 0.06 * abs(by)) * far:
                             continue
-
-                        angle = float(np.degrees(
-                            np.arctan2(delta, width - 2 * eps)
-                        ))
-
-                        if not 0.2 <= abs(angle) <= 30:
+                        angle = float(np.degrees(np.arctan2(by, up)))
+                        foot = one.offset(eps * np.tan(np.radians(angle)), miter, 10.0).to_polygons()
+                        loop = self.tool_loop(np.asarray(foot[0], float)) if len(foot) == 1 else None
+                        if loop is None or abs(angle) < 0.2:
                             continue
-
-                        # Move the sampled profile back to the true
-                        # starting station.
-                        import manifold3d as md
-
-                        profile = md.CrossSection([P]).offset(
-                            eps * np.tan(np.radians(angle)),
-                            md.JoinType.Miter,
-                            10.0
-                        )
-
-                        rings = profile.to_polygons()
-
-                        if len(rings) != 1:
-                            continue
-
-                        loop = self.tool_loop(
-                            np.asarray(rings[0], float)
-                        )
-
-                        if loop is None:
-                            continue
-
-                        values = [angle]
-                        preferred = round(angle * 2) / 2
-
-                        if abs(preferred - angle) < 0.12:
-                            values.insert(0, preferred)
-
-                        for draft in dict.fromkeys(values):
-                            if time.time() >= deadline or made >= most:
-                                break
-
-                            f = dict(
-                                type="extrude",
-                                plane=self.tool_plane(s, lo),
-                                loops=[loop],
-                                dir=1,
-                                distance=float(width),
-                                taper=float(draft),
-                                on_face=False
-                            )
-
-                            made += int(
-                                self.register_tool(f, deadline)
-                            )
-
+                        done.append((lo, hi, np.sign(A), c))
+                        near = round(angle * 2) / 2
+                        for draft in dict.fromkeys(([near] if abs(near - angle) < 0.12 else []) + [angle]):
+                            made += int(self.register_tool(dict(type="extrude", plane=self.tool_plane(s, lo), loops=[loop], dir=1, distance=hi - lo,
+                                                                taper=float(draft), on_face=False), deadline))
         return made
 
     def add_local_revolves(self, deadline, most=40):
@@ -991,14 +955,16 @@ class Tiles:
         away from rounded edges; every curve then follows the outline to a second height, and on to the faces themselves. So both
         sketches have the same curves in the same order, as a loft wants them."""
         from . import curves
-        made = 0
+        made, known = 0, {}
 
         def outline(b, h):
-            try:
-                rings = [np.asarray(p, float) for p in b.slice(h).simplify(0.02).to_polygons()]
-            except (ValueError, RuntimeError):
-                return None
-            return max(rings, key=area2, default=None)
+            if (id(b), h) not in known:
+                try:
+                    p = max((np.asarray(p, float) for p in b.slice(h).simplify(0.02).to_polygons()), key=area2, default=None)
+                    known[id(b), h] = p if p is None or area2(p) <= 0 else mended(p)
+                except (ValueError, RuntimeError):
+                    known[id(b), h] = None
+            return known[id(b), h]
 
         def follow(A, Q):
             """The curves of A moved until they lie on the outline Q"""
@@ -1093,25 +1059,32 @@ class Tiles:
         todo = []
         for s in self.sides:
             z, b = [float(h) for h in s.levels], self.local_solid(s)
+            # slices take time: a few between every two levels, and every span looks at those that lie in it
+            cuts = np.array([x + k * (y - x) for x, y in zip(z, z[1:]) for k in ((0.1, 0.3, 0.475, 0.65, 0.9) if y - x >= 1.5 else (0.5,))])
             for i in range(len(z)):
                 for j in range(i + 1, len(z)):
                     if z[j] - z[i] >= 1.5 and time.time() < deadline:
-                        p = outline(b, 0.5 * (z[i] + z[j]))
-                        todo.append(((z[j] - z[i]) * (area2(p) if p is not None else 0), z[j] - z[i], s, b, z[i], z[j]))
+                        at = [float(cuts[np.abs(cuts - z[i] - k * (z[j] - z[i])).argmin()]) for k in (0.1, 0.3, 0.475, 0.65, 0.9)]
+                        p = outline(b, at[2])
+                        todo.append(((z[j] - z[i]) * (area2(p) if p is not None else 0), z[j] - z[i], s, b, z[i], z[j], at))
         seen = []
-        for _, long, s, b, lo, hi in sorted(todo, key=lambda q: -q[0])[:30]:      # the main body first
+        for _, long, s, b, lo, hi, at in sorted(todo, key=lambda q: -q[0])[:150]:     # the main body first
             if time.time() >= deadline or made >= most:
                 break
             if any(q is s and lo > l - 1e-6 and hi < h + 1e-6 for q, l, h in seen):
                 continue
-            hs = [lo + k * long for k in (0.3, 0.475, 0.65)]
+            hs = at[1:4]
             P = [outline(b, h) for h in hs]
-            if any(p is None or len(p) < 3 or area2(p) < 4 for p in P):
+            if not hs[0] < hs[1] < hs[2] or any(p is None or len(p) < 3 or area2(p) < 4 for p in P):
                 continue
             box = [np.r_[p.min(axis=0), p.max(axis=0)] for p in P]
             grown = np.abs(box[2] - box[0]).max()
-            if not 0.1 < grown < 1.5 * long or np.abs(box[1] - (box[0] + box[2]) / 2).max() > 0.03 + 0.03 * grown:
+            if not 0.1 < grown < 1.5 * long or np.abs(box[1] - box[0] - (box[2] - box[0]) * (hs[1] - hs[0]) / (hs[2] - hs[0])).max() > 0.03 + 0.03 * grown:
                 continue                          # straight walls, or not even
+            even = np.polyfit(hs, [area2(p) for p in P], 2)
+            near = [(outline(b, h), np.polyval(even, h)) for h in (at[0], at[4])]
+            if any(p is None or abs(area2(p) - want) > 0.06 * area2(P[1]) for p, want in near):
+                continue                          # it ends sooner, and something else goes on from there
             try:
                 # drawn at a face, where the sketch was, unless its edge is rounded; between the faces there are only blends to see
                 h0, h1, A = hs[0], hs[2], None
@@ -1123,8 +1096,10 @@ class Tiles:
                     if A is not None:
                         h0, h1 = h, far
                         break
-                if A is None:
-                    A = curves.drawn(P[0], 1e-3, 0.06)
+                if A is None or len(A.ents) > 20:         # what else ends at that face leaves its marks there
+                    Q = curves.drawn(P[0], 1e-3, 0.06)
+                    if Q is not None and (A is None or len(Q.ents) < 0.8 * len(A.ents)):
+                        h0, h1, A = hs[0], hs[2], Q
                 if A is None or any(e["t"] not in ("line", "arc", "circle", "spline") for e in A.ents):
                     continue
                 B, ends = follow(A, P[0] if h1 == hs[0] else P[2]), []

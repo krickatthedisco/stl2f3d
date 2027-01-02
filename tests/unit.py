@@ -1715,6 +1715,69 @@ def test_steps_weighed_from_where_they_are():
     assert len(kept) < 12, len(kept)
 
 
+def test_the_sheet_without_what_is_on_it():
+    """A bent sheet with a ring, a block and holes on it: the sheet alone, smooth where they stood. A flat part of it is no detail"""
+    from stl2f3d import islands
+    of = lambda b: mesh.Mesh(np.asarray(b.to_mesh64().vert_properties)[:, :3], np.asarray(b.to_mesh64().tri_verts).astype(int))
+    tube = lambda r, h: md.Manifold.cylinder(h, r, r, 180)
+    sheet = (tube(60, 80) - tube(57, 90).translate([0, 0, -5])) ^ md.Manifold.cube([50, 70, 80]).translate([-25, 0, 0])
+    ring = (tube(9, 12) - tube(6, 14).translate([0, 0, 3])).rotate([90, 0, 0]).translate([0, 58, 40])
+    block = md.Manifold.cube([8, 12, 6]).translate([-18, 46, 8])
+    b = sheet + ring + block - tube(2, 30).rotate([90, 0, 0]).translate([14, 70, 66])
+    got, gone = islands.bare(of(b))
+    c = md.Manifold(md.Mesh64(vert_properties=got.V, tri_verts=got.F.astype(np.uint64)))
+    assert len(gone) >= 3 and abs(c.volume() - sheet.volume()) < 2e-3 * sheet.volume(), (len(gone), c.volume(), sheet.volume())
+    assert (c - sheet).volume() + (sheet - c).volume() < 2e-3 * sheet.volume()
+    assert islands.bare(of(sheet)) is None
+    # nothing that lies smoothly in the surface round it, and no hole that leads to the rest of the part
+    lump = md.Manifold.hull_points(np.vstack([np.asarray(md.Manifold.sphere(10, 64).to_mesh64().vert_properties)[:, :3] * [1, 1, 0.999], [[3, 3, 9.0]]]))
+    assert islands.bare(of(lump)) is None
+
+
+def test_details_come_back_as_steps():
+    """A bent sheet with a post, a stepped hole and a row of slots: lofted without them, and every one of them is there in the end"""
+    from stl2f3d import convert, islands, verify
+    of = lambda b: mesh.Mesh(np.asarray(b.to_mesh64().vert_properties)[:, :3], np.asarray(b.to_mesh64().tri_verts).astype(int))
+    tube = lambda r, h: md.Manifold.cylinder(h, r, r, 180)
+    sheet = (tube(60, 80) - tube(54, 90).translate([0, 0, -5])) ^ md.Manifold.cube([60, 70, 80]).translate([-30, 0, 0])
+    flat = lambda r, h, x, z, y: tube(r, h).rotate([90, 0, 0]).translate([x, y, z])
+    post = flat(4, 12, 0, 20, 56)
+    holes = flat(2, 30, 0, 60, 70) + flat(4, 12, 0, 60, 70)
+    slots = [md.Manifold.cube([3, 30, 10]).translate([x, 45, 36]) for x in (-15, -8, 8, 15)]
+    b = sheet + post - holes
+    for q in slots:
+        b = b - q
+    m = of(b)
+    convert.bare_of_details(m)
+    assert m.sheet is not None and len(m.details) >= 6, [(f["op"], f["lo"], f["hi"]) for f in m.details]
+    fs = islands.drawn(m.details, m, 1e-3)
+    assert min(len(f["loops"]) for f in fs if f["op"] == "cut") >= 1 and any(len(f["loops"]) == 4 for f in fs), [(f["op"], len(f["loops"])) for f in fs]
+    H = md.Manifold(md.Mesh64(vert_properties=m.sheet.V, tri_verts=m.sheet.F.astype(np.uint64)))
+    for f in fs:
+        H = verify.simulate([f], 1, start=[H])[0]
+    assert (H - b).volume() + (b - H).volume() < 0.004 * b.volume(), ((H - b).volume(), (b - H).volume())
+    rec, _, feats = convert.attempt(m, "x.stl", "mm", 31.0, 0.1, None, [], "shell", 3, None, lambda s: None)[:3]
+    kinds = [f["type"] for f in rec["features"]]
+    assert rec["deviation"]["within"] > 0.97 and len(kinds) < 16, (rec["deviation"]["within"], kinds)
+    assert len(islands.added(feats, m.details, m, 1e-3)) == len(feats)         # nothing of it is missing any more
+
+
+def test_a_hole_in_the_mirror_plane():
+    """Half of a hole is none: it is drilled after the Mirror, as one hole"""
+    from stl2f3d import convert, halves
+    box = lambda a, b: md.Manifold.cube([float(y - x) for x, y in zip(a, b)]).translate([float(x) for x in a])
+    hole = lambda x, y, r: md.Manifold.cylinder(20, r, r, 96).translate([x, y, -5])
+    b = box((0, 0, 0), (40, 30, 6)) + box((0, 0, 5), (6, 30, 20)) + box((34, 0, 5), (40, 30, 20)) - hole(11, 8, 1.5) - hole(29, 8, 1.5)
+    of = lambda b: mesh.Mesh(np.asarray(b.to_mesh64().vert_properties)[:, :3], np.asarray(b.to_mesh64().tri_verts).astype(int))
+    m = of(b - hole(20, 15, 4))
+    plane = halves.plane(m)
+    half = convert.attempt(halves.half(of(b), *plane), "x.stl", "mm", 31.0, 0.1, None, [], "first", 0, None, lambda s: None)
+    got = halves.whole(half, m, *plane, 0.1)
+    kinds = [f["type"] for f in got[0]["features"]]
+    assert kinds.index("mirror") < len(kinds) - 1 and got[0]["features"][-1]["type"] == "hole" and abs(got[0]["features"][-1]["diameter"] - 8) < 0.02, kinds
+    assert [f["id"] for f in got[0]["features"]] == list(range(len(kinds))) and got[0]["deviation"]["max"] < 0.1, got[0]["deviation"]
+
+
 def test_one_half_and_a_mirror():
     """A part that is the same on both sides of a plane, a tilted one too, is told as one half and a Mirror of it"""
     import json
