@@ -608,16 +608,64 @@ def fit_ellipse(P, err):
     return e
 
 
+class Cubic:
+    """The cubic through the points P at s, as scipy makes it (not-a-knot, natural for three points, or closed), but for a few dozen
+    points ten times as fast. Curves are drawn tens of thousands of times"""
+
+    def __init__(self, s, P, closed=False):
+        n, h = len(s), np.diff(s)
+        slope = np.diff(P, axis=0) / h[:, None]
+        if closed:                                # the last point is the first one again
+            n -= 1
+            i = np.arange(n)
+            A, b = np.zeros((n, n)), np.zeros((n, P.shape[1]))
+            A[i, i] = 2 * (h[i - 1] + h)
+            A[i, i - 1] += h
+            A[i, (i + 1) % n] += h[i - 1]
+            b[:] = 3 * (h[:, None] * slope[i - 1] + h[i - 1][:, None] * slope)
+        else:
+            i = np.arange(1, n - 1)
+            A, b = np.zeros((n, n)), np.zeros((n, P.shape[1]))
+            A[i, i] = 2 * (h[:-1] + h[1:])
+            A[i, i - 1] = h[1:]
+            A[i, i + 1] = h[:-1]
+            b[1:-1] = 3 * (h[1:, None] * slope[:-1] + h[:-1, None] * slope[1:])
+            if n > 3:
+                d, e = s[2] - s[0], s[-1] - s[-3]
+                A[0, :2], A[-1, -2:] = (h[1], d), (e, h[-2])
+                b[0] = ((h[0] + 2 * d) * h[1] * slope[0] + h[0] ** 2 * slope[1]) / d
+                b[-1] = (h[-1] ** 2 * slope[-2] + (2 * e + h[-1]) * h[-2] * slope[-1]) / e
+            else:
+                A[0, :2], A[-1, -2:] = (2 * h[0], h[0]), (h[-1], 2 * h[-1])
+                b[0], b[-1] = 3 * (P[1] - P[0]), 3 * (P[-1] - P[-2])
+        g = np.linalg.solve(A, b)
+        self.s, self.h, self.P, self.g, self.slope = s, h, P, np.vstack([g, g[:1]]) if closed else g, slope
+
+    def __call__(self, x):
+        k = np.clip(np.searchsorted(self.s, x, side="right") - 1, 0, len(self.h) - 1)
+        h, t = self.h[k][:, None], (x - self.s[k])[:, None]
+        a, b, m = self.g[k], self.g[k + 1], self.slope[k]
+        c = (a + b - 2 * m) / h
+        return self.P[k] + t * (a + t * ((m - a) / h - c + t * c / h))
+
+
+def cubic(s, P, closed=False):
+    """Cubic for a few points, scipy's own for many: there a full matrix no longer pays"""
+    if len(s) < (4 if closed else 3) or len(s) > 60:
+        from scipy.interpolate import CubicSpline
+        return CubicSpline(s, P, bc_type="periodic" if closed else "not-a-knot" if len(s) > 3 else "natural")
+    return Cubic(s, P, closed)
+
+
 def spline_curve(P, n=8, closed=False):
     """Smooth curve through fit points, as Fusion draws it: a cubic whose parameter grows
     with the square root of the point distance (measured on Fusion's own output)."""
-    from scipy.interpolate import CubicSpline
     if len(P) < 3:
         return P
     s = np.r_[0, np.cumsum(np.sqrt(np.maximum(np.hypot(*np.diff(P, axis=0).T), 1e-12)))]
     if closed:
         P = np.vstack([P[:-1], P[:1]])
-    c = CubicSpline(s, P, bc_type="periodic" if closed else "not-a-knot" if len(P) > 3 else "natural")
+    c = cubic(s, np.asarray(P, float), closed)
     u = np.unique(np.r_[s, np.linspace(0, s[-1], n * (len(P) - 1) + 1)])
     return c(u)
 

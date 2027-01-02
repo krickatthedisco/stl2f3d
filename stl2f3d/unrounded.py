@@ -77,15 +77,15 @@ def spots(run):
 
 def measure(run, m, tol, d=None):
     """What the mesh has along this edge -> (misfit, spread, kind, size, points, which of them are cut back,
-    look), or None if it is still sharp there. look(kind, size) gives the misfit of any other blend."""
+    look), or None if it is still sharp there. look(kind, size) gives the misfit of any other blend. d: how far its spots are
+    from the mesh and from which face, if that is known"""
     from .verify import closest
     P, L = run[0], length(run)
     X, e, n1, n2 = spots(run)
-    d = closest(X, m)[0] if d is None else d
+    d, face = closest(X, m) if d is None else d
     on = d > max(0.02, 3 * tol)
-    if on.mean() < 0.7:
+    if on.mean() < 0.7:                           # (the far side of a thin wall may be nearer than the blend)
         return None
-    face = closest(X, m)[1]                       # the far side of a thin wall may be nearer than the blend
     if ((m.N[face] * (n1 + n2)).sum(1) > 0)[on].mean() < 0.7:
         return None
     half = np.arccos(np.clip((n1 * n2).sum(1), -1, 1)) / 2                 # of the angle the normals turn
@@ -118,14 +118,15 @@ def measure(run, m, tol, d=None):
                 if got < 0.05:
                     return got, float(np.std(z[on]) / z0), kind, z0, X, on, look
                 on = every
-            grows = growing(X, z, on) if len(P) == 2 else None
+            # (half a millimetre of an edge between two facets of a loft says nothing about a radius of ten)
+            grows = growing(X, z, on) if len(P) == 2 and L > max(2.0, 1.5 * np.median(z[on])) else None
             if grows:                             # is it round all along, or does something else come closer and closer?
                 r = np.maximum(z, 1e-6)
                 t = r * np.tan(half)
                 miss = [np.abs(closest(X + w * (x * t)[:, None], m)[0] - (np.hypot(t - x * t, r) - r))[on] for w in sides for x in (0.35, 0.7)]
                 if np.percentile(np.concatenate(miss), 85) > 0.04 * np.max(r):
                     grows = None
-            if grows:
+            if grows and L > 1.5 * max(grows[3]):
                 return grows + (X, on, look)
         out.append((look(kind, z0) if uneven < 0.15 and (len(P) > 12 or z0 * np.tan(np.median(half)) < 0.6 * L) else 9.0, uneven, kind, z0))
     bad, spread, kind, z = min(out)
@@ -210,11 +211,18 @@ def measured(runs, m, tol, known, seconds=PATIENCE):
         most = 0.6 * float(np.ptp(m.V, axis=0).min()) + 0.1                  # no fillet or chamfer is larger
         D = closest(np.vstack([stations(runs[i], 3)[0] for i in new]), m)[0].reshape(-1, 3)
         stop = time.time() + seconds
-        for i, d in zip(new, D):
-            if (d > max(0.02, 3 * tol)).sum() < 2 or np.median(d) > most:
-                known[names[i]] = None
-            elif time.time() < stop:
-                known[names[i]] = measure(runs[i], m, tol)
+        off = (D > max(0.02, 3 * tol)).sum(1) >= 2
+        off &= np.median(D, axis=1) <= most
+        known.update((names[i], None) for i, k in zip(new, off) if not k)
+        new = [i for i, k in zip(new, off) if k]
+        for at in range(0, len(new), 500):        # most of these are sharp as well: many at a time are quick to see
+            some = new[at:at + 500]
+            X = [spots(runs[i])[0] for i in some]
+            d, face, *_ = closest(np.vstack(X), m)
+            last = np.cumsum([len(x) for x in X])
+            for i, a, b in zip(some, np.r_[0, last], last):
+                if time.time() < stop:
+                    known[names[i]] = measure(runs[i], m, tol, (d[a:b], face[a:b]))
     return [known.get(k) for k in names]
 
 

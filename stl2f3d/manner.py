@@ -272,13 +272,17 @@ def bare(feats, volume, solid, bodies=1):
     if bodies != 1 or any(f["type"] in ("shell", "copy") for f in feats) or sum(f.get("op") in ("new", "join") for f in feats) < 2:
         return feats
     used = {id(q) for f in feats for q in f.get("of") or ()}
+    drawn = lambda f: f["type"] == "extrude" and f.get("op") in ("new", "join") and not f.get("of") and id(f) not in used and "until" not in f and \
+        not f.get("taper") and len(f["loops"]) == 1 and len(f["loops"][0].ents) >= 6
+    if not any(map(drawn, feats)):
+        return feats
     try:
         body = [f for f in feats if f["type"] not in blends]
-        whole = simulate(body, 1)[0]
+        whole = simulate(body, 1, rough=True)[0]
         wrong = apart(whole, solid)
-        tool = {id(f): simulate([dict(f, op="new")], 1)[0] for f in body if f.get("op") in ("new", "join") and not f.get("of")}
+        tool = {id(f): simulate([dict(f, op="new")], 1, rough=True)[0] for f in body if f.get("op") in ("new", "join") and not f.get("of")}
         for i, f in enumerate(feats):
-            if f["type"] != "extrude" or id(f) not in tool or id(f) in used or "until" in f or f.get("taper") or len(f["loops"]) != 1 or len(f["loops"][0].ents) < 6:
+            if not drawn(f):
                 continue
             others = [q for q in feats if id(q) in tool and q is not f]
             rest = md.Manifold.batch_boolean([tool[id(q)] for q in others], md.OpType.Add)
@@ -309,7 +313,7 @@ def bare(feats, volume, solid, bodies=1):
             for q in new:
                 if q.get("of"):
                     q["of"] = [swap.get(id(x), x) for x in q["of"]]
-            H = simulate([q for q in new if q["type"] not in blends], 1)
+            H = simulate([q for q in new if q["type"] not in blends], 1, rough=True)
             if len(H) == 1 and apart(H[0], solid) <= wrong + 1e-3 * abs(volume) and len(H[0].decompose()) <= len(whole.decompose()):
                 return bare(new, volume, solid, bodies)
     except (ValueError, RuntimeError, KeyError, IndexError, AttributeError, TypeError):
@@ -511,16 +515,18 @@ def as_holes(feats, bodies=1, most=30.0):
     if bodies != 1 or not feats or any(f["type"] in ("shell", "copy") for f in feats):
         return feats
     used = {id(q) for f in feats for q in f.get("of") or ()}
+    round_ = lambda f: f["type"] == "extrude" and f.get("op") == "cut" and id(f) not in used and not f.get("of") and "until" not in f and \
+        not f.get("taper") and all(len(q.ents) == 1 and q.ents[0]["t"] == "circle" for q in f["loops"])
+    last = max((i for i, f in enumerate(feats) if round_(f)), default=-1)
     out, H = [], None
     try:
         whole = None
-        for f in feats:
-            if f["type"] in ("fillet", "chamfer", "thread"):
+        for i, f in enumerate(feats):
+            if i > last or f["type"] in ("fillet", "chamfer", "thread"):
                 out.append(f)
                 continue
             g = None
-            if H is not None and f["type"] == "extrude" and f.get("op") == "cut" and id(f) not in used and not f.get("of") and "until" not in f and \
-                    not f.get("taper") and all(len(q.ents) == 1 and q.ents[0]["t"] == "circle" for q in f["loops"]):
+            if H is not None and round_(f):
                 r = [float(q.ents[0]["r"]) for q in f["loops"]]
                 u, v, n, o = (np.asarray(f["plane"][k], float) for k in "uvno")
                 n, deep = n * float(f.get("dir", 1)), float(f["distance"])
@@ -546,9 +552,11 @@ def as_holes(feats, bodies=1, most=30.0):
                         for k in ("piece", "residual", "id"):
                             if k in f:
                                 g[k] = f[k]
-            G = simulate([g or f], 1, start=[H] if H is not None else None)[0] if not (f.get("of")) else simulate([q for q in out if q["type"] not in ("fillet", "chamfer", "thread")] + [f], 1)[0]
+            # (lofts only roughly: it is the same body on both sides of every comparison)
+            G = simulate([g or f], 1, start=[H] if H is not None else None, rough=True)[0] if not (f.get("of")) else \
+                simulate([q for q in out if q["type"] not in ("fillet", "chamfer", "thread")] + [f], 1, rough=True)[0]
             if g is not None:
-                whole = simulate([f], 1, start=[H])[0]
+                whole = simulate([f], 1, start=[H], rough=True)[0]
                 # a film of two hundredths over its wall and bottom: circles are drawn with more or fewer facets here and there
                 film = 0.02 * len(g["points"]) * np.pi * g["diameter"] * (g["depth"] + g["diameter"] / 4)
                 if (G - whole).volume() + (whole - G).volume() > film:
@@ -589,8 +597,9 @@ def in_order(feats, bodies=1):
     is_cut = [g[0]["type"] == "hole" or g[0].get("op") == "cut" for g in groups]
     if len(groups) < 2 or is_cut[0]:
         return feats
+    make = lambda fs, start=None: simulate(fs, 1, start=start, rough=True)[0]       # lofts only roughly: it is them before and after
     try:
-        whole = simulate(body, 1)[0]
+        whole = make(body)
         if whole.is_empty():
             return feats
         lo, hi = np.array(whole.bounding_box()).reshape(2, 3) - [[50.0], [-50.0]]
@@ -598,12 +607,12 @@ def in_order(feats, bodies=1):
 
         def tool(g, cut):
             if cut:
-                return block - simulate(g, 1, start=[block])[0]
+                return block - make(g, [block])
             new = {id(q): dict(q, op="new" if q is g[0] else q.get("op")) for q in g}
             for q in new.values():
                 if q.get("of"):
                     q["of"] = [new[id(x)] for x in q["of"]]
-            return simulate(list(new.values()), 1)[0]
+            return make(list(new.values()))
         tools = [tool(g, c) for g, c in zip(groups, is_cut)]
         order, skins = biggest_first(tools, is_cut, [drilled(g[0]) for g in groups], [bool(g[0].get("late")) for g in groups], whole)
         if order == list(range(len(groups))):
@@ -613,11 +622,11 @@ def in_order(feats, bodies=1):
             a, b = groups[order[0]][0], groups[0][0]
             far = md.Manifold.cube((1, 1, 1)).translate(tuple(hi + 50))
             for f in (a, b):                      # what is joined is drawn a hair larger than a first body, see verify.simulate
-                hair += abs(simulate([dict(f, op="join")], 1, start=[far])[0].volume() - 1 - simulate([dict(f, op="new")], 1)[0].volume())
+                hair += abs(make([dict(f, op="join")], [far]).volume() - 1 - make([dict(f, op="new")]).volume())
             swap = {id(a): dict(a, op="new"), id(b): dict(b, op="join")}
             out = [swap.get(id(f), f) for f in out]
             out = [dict(f, of=[swap.get(id(q), q) for q in f["of"]]) if any(id(q) in swap for q in f.get("of") or ()) else f for f in out]
-        now = simulate(out, 1)[0]
+        now = make(out)
         if (now - whole).volume() + (whole - now).volume() > 1e-5 * abs(whole.volume()) + 1e-3 + min(1.05 * skins, 3e-4 * abs(whole.volume())) + 1.05 * hair:
             return feats
     except (ValueError, RuntimeError, KeyError, IndexError, AttributeError, TypeError):

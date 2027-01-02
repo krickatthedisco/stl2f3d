@@ -214,7 +214,7 @@ points and near every corner. In the table and the summary:
 | Sweep, pipe | round pipe (as a Pipe feature), any section along lines, arcs or a free curve, and an edge profile led round an outline |
 | Twisted extrusion | yes, as a sweep with a twist angle |
 | Loft | two or more sections, blended the way Fusion does it; between two plain sketches where that is enough: a slot that becomes round, a square that becomes round, a flared foot; also for a hollow with one free-form side |
-| Hulls, ducts and housings | a skin and its hollows, each lofted through outlines whose corners run along smooth rails; also when one side is open, as in a boat hull with a cockpit |
+| Hulls, ducts and housings | a skin and its hollows, each lofted through outlines whose corners run along smooth rails; also when one side is open, as in a boat hull with a cockpit. A bent sheet, such as a body panel, is sliced across its walls, so that a few long lofts follow it (also new, and not yet tried in Fusion) |
 | Impellers, propellers, augers | a turned hub, with each blade lofted through sections on planes turned about the axis |
 | Holes and cuts that run into each other | an opening with a ragged mouth is cut in one go, whatever stands behind the wall |
 | Shell | yes |

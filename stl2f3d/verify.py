@@ -1,4 +1,5 @@
 """Closed-loop check: rebuild the recipe and measure it against the STL."""
+import hashlib
 import os
 import numpy as np
 from .mesh import Mesh
@@ -174,13 +175,86 @@ def plain_errors(make):
     return safe
 
 
+class Memory:
+    """Solids made before, by what they were made of: a history is rebuilt over and over with one step more or less, and a loft takes a
+    tenth of a second. The oldest are forgotten when there are too many triangles"""
+
+    def __init__(self, most=600000):
+        import collections
+        self.kept, self.most, self.size = collections.OrderedDict(), most, 0
+
+    def get(self, key, make):
+        if key in self.kept:
+            self.kept.move_to_end(key)
+            return self.kept[key]
+        t = make()
+        if t is not None:
+            self.size += t.num_tri()              # works it out now: once, and not in every solid it goes into
+            self.kept[key] = t
+            while self.size > self.most and len(self.kept) > 1:
+                self.size -= self.kept.popitem(last=False)[1].num_tri()
+        return t
+
+
+MADE = Memory()
+BODIES = Memory(1500000)                          # whole bodies: the same history is looked at again by one check after the other
+
+
+def written(x, out):
+    """All that a step says about its shape, as bytes: the same bytes, the same solid"""
+    if isinstance(x, np.ndarray):
+        out.append(x.tobytes())
+    elif isinstance(x, dict):
+        for k, v in x.items():
+            if k not in ("name", "body", "followed", "of", "edges"):
+                out.append(k.encode())
+                written(v, out)
+    elif isinstance(x, (list, tuple)):
+        out.append(b"[%d" % len(x))
+        for v in x:
+            written(v, out)
+    elif hasattr(x, "ents"):
+        written(x.ents, out)
+    else:
+        out.append(repr(x).encode())
+
+
 SIDE = np.uint64(1 << 29)                         # a triangle of a loft knows which curve of the outline it belongs to, see faces.walls
 DRAWN = 2048                                      # and one that stands on a spline of a sketch has this much more: one face, and no doubt about it
 
 
+def history(features):
+    """A key for what these steps make, one after the other"""
+    key = []
+
+    def add(f):
+        written(f, key)
+        key.append(b"<%d" % f.get("body", 0))
+        for q in f.get("of") or ():               # what a pattern or a mirror repeats
+            add(q)
+        key.append(b">")
+    for f in features:
+        add(f)
+    return hashlib.blake2b(b"|".join(key), digest_size=16).digest()
+
+
+def simulate(features, bodies, raw=False, start=None, rough=False):
+    """Mesh rebuild of everything except edge blends and thread grooves, see built(). A long history that was just made is not made again"""
+    if raw or start or bodies != 1 or len(features) < 4:
+        return built(features, bodies, raw, start, rough)
+    steps, got = [f for f in features if f["type"] not in ("fillet", "chamfer", "thread")], []
+
+    def make():
+        got.append(built(features, 1, rough=rough))
+        return got[0][0] if len(got[0]) == 1 else None
+    b = BODIES.get((rough, history(steps)), make)
+    return got[0] if got else [b]
+
+
 @plain_errors
-def simulate(features, bodies, raw=False, start=None):
+def built(features, bodies, raw=False, start=None, rough=False):
     """Mesh rebuild of everything except edge blends and thread grooves.
+    rough: lofts to a few hundredths only, with a tenth of the triangles. Enough to see which of many are any good.
     raw: use the original facet outlines, so unchanged walls cancel exactly in a difference.
     start: solids the bodies begin with, instead of nothing."""
     import manifold3d as md
@@ -297,21 +371,27 @@ def simulate(features, bodies, raw=False, start=None):
                 side += [1000 + flip] * len(T)
             return solid(Q.reshape(-1, 3), F, side)
         z = np.array([p["offset"] for p, _ in S])
-        M, side = in_step([q for _, q in S], off=0.004, slices=40 if len(S) > 2 else 2, sides=True)
+        M, side = in_step([q for _, q in S], off=None if rough else 0.004, slices=40 if len(S) > 2 else 2, sides=True)
         if M is None:
             raise ValueError("the sections of a loft do not go together")
         t = np.linspace(z[0], z[-1], 40 if len(S) > 2 else 2)
         Q = blend(z, M, t) if len(S) > 2 else M
+        if rough:
+            from .skins import coarse
+            k, w = coarse(Q, side, 0.02)
+            t, Q, M, side = t[k], Q[k][:, w], M[:, w], None if side is None else side[w]
         pl, k = f["plane"], M.shape[1]
         V = np.vstack([np.c_[q, np.full(k, h)] for q, h in zip(Q, t)]) @ np.array([pl["u"], pl["v"], pl["n"]], float)
-        F = [w for i in range(len(t) - 1) for j in range(k) for w in
-             ((i * k + j, i * k + (j + 1) % k, (i + 1) * k + (j + 1) % k), (i * k + j, (i + 1) * k + (j + 1) % k, (i + 1) * k + j))]
-        side = np.tile(np.repeat(side, 2), len(t) - 1).tolist() if side is not None else None
+        i, j = np.repeat(np.arange(len(t) - 1), k) * k, np.tile(np.arange(k), len(t) - 1)
+        on = (j + 1) % k
+        F = [np.stack([i + j, i + on, i + k + on, i + j, i + k + on, i + k + j], 1).reshape(-1, 3)]
+        side = [np.tile(np.repeat(side, 2), len(t) - 1)] if side is not None else None
         for i, flip in ((0, True), (len(t) - 1, False)):
-            T = np.asarray(md.triangulate([Q[i]])) + i * k
-            F += [tuple(w[::-1]) if flip else tuple(w) for w in T]
-            side = side and side + [1000 + flip] * len(T)
-        return solid(V, F, side)
+            T = np.asarray(md.triangulate([Q[i]])).reshape(-1, 3) + i * k
+            F.append(T[:, ::-1] if flip else T)
+            if side:
+                side.append(np.full(len(T), 1000 + flip))
+        return solid(V, np.vstack(F), np.concatenate(side) if side else None)
 
     def tube(C, r, frames, lean=None):
         k = segments(r, 40)
@@ -391,6 +471,13 @@ def simulate(features, bodies, raw=False, start=None):
         return md.Manifold(md.Mesh64(vert_properties=g.V, tri_verts=g.F.astype(np.uint64)))
 
     def tool(f):
+        if f["type"] == "extrude" and not any(e["t"] == "spline" for q in f["loops"] for e in q.ents) or raw:
+            return worked(f)                      # quicker to make than to look up
+        key = [b"rough" if rough else b""]
+        written(f, key)
+        return MADE.get(hashlib.blake2b(b"|".join(key), digest_size=16).digest(), lambda: worked(f))
+
+    def worked(f):
         k = f["type"]
         if k == "sweep" and "path_loops" in f:
             return around(f)
@@ -458,7 +545,8 @@ def simulate(features, bodies, raw=False, start=None):
             return ex
         if k == "loft":
             ex = None
-            if len(f["loops"]) == 1 and ("mids" in f or len(f["loops"][0].ents) != len(f["loops2"][0].ents)):
+            # (a side drawn as a spline is one face, and only there every triangle knows its side)
+            if len(f["loops"]) == 1 and ("mids" in f or len(f["loops"][0].ents) != len(f["loops2"][0].ents) or any(e["t"] == "spline" for e in f["loops"][0].ents)):
                 return blended(f)
             for p, q in zip(f["loops"], f["loops2"]):
                 P, Q = p.polygon(0.05), q.polygon(0.05)

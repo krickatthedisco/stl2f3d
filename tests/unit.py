@@ -1759,6 +1759,82 @@ def test_thin_wall_keeps_its_skin():
     kept = shells.weed(list(fs), tube, time.time() + 60, shells.Gauge(m, tube))
     assert sum(f["op"] == "join" for f in kept[0]) == 3 and shells.lumps(kept[1]) == 1
     assert sum(f["op"] == "join" for f in shells.weed(list(fs), tube, time.time() + 60)[0]) < 3          # by volume the middle would go
+    idle = ring(3, "cut", 70, 5)                  # a cut beside the part changes nothing, and is no step
+    assert len(shells.weed(fs + [idle], tube, time.time() + 60, shells.Gauge(m, tube))[0]) == len(kept[0])
+
+
+def test_fast_cubic_is_the_same():
+    """The quick spline is the one scipy makes, open, closed and through three points"""
+    from scipy.interpolate import CubicSpline
+    from stl2f3d.loops import Cubic, cubic
+    rng = np.random.default_rng(2)
+    for n in (3, 4, 5, 12, 40):
+        for closed in (False, True)[:1 + (n > 3)]:
+            s, P = np.r_[0, np.cumsum(rng.uniform(0.05, 2, n - 1))], rng.normal(size=(n, 2))
+            if closed:
+                P[-1] = P[0]
+            x = np.linspace(0, s[-1], 300)
+            want = CubicSpline(s, P, bc_type="periodic" if closed else "not-a-knot" if n > 3 else "natural")(x)
+            got = cubic(s, P, closed)
+            assert isinstance(got, Cubic) and np.abs(got(x) - want).max() < 1e-9 * max(1, np.abs(want).max()), (n, closed)
+
+
+def strip(y, bend=0.0, shift=0.0):
+    """A thin sheet, bent to an L, as a section of a loft at the height y"""
+    from stl2f3d.loops import Loop
+    t = np.linspace(0, 1, 9)
+    out = np.c_[40 * t, 14 * (1 - t) ** 2 + bend * t * (1 - t) + 0.02 * y]
+    inn = (out + [0.3, 1.2])[::-1]
+    out = out + shift * np.sin(9 * t)[:, None] * [0, 1]
+    q = Loop([dict(t="spline", a=out[0], b=out[-1], pts=out), dict(t="line", a=out[-1], b=inn[0]),
+              dict(t="spline", a=inn[0], b=inn[-1], pts=inn), dict(t="line", a=inn[-1], b=out[0])], None)
+    q.raw = q.polygon(0.05)
+    return q
+
+
+def sheet(y0, y1, op, first, last):
+    """A loft between two such sections"""
+    pl = lambda y: dict(u=[1, 0, 0], v=[0, 0, 1], n=[0, -1, 0], o=[0, -y, 0], offset=float(y))
+    return dict(type="loft", op=op, body=0, plane=pl(y0), loops=[first], plane2=pl(y1), loops2=[last], dir=1, distance=float(y1 - y0))
+
+
+def test_lofts_that_meet_share_their_outline():
+    """Two lofts, one after the other, each right to a few hundredths: no slivers where they meet"""
+    from stl2f3d import faces, hand, shells, verify
+
+    def count(fs):
+        b = verify.simulate([dict(f, op="join" if k else "new") for k, f in enumerate(fs)], 1)[0]
+        A, real = faces.sized(hand.mesh(b), b)
+        return len(A[real]), len(A)
+    f, g = sheet(0, 20, "join", strip(0), strip(20, 3)), sheet(20 - shells.LAP, 50, "join", strip(20, 3, 0.05), strip(50, 8))
+    before, after = count([f, g]), count([x for _, x in shells.Stack.handed([(0, dict(f)), (0, dict(g))])])
+    assert after == (6, 6) and before[1] > 6, (before, after)
+
+
+def test_rough_is_right_enough():
+    """A rough loft has far fewer triangles, and runs beside the fine one by a few hundredths at most; what was made once is not made again"""
+    from stl2f3d import verify
+    f = dict(sheet(0, 50, "new", strip(0), strip(50, 8)), mids=[dict(plane=sheet(25, 50, "new", strip(0), strip(0))["plane"], loops=[strip(25, 9)])])
+    fine, rough = verify.simulate([f], 1)[0], verify.simulate([f], 1, rough=True)[0]
+    assert rough.num_tri() < 0.3 * fine.num_tri(), (rough.num_tri(), fine.num_tri())
+    assert ((fine - rough).volume() + (rough - fine).volume()) / fine.surface_area() < 0.01
+    key = len(verify.MADE.kept)
+    verify.simulate([dict(f, name="another name")], 1)
+    assert len(verify.MADE.kept) == key
+    verify.simulate([dict(f, distance=49.0, loops2=[strip(50, 7)])], 1)
+    assert len(verify.MADE.kept) == key + 1
+
+
+def test_sliced_along_its_walls():
+    """A bent sheet is one loft across its bend, whatever the block looks like that it fits into"""
+    from stl2f3d import shells, verify
+    f = dict(sheet(0, 60, "new", strip(0), strip(60, 8)), mids=[dict(plane=sheet(30, 50, "new", strip(0), strip(0))["plane"], loops=[strip(30, 6)])])
+    b = verify.simulate([f], 1)[0]
+    g = b.to_mesh64()
+    m = mesh.Mesh(np.asarray(g.vert_properties)[:, :3], np.asarray(g.tri_verts).astype(int))
+    found = []
+    ds = shells.along_first(b, list(np.eye(3)), time.time() + 60, 0.0, shells.Gauge(m, b), found)
+    assert abs(ds[0][1]) > 0.999 and len(found[0]) == 1, (ds[0], [len(q) for q in found])
 
 
 if __name__ == "__main__":

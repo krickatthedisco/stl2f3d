@@ -15,6 +15,9 @@ def spread(P):
 
 def gap(X, P):
     """Distance of the points X from the closed outline P."""
+    if len(X) * len(P) > 4e6:                     # a gigabyte at once is more than there may be
+        k = max(1, int(4e6 // len(P)))
+        return np.concatenate([gap(X[i:i + k], P) for i in range(0, len(X), k)])
     d = np.roll(P, -1, 0) - P
     w = X[:, None] - P[None]
     t = np.clip((w * d[None]).sum(2) / np.maximum((d * d).sum(1), 1e-18), 0, 1)
@@ -394,6 +397,38 @@ def needed(P, off, slices):
     return at[:-1]
 
 
+def sparse(P, off):
+    """Which points of these curves, the same ones of all of them, are enough for them to stay this close. P: curve x point x 2"""
+    keep, stack = {0, P.shape[1] - 1}, [(0, P.shape[1] - 1)]
+    while stack:
+        a, b = stack.pop()
+        if b - a < 2:
+            continue
+        w = ((np.arange(a + 1, b) - a) / (b - a))[None, :, None]
+        e = ((P[:, a:a + 1] * (1 - w) + P[:, b:b + 1] * w - P[:, a + 1:b]) ** 2).sum(2).max(0)
+        k = int(e.argmax())
+        if e[k] > off * off:
+            keep.add(a + 1 + k)
+            stack += [(a, a + 1 + k), (a + 1 + k, b)]
+    return np.array(sorted(keep))
+
+
+def coarse(Q, side, off):
+    """As few of the outlines Q of a loft, and as few points on each, as keep it this close -> (outlines, points). They lie closer together
+    where it bends, which is no way to draw it: its faces could not be counted any more"""
+    rows = sparse(Q.transpose(1, 0, 2), off)
+    R, n = np.concatenate([Q[rows], Q[rows][:, :1]], 1), Q.shape[1]
+    ends = np.r_[0, np.nonzero(np.diff(side))[0] + 1, n] if side is not None else np.r_[0, n // 3, 2 * n // 3, n]
+    at = np.unique(np.concatenate([a + sparse(R[:, a:b + 1], off) for a, b in zip(ends, ends[1:])]))
+    while True:                                   # a strip that turns on its way up is warped: no two triangles lie on it
+        d = R[:, at[1:]] - R[:, at[:-1]]
+        sag = np.hypot(*(d[1:] - d[:-1]).transpose(2, 0, 1)).max(0) / 4
+        more = (sag > off) & (np.diff(at) > 1)
+        if not more.any():
+            return rows, at[:-1]
+        at = np.sort(np.r_[at, (at[1:] + at[:-1])[more] // 2])
+
+
 def in_step(loops, per=24, off=None, slices=40, sides=False):
     """The same number of points on every outline, matched the way a loft matches them: corner to
     corner where the outlines are built alike, else by direction from the centre. off: no more of them than it takes to stay this
@@ -545,10 +580,11 @@ def blend(Z, M, zs):
         raise ValueError("two sections of a loft in one place")
     k = np.r_[0, np.cumsum(d)]
     fine = np.linspace(0, k[-1], 2001)
-    h = CubicSpline(k, Z)(fine)
+    along = lambda s, Y, x: CubicSpline(s, Y)(x) if len(s) < 4 else L2.cubic(s, Y.reshape(len(s), -1))(x).reshape(len(x), *Y.shape[1:])
+    h = along(k, Z, fine)
     if (np.diff(h) <= 0).any():
-        return CubicSpline(Z, M, axis=0)(zs)
-    return CubicSpline(k, M, axis=0)(np.interp(zs, h, fine))
+        return along(Z, M, np.asarray(zs, float))
+    return along(k, M, np.interp(zs, h, fine))
 
 
 def loft_sections(p, C, zs, z0, z1, plane, make_loop, cut=None, tips=None, close=None):

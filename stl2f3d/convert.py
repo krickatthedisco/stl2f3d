@@ -1109,13 +1109,14 @@ def _history(m, path, unit_name, max_angle, limit, R, warnings, log, budget, hin
             # stays with it is likely the right one. Behind them those that always find something, and take their time
             ways = [("relief", 0), ("blades", 0), ("rods", 0), ("hull", 0), ("hand", 3), ("hand", 4),
                     ("puzzle", 0), ("first", 0), ("hand", 0), ("puzzle", 1), ("wing", 0), ("puzzle", 5), ("hull", 1), ("=puzzle", 0), ("hand", 1),
-                    ("shell", 5), ("wing", 2), ("=first", 0), ("=hand", 0), ("hand", 2), ("=hand", 1), ("=story", 0), ("shell", 0)] + [("!first", 0)] * (len(m.F) > THIN)
+                    ("shell", 5), ("shell", 3), ("wing", 2), ("=first", 0), ("=hand", 0), ("hand", 2), ("=hand", 1), ("=story", 0), ("shell", 0)] + [("!first", 0)] * (len(m.F) > THIN)
             if free_form(m) > 0.3:                # mostly skin: sketches of it only come close, lofts are likely the answer
-                lofts = [("shell", 8), ("shell", 5), ("wing", 0), ("shell", 14), ("shell", 0), ("wing", 2)]
+                # a skin with a hollow, walls as they are, and a Shell: which of them it is only shows once they are made
+                lofts = [("shell", 5), ("shell", 3), ("shell", 8), ("wing", 0), ("shell", 9), ("shell", 14), ("shell", 0), ("wing", 2)]
                 ways = ways[:4] + lofts[:3] + [("puzzle", 0), ("hand", 0)] + lofts[3:] + ways[4:]
             ways = list(dict.fromkeys(ways))
             # a part with a few faces is soon told as it is: halves of it only take the time of the exact ways
-            hard = bool(m.mirror) and faces.of_part(m.ready[2] if hasattr(m, "ready") else m) > 40
+            hard = bool(m.mirror) and faces.of_part(m.ready[2] if hasattr(m, "ready") else m) > (24 if free_form(m) > 0.3 else 40)
             ways = [w for w in (both_sides(ways, "hull" if free_form(m) > 0.3 else "first") if hard else ways) if w not in tried and w not in settled]
             tried |= set(ways)
             both = [(rate(r[0], limit), k, r) for k, r in enumerate(search(args, ways, left((0.66 if len(m.F) > THIN else 0.6) * budget), settled)) if r is not None]
@@ -1188,7 +1189,7 @@ def _history(m, path, unit_name, max_angle, limit, R, warnings, log, budget, hin
         steps = [("puzzle", 0), ("=puzzle", 0), ("puzzle", 1), ("puzzle", 5), ("hand", 4), ("hand", 0), ("=first", 0), ("=hand", 0), ("hand", 1), ("hand", 2), ("hand", 3), ("=hand", 1), ("=hand", 2)]
         rest, more = more, steps + more           # step by step, as a person would
         if far:                                   # also without its roundings; what helps most often goes first
-            skins = [("wing", 0), ("wing", 2), ("rods", 0), ("blades", 0), ("shell", 5), ("shell", 14), ("shell", 0), ("shell", 9)]
+            skins = [("wing", 0), ("wing", 2), ("rods", 0), ("blades", 0), ("shell", 5), ("shell", 3), ("shell", 14), ("shell", 9), ("shell", 0)]
             more = [("=story", 0), ("divide" + soft, 0), ("=first", 0)] + skins + [("=divide", 0), ("story", 0), ("first" + soft, 1), ("=story", 1), ("==story", 0),
                     ("story", 1), ("==first", 0), ("repair" + soft, 0), ("==divide", 0), ("=story", 2)] + rest
             more = steps + [("=divide", 0)] + more
@@ -1650,6 +1651,7 @@ def one_half(m, path, unit_name, max_angle, limit, R, warnings, mode, pick, tell
     full = copy.copy(m)
     full.pool, full.mirror = (), None
     g = prepared(g, limit)
+    g.halved = True                               # its faces are counted once it is whole again, see halves.whole
     g.pool, g.end = tuple(halves.single(fs) for fs in getattr(m, "pool", ()) if halves.doubled(fs)), getattr(m, "end", 9e99)
     if hasattr(full, "ready"):                    # measured against the file as it is
         full.faces = full.__dict__.pop("ready")[0].faces
@@ -1689,7 +1691,7 @@ def attempt(m, path, unit_name, max_angle, limit, R, warnings, mode, pick, tell,
 
 def _attempt(m, path, unit_name, max_angle, limit, R, warnings, mode, pick, tell, log, graph=None):
     """One complete history. tell: how to look for a better way of telling it (see retell.py)."""
-    warnings, upto, pool, end = list(warnings), None, getattr(m, "pool", ()), getattr(m, "end", 9e99)
+    warnings, upto, pool, end, halved = list(warnings), None, getattr(m, "pool", ()), getattr(m, "end", 9e99), getattr(m, "halved", False)
     if mode != "more":                            # the steps of a half say nothing about the other one
         pool = tuple(fs for fs in pool if not halves.doubled(fs))
     if pool:                                      # it must not travel back with the answer
@@ -1833,7 +1835,7 @@ def _attempt(m, path, unit_name, max_angle, limit, R, warnings, mode, pick, tell
             out["features"] = seats(out["features"], m)
             out["features"] = extend_slopes(out["features"], m)
             bridge_rims(out["features"], m)
-        if dev and N is not None and r.bodies == 1:
+        if dev and N is not None and r.bodies == 1 and not halved:
             out["faces"] = faces.shape(exact, N, whole, feats)
             out["deviation"] = dict(dev, absurd=absurd(out))
         out["cost"], out["slivers"] = round(float(retell.cost(feats, m.volume)), 1), sum(retell.sliver(f, m.volume) for f in feats)

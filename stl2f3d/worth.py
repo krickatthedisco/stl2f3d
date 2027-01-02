@@ -20,8 +20,8 @@ def earned(feats, m, until, near=0.1, n=900, log=lambda *a: None):
 
     def judge(fs, k=0):
         """With the first k steps as they are: the body they make is known already"""
-        try:
-            H = (simulate(fs[k:], 1, start=[before[k]]) if k and k < len(before) else simulate(fs, 1))[0]
+        try:                                      # (lofts only roughly: as many faces and films, in half the time)
+            H = (simulate(fs[k:], 1, start=[before[k]], rough=True) if k and k < len(before) else simulate(fs, 1, rough=True))[0]
         except (ValueError, RuntimeError, IndexError, KeyError):
             return None
         if H.is_empty():
@@ -42,7 +42,7 @@ def earned(feats, m, until, near=0.1, n=900, log=lambda *a: None):
             return                                # that one looks at the steps before it
         try:
             for f in fs[len(before) - 1:-1]:
-                before.append(simulate([f], 1, start=before[-1:] if before[-1] is not None else None)[0])
+                before.append(simulate([f], 1, start=before[-1:] if before[-1] is not None else None, rough=True)[0])
         except (ValueError, RuntimeError, IndexError, KeyError):
             pass
     before = [None]

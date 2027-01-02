@@ -6,13 +6,13 @@ corners give the sections of a loft; the hollow is a second loft; what sticks ou
 import time
 import numpy as np
 from . import air, hollow, skins
-from .loops import Loop
+from .loops import Loop, cubic, spline_curve
 from .mesh import area2, frame
 from .retell import Teller, parts, shadow
 
 trace = lambda *a: None
 TAUT = "taut"
-LAP = 0.01                                        # mm by which neighbouring lofts overlap, else a film is left between them
+LAP = 0.002                                       # mm by which neighbouring lofts overlap, else a film is left between them
 
 
 def straight(P, err):
@@ -351,30 +351,49 @@ def settled(q):
     return q
 
 
+def beside(q, u, e):
+    """Where on the pieces e, which begin at u, the points q are nearest: (how far along them, distance squared)"""
+    w = q - u
+    f = np.clip((w[..., 0] * e[..., 0] + w[..., 1] * e[..., 1]) / np.maximum(e[..., 0] ** 2 + e[..., 1] ** 2, 1e-18), 0, 1)
+    return f, (w[..., 0] - f * e[..., 0]) ** 2 + (w[..., 1] - f * e[..., 1]) ** 2
+
+
+NEAR = np.arange(-12, 13)
+
+
 def fitted(q, at, turns=3):
     """The points of a spline that runs as close to all of q as it can, instead of exactly through a few of them and past the others
     -> (points, largest distance)"""
-    from scipy.interpolate import CubicSpline
     q, at = np.asarray(q, float), np.asarray(at)
     P, n = q[at].copy(), len(q)
     along = np.r_[0, np.cumsum(np.hypot(*np.diff(q, axis=0).T))]
     off = 9e9
     for turn in range(turns + 1):
         s = np.r_[0, np.cumsum(np.sqrt(np.maximum(np.hypot(*np.diff(P, axis=0).T), 1e-12)))]          # as in loops.spline_curve
+        C = cubic(s, np.eye(len(at)))             # how much each of the points counts
         if turn == 0:
             x = np.interp(along, along[at], s)
         else:                                     # where on the curve each of them is nearest
             t = np.linspace(0, s[-1], 16 * len(at))
-            C = CubicSpline(s, P, bc_type="not-a-knot" if len(P) > 3 else "natural")(t)
-            u, e = C[:-1], np.diff(C, axis=0)
-            f = np.clip(((q[:, None] - u) * e).sum(2) / np.maximum((e * e).sum(1), 1e-18), 0, 1)
-            D = np.hypot(*(u + f[..., None] * e - q[:, None]).transpose(2, 0, 1))
-            k = D.argmin(1)
-            off = float(D.min(1).max())
+            u = C(t) @ P
+            e = np.diff(u, axis=0)
+            # not far from where it was: a dozen pieces to either side do, unless the nearest is the last of those
+            k0 = np.clip(np.searchsorted(t, x * (s[-1] / last)) - 1, 0, len(e) - 1)
+            K = np.clip(k0[:, None] + NEAR, 0, len(e) - 1)
+            f, D = beside(q[:, None], u[K], e[K])
+            w = D.argmin(1)
+            far = np.nonzero(((w == 0) | (w == len(NEAR) - 1)) & (K[:, 0] > 0) & (K[:, -1] < len(e) - 1))[0]
+            i = np.arange(n)
+            k, f, D = K[i, w], f[i, w], D[i, w]
+            if len(far):
+                g, d = beside(q[far][:, None], u[:-1], e)
+                k[far], i = d.argmin(1), np.arange(len(far))
+                f[far], D[far] = g[i, k[far]], d[i, k[far]]
+            off = float(np.sqrt(D.max()))
             if turn == turns or off < 1e-3:
                 break
-            x = np.maximum.accumulate(t[k] + f[np.arange(n), k] * (t[k + 1] - t[k]))
-        B = CubicSpline(s, np.eye(len(at)), bc_type="not-a-knot" if len(P) > 3 else "natural")(x)
+            x = np.maximum.accumulate(t[k] + f * (t[k + 1] - t[k]))
+        last, B = s[-1], C(x)
         rest = q - B[:, [0, -1]] @ P[[0, -1]]     # the ends stay: there the next side begins
         P[1:-1] = np.linalg.lstsq(B[:, 1:-1], rest, rcond=None)[0]
     return P, off
@@ -680,6 +699,58 @@ def opened(p, skin, by):
     return q
 
 
+def met(P, Q, reach=0.06):
+    """The outline Q, led along P wherever it runs next to it anyway. Each of two lofts that follow one another is right to a few
+    hundredths; told apart by that little, they leave slivers all round where they meet"""
+    dense = []
+    for e in P.ents:
+        if e["t"] == "line":
+            dense.append(np.array([e["a"]]))
+        elif e["t"] == "spline" and not e.get("closed"):
+            p = np.asarray(e["pts"], float)
+            dense.append(spline_curve(p, 40)[:-1])
+        else:
+            return Q
+    dense, rims = np.vstack(dense), np.array([e["a"] for e in P.ents])
+    d = np.roll(dense, -1, 0) - dense
+
+    def onto(X):
+        """Where on P these points would lie, and how far off that is"""
+        X = np.atleast_2d(np.asarray(X, float))
+        f, far = beside(X[:, None], dense[None], d[None])
+        k, i = far.argmin(1), np.arange(len(X))
+        return dense[k] + f[i, k][:, None] * d[k], np.sqrt(far[i, k])
+
+    def corner(x):
+        near = np.hypot(*(rims - x).T)
+        if near.min() < 1.5 * reach:
+            return rims[near.argmin()].copy()
+        y, off = onto(x)
+        return y[0] if off[0] < reach else None
+    if any(e["t"] not in ("line", "spline") or e.get("closed") for e in Q.ents):
+        return Q
+    ends = [corner(e["a"]) for e in Q.ents]
+    ents, n = [], len(Q.ents)
+    for i, e in enumerate(Q.ents):
+        a, b = ends[i], ends[(i + 1) % n]
+        e = dict(e, a=e["a"] if a is None else a, b=e["b"] if b is None else b)
+        if np.hypot(*(e["b"] - e["a"])) < 1e-3:   # two corners became one
+            return Q
+        if e["t"] == "spline":
+            p = np.array(e["pts"], float)
+            y, off = onto(p[1:-1]) if len(p) > 2 else (p[1:-1], np.zeros(0))
+            on = off < reach
+            p[1:-1][on] = y[on]
+            e["pts"] = np.vstack([e["a"], p[1:-1], e["b"]])
+        ents.append(e)
+    out = Loop(ents, None)
+    if hasattr(Q, "step"):
+        y, off = onto(Q.step)
+        out.step = np.where((off < reach)[:, None], y, Q.step)
+    out.raw = out.step if hasattr(Q, "step") else out.polygon(0.05)
+    return out
+
+
 class Stack:
     """A solid cut into slices along a. Every ring of every slice (outer skin, groove, hollow...) is followed
     through the heights where it exists; each becomes one loft."""
@@ -877,6 +948,20 @@ class Stack:
                     break
         return out
 
+    @staticmethod
+    def handed(out):
+        """Where one loft goes on from another, both have the same outline there, as far as it is the same: that of the plainer one"""
+        fs = [f for _, f in out if f["type"] == "loft"]
+        for f in fs:
+            for g in fs:
+                if g is not f and g["op"] == f["op"] and abs(g["plane"]["offset"] - f["plane2"]["offset"]) < 2 * LAP:
+                    P, Q = f["loops2"][0], g["loops"][0]
+                    if len(P.ents) <= len(Q.ents):
+                        g["loops"] = [met(P, Q)]
+                    else:
+                        f["loops2"] = [met(Q, P)]
+        return out
+
     def joined(self, f, g, close):
         """Two lofts of one ring, one after the other, as one that goes through both, where their corners carry on -> (feature, off)
         or None. They were told apart where two corners come too close to be seen as two, or where a faint one ends."""
@@ -893,6 +978,12 @@ class Stack:
                 return None
         got = fit(S, plane, f[0]["op"], z0, z1, min(close, 0.05), parts=(len(A), len(B)))       # more sections make no more faces
         if got is None or got[1] > max(0.15, close, 1.2 * f[1], 1.2 * g[1]):
+            return None
+        # one that was good must not be spoilt by a short one that was not
+        W = [(got[0]["plane"], got[0]["loops"])] + [(w["plane"], w["loops"]) for w in got[0].get("mids", [])] + [(got[0]["plane2"], got[0]["loops2"])]
+        told = skins.blend([w["offset"] for w, _ in W], [w[0].step for _, w in W], np.array([z for z, _ in S], float))
+        e = skins.drift(told, np.array([q.step for _, q in S]), share=90)
+        if any(np.percentile(e[k], 85) > max(0.15, close, 1.2 * off) for k, off in ((slice(len(A)), f[1]), (slice(len(A), None), g[1]))):
             return None
         # those it replaces may be far off themselves, and how far says little then: how much lies between it and the slices does
         old, new = [self.beside(q[0], X) for q, X in ((f, A), (g, B))], self.beside(got[0], A + B)
@@ -948,7 +1039,8 @@ class Stack:
     def united(self, out, close, until):
         """Where one loft can take the place of several that follow one another, it does; also of two with something short between
         them that hardly differs: what is cut in there comes later. out: [(slices, feature, off)]"""
-        low, high = (lambda f: f["plane"]["offset"]), (lambda f: f["plane2"]["offset"])
+        low, high, not_ = (lambda f: f["plane"]["offset"]), (lambda f: f["plane2"]["offset"]), set()
+        gone_ = []
         for over in (False, True):
             again = True
             while again and time.time() < until:
@@ -960,10 +1052,12 @@ class Stack:
                     if gap < -3 * LAP or gap > (0.3 * (high(g) - low(f)) if over else max(2.0, 0.025 * (self.hi - self.lo))) or time.time() > until:
                         continue
                     mid = [h for h in out if h[1]["op"] == f["op"] and low(h[1]) > high(f) - 3 * LAP and high(h[1]) < low(g) + 3 * LAP] if over else []
-                    if over and sum(h[1]["distance"] for h in mid) < 0.9 * gap:
+                    if over and sum(h[1]["distance"] for h in mid) < 0.9 * gap or (id(f), id(g)) in not_:
                         continue
                     one = self.joined((f, a), (g, b), close)
                     if not one:
+                        not_.add((id(f), id(g)))
+                        gone_.extend((f, g))      # kept, so that no other one gets the same number
                         continue
                     mid = [h for h in mid if self.alike(one[0], h[1])]
                     if over and sum(h[1]["distance"] for h in mid) < 0.9 * gap:
@@ -1028,7 +1122,7 @@ class Stack:
             f.pop("followed", None)
             trace("    ring", f["op"], "corners", len(f["loops"][0].ents), "z %.2f..%.2f" % (f["plane"]["offset"], f["plane2"]["offset"]), "sections", 2 + len(f.get("mids", [])), "off", round(off, 3))
         out = [(at, f) for at, f, _ in out]
-        return self.nested(self.bridge(out))
+        return self.nested(self.handed(self.bridge(out)))
 
     @staticmethod
     def nested(out):
@@ -1174,24 +1268,86 @@ class Gauge:
         return self.volume * float(1 - np.mean([(a < t).mean() + (b < t).mean() for t in (0.1, 0.5, 2.0)]) / 2)
 
 
+class Sieve:
+    """What Gauge says, for many choices out of the same bars, a thousand times as fast. Beside every point of the part, and on both sides
+    of every bar's own skin, it is known once and for all in which bars the place lies; joins and cuts are then mere ands and ors"""
+    STEPS = np.array([-2.0, -1.0, -0.5, -0.25, -0.1, 0.1, 0.25, 0.5, 1.0, 2.0])
+
+    def __init__(self, gauge, bars, each=300):
+        from .hand import mesh
+        from .verify import closest, sample
+        g, rng = gauge, np.random.default_rng(4)
+        _, f = sample(g.m, g.n, np.random.default_rng(3))
+        self.volume, self.n, self.k = g.volume, len(g.P), len(self.STEPS)
+        X, W, D = [(g.P[:, None] + self.STEPS[None, :, None] * g.m.N[f][:, None]).reshape(-1, 3)], [], []
+        skin = [q.surface_area() for _, q in bars]
+        for (_, q), a in zip(bars, skin):
+            M = mesh(q)
+            k = int(np.clip(each * len(bars) * a / sum(skin), 60, 3 * each))
+            Q, f = sample(M, k, rng)
+            X.append(np.stack([Q - 0.02 * M.N[f], Q + 0.02 * M.N[f]], 1).reshape(-1, 3))
+            W.append(np.full(len(Q), a / len(Q)))
+            D.append(closest(Q, g.m, 2.5)[0])
+        X = np.ascontiguousarray(np.vstack(X))
+        self.w, D = np.concatenate(W), np.concatenate(D)
+        self.near = np.array([D < t for t in (0.1, 0.5, 2.0)], float) * self.w
+        self.within = [np.asarray(q.winding_number(X)) != 0 for _, q in bars]
+        self.cut = [f["op"] != "join" for f, _ in bars]
+        self.own = np.repeat(np.arange(len(bars)), [len(w) for w in W])
+
+    def solid(self, chosen):
+        """Which of the places lie in the solid these bars make, one after the other"""
+        H = np.zeros(len(self.within[0]), bool)
+        for i in chosen:
+            if self.cut[i]:
+                H &= ~self.within[i]
+            else:
+                H |= self.within[i]
+        return H
+
+    def miss(self, chosen):
+        H = self.solid(chosen)
+        part, own = H[:self.n * self.k].reshape(self.n, self.k), H[self.n * self.k:].reshape(-1, 2)
+        ends = part[:, :-1] & ~part[:, 1:]        # the skin lies between these two, with the solid on the right side of it
+        mid = self.k // 2 - 1
+        there = [ends[:, mid], ends[:, mid - 2:mid + 3].any(1), ends.any(1)]
+        skin = own[:, 0] != own[:, 1]             # the skin of a cut has the solid outside
+        full = float(self.w[skin].sum())
+        if not full:
+            return 9e99
+        return self.volume * float(1 - np.mean([t.mean() + n[skin].sum() / full for t, n in zip(there, self.near)]) / 2)
+
+
+    def idle(self, chosen):
+        """Those that change nothing: no place at all is in or out because of them"""
+        H = self.solid(chosen)
+        return [i for i in chosen[1:] if (self.solid([j for j in chosen if j != i]) == H).all()]
+
+
 def lumps(b, least=1e-3):
     """Of how many pieces a solid consists, leaving out crumbs"""
     v = np.array([q.volume() for q in b.decompose()]) if not b.is_empty() else np.zeros(0)
     return int((v > least * v.sum()).sum())
 
 
-def weed(feats, b, until, gauge=None):
-    """Leave out every loft without which the rest comes closer to the solid b -> (lofts, solid, how much is missed). By the volume, if
-    there is no gauge"""
+def solids(feats):
+    """[(step, its solid)], without those that make none"""
     from .verify import simulate
     bars = []
     for f in feats:
         try:
-            q = simulate([dict(f, op="new")], 1)[0]
-            bars.append((f, None if q.is_empty() else q))
+            q = simulate([dict(f, op="new")], 1, rough=True)[0]
+            if not q.is_empty():
+                bars.append((f, q))
         except (ValueError, RuntimeError, IndexError):
-            bars.append((f, None))
-    bars = [(f, q) for f, q in bars if q is not None]
+            pass
+    return bars
+
+
+def weed(feats, b, until, gauge=None, others=()):
+    """Leave out every loft without which the rest comes closer to the solid b -> (lofts, solid, how much is missed). By the volume, if
+    there is no gauge. others: what else was found, slicing the part in other directions: lists of lofts, each a history of its own"""
+    bars = solids(feats)
     while bars and bars[0][0]["op"] != "join":
         bars.pop(0)
 
@@ -1202,6 +1358,14 @@ def weed(feats, b, until, gauge=None):
         return H, gauge(H) if gauge else (b - H).volume() + (H - b).volume()
     if not bars:
         return [], None, 9e99
+    if gauge:
+        sets = [list(range(len(bars)))]
+        for w in others:
+            w = solids(w)
+            if w and w[0][0]["op"] == "join":
+                sets.append([len(bars) + i for i in range(len(w))])
+                bars = bars + w
+        return sifted(bars, sets, b, until, gauge, build)
     H, miss = build(bars)
     for _ in range(3):
         before = miss
@@ -1210,12 +1374,62 @@ def weed(feats, b, until, gauge=None):
                 break
             less = [x for x in bars if x[0] is not f]
             G, now = build(less)
-            if now < miss - (1e-3 if gauge else 1e-5) * b.volume() and not (gauge and gauge.whole and f["op"] == "join" and lumps(G) > lumps(H)):
+            if now < miss - 1e-5 * b.volume():
                 trace("    without", f["type"], f["op"], "z %.2f..%.2f" % (f["plane"]["offset"], f["plane2"]["offset"]) if "plane2" in f else "", round(miss), "->", round(now))
                 bars, H, miss = less, G, now
         if miss > before - 1e-3 * b.volume():
             break
     return [f for f, _ in bars], H, miss
+
+
+def sifted(bars, sets, b, until, gauge, build):
+    """weed() by the surface the bars make. They may come from several ways of slicing the part: each of the sets is tried as a beginning,
+    and then whatever helps most is added, left out or exchanged, as long as it is worth a step"""
+    sieve, whole = Sieve(gauge, bars), b.volume()
+    big = [q.volume() for _, q in bars]
+    price = [whole * (1e-3 + 1e-4 * sum(len(q.ents) for q in f["loops"])) for f, _ in bars]
+    best = None
+    for s, chosen in enumerate(sets):
+        chosen, never, loose = list(chosen), set(), None
+        now, end = sieve.miss(chosen), time.time() + (until - time.time()) / (len(sets) - s)
+        while time.time() < end:
+            free = [j for j in range(len(bars)) if j not in chosen]
+            moves = [(sieve.miss(c) + sum(price[j] for j in c if j not in chosen) - sum(price[j] for j in chosen if j not in c), -big[i], c, (i, None))
+                     for i in chosen[1:] for c in [[j for j in chosen if j != i]] if (i, None) not in never]
+            if free:
+                last = max((x for x, j in enumerate(chosen) if bars[j][0]["op"] == "join"), default=0) + 1
+                for j in free:
+                    spots = {len(chosen)} if bars[j][0]["op"] != "join" else {len(chosen), last}
+                    for p in spots:               # at the end, or a block before the cuts that end the history
+                        if (p, j) not in never:
+                            c = chosen[:p] + [j] + chosen[p:]
+                            moves.append((sieve.miss(c) + price[j], big[j], c, (p, j)))
+                    for x, i in enumerate(chosen):
+                        if bars[i][0]["op"] == bars[j][0]["op"] and (-1 - i, j) not in never:
+                            c = chosen[:x] + [j] + chosen[x + 1:]
+                            moves.append((sieve.miss(c) + price[j] - price[i], big[j], c, (-1 - i, j)))
+                            if time.time() > end:
+                                break
+            moves = [q for q in moves if q[0] < now]
+            if not moves:
+                break
+            cost, _, c, move = min(moves, key=lambda q: q[:2])
+            if gauge.whole:
+                H = loose if loose is not None else lumps(build([bars[j] for j in chosen])[0])
+                G = lumps(build([bars[j] for j in c])[0])
+                if G > H:                         # better by itself, but what it held together falls apart
+                    never.add(move)
+                    continue
+                loose = G
+            trace("    %d steps -> %d: %d ->" % (len(chosen), len(c), now), round(sieve.miss(c)))
+            chosen, now = c, sieve.miss(c)
+        while len(chosen) > 1 and (none := sieve.idle(chosen)):
+            chosen.remove(min(none, key=lambda i: big[i]))
+        total = sieve.miss(chosen) + sum(price[j] for j in chosen)
+        if best is None or total < best[0]:
+            best = total, chosen
+    H, miss = build([bars[j] for j in best[1]])
+    return [bars[j][0] for j in best[1]], H, miss
 
 
 def skin_along(b, a, until):
@@ -1229,8 +1443,18 @@ def skin_along(b, a, until):
     return sum(f["distance"] for f in got) / (S.hi - S.lo) - 0.04 * len(got)
 
 
-def along_first(b, ds, until):
-    """The directions to slice a part in, the likeliest first: those its outer skin can be followed in, as long as there is time to try"""
+def walls_along(b, a, until, gauge):
+    """The same for the walls as they are: the share of the surface that lofts along a put right -> (that, the lofts)"""
+    S = Stack(b, a, 41)
+    if not S.tracks or time.time() > until:
+        return -1.0, []
+    got, _, miss = weed([upright(f) for _, f in S.lofts(0.25, until)], b, until + 5, gauge)
+    return max(-1.0, 1 - miss / b.volume()), got
+
+
+def along_first(b, ds, until, gap=TAUT, gauge=None, found=None):
+    """The directions to slice a part in, the likeliest first: those its outer skin can be followed in, or its walls if they are read as
+    they are, as long as there is time to try. found: a list for the lofts that were made on the way, the best ones first"""
     ds = sorted(ds, key=lambda a: change(b, a))
     ds = [a for k, a in enumerate(ds) if not any(abs(a @ q) > 0.999 for q in ds[:k])]
     tried = []
@@ -1239,9 +1463,14 @@ def along_first(b, ds, until):
         if left < 2:
             break
         # in the direction the slices change least in, a part is mostly as it was made
-        tried.append((-skin_along(b, a, time.time() + left / (min(5, len(ds)) - k) * 1.5) * (1.0 if k else 1.2), k))
-        trace("  skin along", a.round(3), "follows", round(-tried[-1][0], 2))
-    return [ds[k] for _, k in sorted(tried)] + ds[len(tried):]
+        end = time.time() + left / (min(5, len(ds)) - k) * 1.5
+        how, got = walls_along(b, a, end, gauge) if gap == 0 else (skin_along(b, a, end), [])
+        tried.append((-how * (1.0 if k else 1.2 if gap else 1.05), k, got))
+        trace("  skin along" if gap else "  walls along", a.round(3), "follows", round(-tried[-1][0], 2))
+    tried.sort(key=lambda x: x[:2])
+    if found is not None:
+        found += [got for how, _, got in tried if got and how < -0.2]
+    return [ds[k] for _, k, _ in tried] + ds[len(tried):]
 
 
 def upright(f):
@@ -1309,14 +1538,16 @@ def shell(rec, m, tol, pick=0, patience=200):
     thick = hollow.wall(m) if pick > 5 else (0.0, 0.0)
     if pick > 5 and thick[1] < 0.25:
         return None
-    for a in along_first(b, ds, time.time() + 0.2 * patience)[other:]:
-        if any(abs(a @ q) > 0.999 for q in seen) or best and (best[2] < 0.35 * m.volume or time.time() > until - 0.6 * patience or len(seen) > 2):
+    quick = []
+    for a in along_first(b, ds, time.time() + 0.2 * patience, gap, gauge, quick)[other:]:
+        if any(abs(a @ q) > 0.999 for q in seen) or best and (best[2] < 0.04 * m.volume or time.time() > until - 0.6 * patience or len(seen) > 2):
             continue
         seen.append(a)
         told = [(depth, upright(f)) for depth, f in Stack(b, a, 81, gap).lofts(0.25 if 2 < pick < 6 else 0.05, until - 0.3 * patience)]
         lofts = [f for _, f in told]
+        quick, before = quick + [lofts], quick
         all_ += lofts
-        got = walled([f for depth, f in told if not depth and f["op"] == "join"], b, m, thick[0], gauge) if thick[1] else weed(list(lofts), b, until - 0.2 * patience, gauge)
+        got = walled([f for depth, f in told if not depth and f["op"] == "join"], b, m, thick[0], gauge) if thick[1] else weed(list(lofts), b, until - 0.2 * patience, gauge, before)
         if got is None:
             continue
         trace("  along", a.round(3), gap or "", "misses", round(got[2], 1), "of", round(m.volume, 1))

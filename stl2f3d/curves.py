@@ -1206,7 +1206,7 @@ def fewer(P, near=0.03, closed=False):
             Q = np.c_[np.interp(x, s, C[:, 0]), np.interp(x, s, C[:, 1])]
             Q[0], Q[-1] = P[0], P[-1]
             K = spline_curve(Q, 12, closed)
-            if max(to_chain(C[::3], K).max(), to_chain(K, C).max()) < near:
+            if to_chain(C[1::max(3, len(C) // 12)], K).max() < near and max(to_chain(C[::3], K).max(), to_chain(K, C).max()) < near:
                 return Q
     return P
 
